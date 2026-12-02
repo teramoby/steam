@@ -2,8 +2,8 @@
   --page: #0f131b;
   --panel: #171e29;
   --panel-strong: #202938;
-  --primary: #ff9900;
-  --primary-dark: #ffb85b;
+  --primary: #35d3ae;
+  --primary-dark: #6fe2c6;
   --ink: #f2f5fa;
   --muted: #aab4c3;
   --line: #303949;
@@ -84,9 +84,9 @@ a:focus-visible,
   display: inline-block;
   padding: 4px 6px;
   margin-left: 5px;
-  color: #ffb547;
-  background: rgba(255, 179, 110, 0.12);
-  border: 1px solid rgba(255, 179, 110, 0.36);
+  color: #6fe2c6;
+  background: rgba(53, 211, 174, 0.12);
+  border: 1px solid rgba(53, 211, 174, 0.36);
   border-radius: 5px;
   vertical-align: middle;
   font-size: 10px;
@@ -116,7 +116,7 @@ a:focus-visible,
   letter-spacing: 0.025em;
 }
 .hero .eyebrow {
-  color: #ffb85b;
+  color: #6fe2c6;
 }
 h1,
 h2,
@@ -132,7 +132,7 @@ h1 {
   letter-spacing: -0.045em;
 }
 h1 em {
-  color: #ffb85b;
+  color: #6fe2c6;
   font-style: normal;
 }
 .hero-copy > p {
@@ -162,11 +162,11 @@ h1 em {
   transition: background 0.16s;
 }
 .button-primary {
-  background: #ff9900;
+  background: #35d3ae;
   color: #131a22;
 }
 .button-primary:hover {
-  background: #ffad33;
+  background: #5bdfc0;
 }
 .button-secondary {
   border-color: #68758a;
@@ -176,27 +176,17 @@ h1 em {
   background: var(--panel-strong);
 }
 .hero a:focus-visible {
-  outline-color: #ffb85b;
+  outline-color: #6fe2c6;
 }
 /* The agent marks sit in their own chairs in the studio illustration. */
 .team-studio {
   min-width: 0;
   width: 100%;
   margin: 0;
-  overflow: hidden;
-  border: 1px solid #303c4a;
-  border-radius: var(--radius);
-  background: var(--panel);
+  padding-inline: 1px;
 }
 .studio-scene {
   position: relative;
-  isolation: isolate;
-  background: radial-gradient(
-    ellipse at 51% 51%,
-    #2a3642 0%,
-    #1d2834 44%,
-    var(--panel) 80%
-  );
 }
 .studio-furniture {
   width: 100%;
@@ -233,25 +223,11 @@ h1 em {
   top: 57.297%;
 }
 .team-studio figcaption {
-  margin: 0 clamp(18px, 5%, 28px);
-  padding: 15px 0 19px;
-  border-top: 1px solid #34414e;
-}
-.team-studio figcaption strong,
-.team-studio figcaption span {
-  display: block;
-}
-.team-studio figcaption strong {
-  color: #e3eaf0;
-  font-size: 15px;
-  font-weight: 650;
-  line-height: 1.4;
-}
-.team-studio figcaption span {
-  margin-top: 3px;
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
+  text-align: center;
+  text-wrap: balance;
 }
 .section {
   padding: 100px 0;
@@ -343,7 +319,7 @@ h3 {
   border-bottom: 1px solid #303949;
 }
 .terminal-title {
-  color: #ff9900;
+  color: #35d3ae;
   font-family: ui-monospace, monospace;
   font-size: 14px;
 }
@@ -361,7 +337,7 @@ h3 {
 }
 .terminal button:focus-visible,
 .terminal [tabindex]:focus-visible {
-  outline-color: #ff9900;
+  outline-color: #35d3ae;
 }
 .example-tabs {
   display: flex;
@@ -379,8 +355,8 @@ h3 {
   white-space: nowrap;
 }
 .example-tabs button[aria-selected="true"] {
-  color: #ff9900;
-  border-color: #ff9900;
+  color: #35d3ae;
+  border-color: #35d3ae;
 }
 pre {
   margin: 0;
@@ -425,7 +401,7 @@ code {
   flex: 0 0 4px;
   height: 23px;
   border-radius: 2px;
-  background: #ff9900;
+  background: #35d3ae;
   margin-top: 2px;
 }
 .feature-row p {
@@ -524,7 +500,7 @@ body footer.site-footer {
   font-size: 14px;
 }
 .language-preference-status {
-  color: #ffad33;
+  color: #5bdfc0;
   font-size: 12px;
 }
 @media (min-width: 1161px) {

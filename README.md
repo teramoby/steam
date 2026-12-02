@@ -2,6 +2,8 @@
 
 [steam](https://github.com/teramoby/steam) 是一个基于 **Java 21 + Picocli + Virtual Threads** 的多 LLM CLI 协同编排工具，采用 **Coordinator-Worker** 团队架构。
 
+产品网站：[Steam Beta](https://steam.speedle.io/) · [中文介绍](https://steam.speedle.io/zh/)
+
 **Coordinator**（`claude`、`agy`、`kiro`、`codex`、`cursor`，或 `auto`）负责 `PLAN` / `EXPLORE` / `REVIEW` / `JUDGE`：拆解目标、把每个子任务的 `assignedWorker` 指派给最合适的 Worker，并审查 Worker 的 Diff。**Workers** 只在隔离 Git Worktree 里执行 `CODE`。主 Coordinator 遇到 **HTTP 429 / `RESOURCE_EXHAUSTED` / 配额耗尽 / 超时 / 鉴权失败** 时，按故障转移链自动切换到备用 Coordinator，无需人工接手。
 
 本机自动发现并驱动 `claude`、`codex`、`cursor`（官方独立二进制 `cursor-agent`）、`kiro-cli`、`agy`、`gemini`、`dsh` 以及 `~/.config/steam/agents.json` 里注册的自定义 CLI。

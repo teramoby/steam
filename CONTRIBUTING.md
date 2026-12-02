@@ -15,6 +15,19 @@ mvn clean test package
 
 This compiles the project, runs the JUnit 5 + AssertJ suite, and produces the shaded `steam` jar under `target/`.
 
+## Website
+
+The English and Chinese product pages live in `website/`. To preview them locally:
+
+```bash
+python3 website/check.py
+python3 -m http.server 8765 --directory website
+```
+
+Open `http://localhost:8765/` or `http://localhost:8765/zh/`. The Website workflow validates pull requests and publishes changes on `main` to GitHub Pages.
+
+The canonical domain is `steam.speedle.io`, with HTTPS enforced in the repository's Pages settings. Cloudflare redirects `team.speedle.io` to it, preserving paths and query strings.
+
 ## Add a custom CLI worker
 
 Register or override a local CLI in `~/.config/steam/agents.json` (global) or `<repo>/.steam/agents.json` (project). Entries are a JSON array of agent specs; later files override earlier ones by `id`.

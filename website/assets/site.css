@@ -178,17 +178,80 @@ h1 em {
 .hero a:focus-visible {
   outline-color: #ffb85b;
 }
-.team-diagram {
-  padding: 28px;
-  border: 1px solid var(--line);
-  border-radius: 22px;
+/* The agent marks sit in their own chairs in the studio illustration. */
+.team-studio {
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid #303c4a;
+  border-radius: var(--radius);
   background: var(--panel);
-  box-shadow: 0 24px 54px rgba(0, 0, 0, 0.18);
 }
-.diagram-label {
-  color: #d9e2ef;
+.studio-scene {
+  position: relative;
+  isolation: isolate;
+  background: radial-gradient(
+    ellipse at 51% 51%,
+    #2a3642 0%,
+    #1d2834 44%,
+    var(--panel) 80%
+  );
+}
+.studio-furniture {
+  width: 100%;
+  height: auto;
+}
+.studio-agent {
+  position: absolute;
+  width: 8.15%;
+  height: auto;
+  transform: translate(-50%, -50%) scale(var(--logo-scale, 1));
+}
+.studio-claude {
+  left: 15.185%;
+  top: 60.27%;
+}
+.studio-codex {
+  left: 27.593%;
+  top: 35.676%;
+  /* Opaque artwork spans 824 of the original 1024 pixels. */
+  --logo-scale: 1.24272;
+}
+.studio-cursor {
+  left: 55%;
+  top: 23.243%;
+}
+.studio-antigravity {
+  left: 52.963%;
+  top: 69.73%;
+  /* Match the circle's visible diameter to the other marks. */
+  --logo-scale: 1.04703;
+}
+.studio-kiro {
+  left: 79.815%;
+  top: 57.297%;
+}
+.team-studio figcaption {
+  margin: 0 clamp(18px, 5%, 28px);
+  padding: 15px 0 19px;
+  border-top: 1px solid #34414e;
+}
+.team-studio figcaption strong,
+.team-studio figcaption span {
+  display: block;
+}
+.team-studio figcaption strong {
+  color: #e3eaf0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+.team-studio figcaption span {
+  margin-top: 3px;
+  color: var(--muted);
   font-size: 13px;
-  margin-bottom: 20px;
+  line-height: 1.5;
 }
 .section {
   padding: 100px 0;
@@ -473,9 +536,6 @@ body footer.site-footer {
   .hero-grid {
     gap: 35px;
   }
-  .team-diagram {
-    padding: 22px;
-  }
   .workflow-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -497,10 +557,9 @@ body footer.site-footer {
   h1 {
     font-size: clamp(39px, 7vw, 56px);
   }
-  .team-diagram {
+  .team-studio {
     max-width: 530px;
-    width: 100%;
-    margin: 0 auto;
+    margin-inline: auto;
   }
   .demo-grid,
   .features-grid,
@@ -532,14 +591,14 @@ body footer.site-footer {
   }
 }
 @media (max-width: 400px) {
+  .studio-scene {
+    margin: -4px -4% 0;
+  }
   h1 {
     font-size: 38px;
   }
   .hero-copy > p {
     font-size: 16px;
-  }
-  .team-diagram {
-    padding: 18px 14px;
   }
   .workflow-grid {
     gap: 28px 20px;
@@ -562,204 +621,5 @@ body footer.site-footer {
   *:before,
   *:after {
     transition: none !important;
-  }
-}
-
-.agent-logo {
-  width: 28px;
-  height: 28px;
-  object-fit: contain;
-  border-radius: 5px;
-}
-
-/* Agent product icons surround one shared project table. */
-.virtual-team {
-  min-width: 0;
-}
-.shared-workspace {
-  height: 360px;
-  position: relative;
-  margin-top: 12px;
-}
-.worktable {
-  position: absolute;
-  z-index: 1;
-  top: 124px;
-  left: 5%;
-  width: 90%;
-  height: 108px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  border: 1px solid #566176;
-  border-radius: 44px;
-  background: #263140;
-  box-shadow:
-    0 7px 0 #111720,
-    0 19px 28px rgba(0, 0, 0, 0.22);
-}
-.worktable .table-brand {
-  color: #ffb85b;
-  font-weight: 750;
-  font-size: 23px;
-  letter-spacing: -0.04em;
-  line-height: 1.25;
-}
-.worktable strong {
-  color: #e6edf7;
-  font-size: 14px;
-  font-weight: 550;
-}
-.worktable > span:last-child {
-  color: #b4bfd0;
-  font-size: 12px;
-}
-.participant {
-  position: absolute;
-  z-index: 3;
-  width: 106px;
-  transform: translateX(-50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  line-height: 1.4;
-}
-.participant-avatar {
-  width: 58px;
-  height: 58px;
-  display: grid;
-  place-items: center;
-  position: relative;
-  margin-bottom: 5px;
-}
-.participant-avatar:before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  width: 64px;
-  height: 13px;
-  bottom: 0;
-  border-radius: 7px;
-  background: #344055;
-  border: 1px solid #4a5870;
-}
-.participant-avatar .agent-logo {
-  width: 48px;
-  height: 48px;
-  object-fit: contain;
-  border-radius: 0;
-}
-.participant-avatar .icon-codex {
-  transform: scale(1.23077);
-}
-.participant-avatar .icon-antigravity {
-  transform: scale(1.03226);
-}
-.participant strong {
-  color: #f2f5fa;
-  font-size: 14px;
-  font-weight: 650;
-  white-space: nowrap;
-}
-.participant > span {
-  color: #aab4c3;
-  font-size: 12px;
-  margin-top: 2px;
-}
-.participant-claude {
-  left: 20%;
-  top: 0;
-}
-.participant-codex {
-  left: 50%;
-  top: 0;
-}
-.participant-cursor {
-  left: 80%;
-  top: 0;
-}
-.participant-antigravity {
-  left: 34%;
-  top: 258px;
-}
-.participant-kiro {
-  left: 68%;
-  top: 258px;
-}
-.laptop {
-  position: absolute;
-  z-index: 2;
-  width: 32px;
-  height: 21px;
-  border: 3px solid #617088;
-  border-radius: 4px;
-  background: #0b1018;
-  transform: translateX(-50%);
-}
-.laptop:after {
-  content: "";
-  position: absolute;
-  width: 39px;
-  height: 5px;
-  left: -6.5px;
-  bottom: -7px;
-  border-radius: 1px 1px 4px 4px;
-  background: #77859a;
-}
-.laptop:before {
-  content: "";
-  position: absolute;
-  width: 14px;
-  height: 1px;
-  left: 5px;
-  top: 5px;
-  background: #a87630;
-  box-shadow: 0 4px 0 #50617b;
-}
-.laptop-one {
-  left: 20%;
-  top: 105px;
-}
-.laptop-two {
-  left: 50%;
-  top: 105px;
-}
-.laptop-three {
-  left: 80%;
-  top: 105px;
-}
-.laptop-four {
-  left: 34%;
-  top: 224px;
-  transform: translateX(-50%) rotate(180deg);
-}
-.laptop-five {
-  left: 68%;
-  top: 224px;
-  transform: translateX(-50%) rotate(180deg);
-}
-.team-caption {
-  color: #aab4c3;
-  font-size: 13px;
-  text-align: center;
-  margin-top: 10px;
-}
-@media (max-width: 400px) {
-  .participant {
-    width: 88px;
-  }
-  .participant strong {
-    font-size: 12px;
-  }
-  .participant > span {
-    font-size: 11px;
-  }
-  .worktable {
-    left: 0;
-    width: 100%;
-    border-radius: 34px;
   }
 }

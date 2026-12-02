@@ -71,7 +71,7 @@ body.page-kube > header.site-header:lang(zh) {
 .site-header .brand-product {
   display: block;
   margin: 0;
-  color: #ff9900;
+  color: #35d3ae;
   font-family: inherit;
   font-size: 22px;
   font-weight: 600;
@@ -385,7 +385,7 @@ html body footer.site-footer :where(a) { color: inherit; }
 }
 .site-footer .footer-lockup img { display: block; width: 132px; max-width: none; height: auto; aspect-ratio: 304 / 104; margin: 0; }
 .site-footer .footer-lockup .footer-divider { display: block; flex: none; width: 1px; height: 22px; background: currentColor; opacity: .4; }
-.site-footer .footer-lockup .footer-product { display: block; color: #ff9900; font-size: 19px; font-weight: 600; letter-spacing: 0; line-height: 1; white-space: nowrap; }
+.site-footer .footer-lockup .footer-product { display: block; color: #35d3ae; font-size: 19px; font-weight: 600; letter-spacing: 0; line-height: 1; white-space: nowrap; }
 .site-footer .footer-tagline { margin: 12px 0 0; color: rgba(255,255,255,.7); font-size: 15px; line-height: 24px; }
 html .site-footer .social { display: flex; gap: 8px; margin: 24px 0 0; padding: 0; }
 html .site-footer .social a { display: grid; width: 36px; height: 36px; margin: 0; padding: 0; place-items: center; border: 1px solid rgba(255,255,255,.18); border-radius: 10px; transition: border-color .2s; }

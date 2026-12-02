@@ -1,0 +1,238 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="370" viewBox="0 0 540 370" fill="none">
+  <defs>
+    <radialGradient id="floor-fade">
+      <stop offset=".42" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="floor-mask">
+      <ellipse cx="276" cy="215" rx="282" ry="159" fill="url(#floor-fade)"/>
+    </mask>
+    <pattern id="floor-grid" width="35" height="35" patternUnits="userSpaceOnUse" patternTransform="matrix(.97 -.31 .63 .53 90 263)">
+      <path d="M0 35V0h35" stroke="#7992a7" stroke-width=".8" opacity=".46"/>
+      <circle r="1.3" fill="#a5bdcd" opacity=".66"/>
+    </pattern>
+    <filter id="ambient-shadow" x="-.3" y="-.5" width="1.6" height="2">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <linearGradient id="desktop" x1="17" y1="126" x2="233" y2="-83" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#c2c4bc"/>
+      <stop offset=".52" stop-color="#dadad0"/>
+      <stop offset="1" stop-color="#bec9c5"/>
+    </linearGradient>
+    <linearGradient id="chair-fabric" x1="-.18" x2=".82" y2="1">
+      <stop stop-color="#597086"/>
+      <stop offset=".52" stop-color="#394b60"/>
+      <stop offset="1" stop-color="#29394c"/>
+    </linearGradient>
+    <linearGradient id="monitor-back" x1=".15" x2=".82" y2="1">
+      <stop stop-color="#7d8f9d"/>
+      <stop offset=".52" stop-color="#536677"/>
+      <stop offset="1" stop-color="#465869"/>
+    </linearGradient>
+    <linearGradient id="screen" x2="1" y2="1">
+      <stop stop-color="#283c4f"/>
+      <stop offset="1" stop-color="#142234"/>
+    </linearGradient>
+    <linearGradient id="pot" x2="1" y2=".1">
+      <stop stop-color="#96a5ac"/>
+      <stop offset=".4" stop-color="#e2e6df"/>
+      <stop offset="1" stop-color="#adbbb9"/>
+    </linearGradient>
+
+    <!-- The seats share their mechanism. Their backrests turn toward each workstation. -->
+    <g id="chair-base" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="1" cy="58" rx="27" ry="8" fill="#070e18" opacity=".7" filter="url(#ambient-shadow)"/>
+      <path d="m0 47-19-6m19 6 13-10M0 47l21 6M0 47l-7 12M0 47l-22 5" stroke="#192330" stroke-width="4.8"/>
+      <path d="m0 46-19-6m19 6 13-10M0 46l21 6M0 46l-7 12M0 46l-22 5" stroke="#708397" stroke-width="1.9"/>
+      <g fill="#141e2a" stroke="#4d6072" stroke-width="1">
+        <rect x="-25" y="50" width="6.5" height="4.8" rx="2"/>
+        <rect x="-10" y="58" width="6.5" height="4.8" rx="2"/>
+        <rect x="18" y="51" width="6.5" height="4.8" rx="2"/>
+        <rect x="-22" y="39" width="5.5" height="4.4" rx="2"/>
+        <rect x="10" y="36" width="5.5" height="4.4" rx="2"/>
+      </g>
+      <path d="M-2 45V24" stroke="#253445" stroke-width="6"/>
+      <path d="M-1 42V26" stroke="#9caab4" stroke-width="1.8"/>
+      <path d="m-13 23 16 5 13-6-15-4Z" fill="#1d2836"/>
+    </g>
+    <g id="chair-seat">
+      <path d="M-27 11q-1-3 4-5L0-3q3-1 7 1l18 10q4 3 0 6L2 24q-4 2-8 0l-18-9q-3-1-3-4Z" fill="#202d3d" stroke="#293b4c" stroke-width="1.1"/>
+      <path d="m-23 5 23-9q4-1 8 1l16 9q5 3 0 6L2 21q-4 2-8 0l-18-9q-6-4 1-7Z" fill="url(#chair-fabric)" stroke="#687c8e" stroke-width="1"/>
+      <path d="m-19 8 18-7q4-2 8 0l11 6" stroke="#80909d" opacity=".5"/>
+    </g>
+    <g id="back-chair">
+      <use href="#chair-base"/>
+      <path d="M-19 14-23-9q0-4 4-5L1-20q4-2 8 0l9 5q2 2 2 6l-1 14Z" fill="#2b394b" stroke="#41566a" stroke-width="1.4"/>
+      <use href="#chair-seat"/>
+      <path d="m-23 11-3-7 10 5m32 2 8-4" stroke="#82909e" stroke-width="2.3" stroke-linecap="round"/>
+    </g>
+    <g id="front-chair">
+      <use href="#chair-base"/>
+      <use href="#chair-seat"/>
+      <path d="m-23 10-3-7 7-3m40 12 5-8-6-3" stroke="#8797a4" stroke-width="2.3" stroke-linecap="round"/>
+      <path d="M-20 13q0-3 4-2l10 5q4 2 8 0l17-7q4-2 5 1l-1 7q0 2-3 4L3 28q-5 2-10-1l-10-5q-3-1-3-4Z" fill="#394b5d" stroke="#6a7c8b" stroke-width="1.1"/>
+      <path d="m-16 15 10 5q4 2 8 0l18-8" stroke="#8f9fab" opacity=".52"/>
+    </g>
+
+    <g id="trestle" stroke-linejoin="round" stroke-linecap="round">
+      <path d="m1 1-5 48q0 3 3 6l61 50q4 3 5-1l5-54" stroke="#263645" stroke-width="9"/>
+      <path d="m0 1-5 48q0 3 3 6l61 50q4 3 5-1l5-54" stroke="#728494" stroke-width="5"/>
+      <path d="m-2 2-4 47q0 3 3 5l61 50m7-2 5-51" stroke="#98a8af" stroke-width="1.25"/>
+      <path d="m-9 51 9-3m58 60 11-4" stroke="#2b3948" stroke-width="4.3"/>
+    </g>
+    <g id="keyboard">
+      <rect x="-20" y="-7.7" width="40" height="16" rx="2.6" fill="#6b777b"/>
+      <rect x="-20" y="-8.6" width="40" height="15.1" rx="2.6" fill="#4b5961" stroke="#e2e4da" stroke-width=".7"/>
+      <g stroke="#b7c3c1" stroke-width="1.4" stroke-linecap="round" stroke-dasharray="1.6 2.1">
+        <path d="M-16-4.8h31M-16-1.5h31M-15 1.8H9"/>
+      </g>
+      <path d="M-8 3.8H5" stroke="#bac4c0" stroke-width="1.1" stroke-linecap="round"/>
+    </g>
+    <g id="mouse">
+      <rect x="-3.3" y="-4.8" width="6.6" height="9.6" rx="3" fill="#53656b" stroke="#d5ddd5" stroke-width=".6"/>
+      <path d="M0-3v1.8" stroke="#becbc8" stroke-width=".7"/>
+    </g>
+    <g id="back-display" stroke-linejoin="round">
+      <ellipse cx="2" cy="3.5" rx="12" ry="3" fill="#657375" opacity=".38"/>
+      <path d="m-10 1.7 13-3.2 8 2.7L-2 5Z" fill="#677984" stroke="#516672" stroke-width=".9"/>
+      <path d="m-2 1-.2-11 4-1.3L2 .1Z" fill="#8798a3"/>
+      <path d="M-25-40q0-2 2-2.7l43-12.2q2-.6 3.7 1l2 1.6-46.9 44.8-3.8-1.8Z" fill="#a5b3bd"/>
+      <path d="M-23-38.8q0-2 2-2.6l45-12.8q2-.5 2 1.5v29q0 2-2 2.6l-45 12.9q-2 .5-2-1.6Z" fill="url(#monitor-back)" stroke="#405565" stroke-width="1"/>
+      <path d="m-17.5-34.7 37-10.5" stroke="#b3c0c6" stroke-width=".9" opacity=".6"/>
+      <path d="m-4-18 7.5-2.2v6.4l-7.5 2.2Z" fill="#394c5c"/>
+      <path d="M.5-15.2v13.6" stroke="#b0b9be" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="front-display" stroke-linejoin="round">
+      <ellipse cx="1" cy="2.5" rx="14" ry="3.5" fill="#617076" opacity=".36"/>
+      <path d="m-9 1.5 11.5-3 9 2.7L-1 4.7Z" fill="#707e87" stroke="#51636e" stroke-width=".8"/>
+      <path d="M-1 .5v-11l4-1V-.7Z" fill="#83939e"/>
+      <path d="M-25-38q0-2.4 2-3l45-12.8q1-.4 2.5.5l2 1.8-47 43.9-3.5-1.7q-1-.5-1-2Z" fill="#899aa6"/>
+      <path d="M-23-37.4q0-2.1 2-2.7L24-53q2-.5 2 1.5v28.8q0 2-2 2.7L-21-7.1q-2 .6-2-1.4Z" fill="#263746" stroke="#1c2c37" stroke-width=".9"/>
+      <path d="m-20.3-36.9 43.6-12.4v26.1L-20.3-10.8Z" fill="url(#screen)"/>
+      <path d="m-18-33.8 38-10.8" stroke="#587285" stroke-width=".8"/>
+      <circle cx="19.5" cy="-20.7" r=".8" fill="#a8c9b8"/>
+    </g>
+    <g id="code-lines" transform="matrix(1 -.285 0 1 0 0)" stroke-linecap="round" stroke-width="1.25">
+      <path d="M-16-34h6m4 0h9" stroke="#f4b76e"/>
+      <path d="M-12-30.3h11m3 0h7m-21 4h6m3 0H7" stroke="#93bdc4"/>
+      <path d="M-8-22.3h13m4 0h5m-29 3.8h9" stroke="#9faec6"/>
+    </g>
+    <g id="diff-lines" transform="matrix(1 -.285 0 1 0 0)" stroke-linecap="round" stroke-width="1.3">
+      <path d="M-16-34H7" stroke="#b6c3d7"/>
+      <path d="M-15-29.4h2m-1-1v2m4-1h17m-22 4h2m-1-1v2m4-1H1" stroke="#8dc8b0"/>
+      <path d="M-15-21.4h2m3 0h12" stroke="#f0bc83"/>
+    </g>
+    <g id="mug">
+      <ellipse cx="2" cy="1" rx="8" ry="2.9" fill="#667879" opacity=".32"/>
+      <path d="M4-8q7-3 6 2.5Q9 0 4-.8" stroke="#7e9294" stroke-width="2.6"/>
+      <path d="M-5.7-8.7.0-11 6-8.7 5.3-1Q0 2.5-5-1Z" fill="#e8ede4" stroke="#829295" stroke-width=".8"/>
+      <ellipse cy="-8.6" rx="5.8" ry="2.5" fill="#e1e5d9" stroke="#849496" stroke-width=".7"/>
+      <ellipse cy="-8.3" rx="4.1" ry="1.4" fill="#7c6353"/>
+    </g>
+    <g id="plant" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="4" cy="2" rx="14" ry="4" fill="#637775" opacity=".36"/>
+      <path d="M-10-12H10L8-1q-7 6-15 .8Z" fill="url(#pot)" stroke="#8d9d9d" stroke-width=".7"/>
+      <ellipse cy="-12" rx="10.1" ry="4.2" fill="#d3dbd1" stroke="#a2b1aa" stroke-width=".7"/>
+      <ellipse cy="-12" rx="7.9" ry="2.8" fill="#475b55"/>
+      <path d="M0-12q-1-12-9-20m9 20q2-14 13-22M0-12q-3-14 1-31" stroke="#547b68" stroke-width="1.5"/>
+      <path d="M0-21q-10-4-13-18 12 2 13 18Z" fill="#79a38d"/>
+      <path d="M1-24q-4-12 2-23 6 13-2 23Z" fill="#abc4a0"/>
+      <path d="M2-18q3-15 15-20-1 14-15 20Z" fill="#76a992"/>
+      <path d="M-2-16q-15-2-17-12 13-1 17 12Z" fill="#588e7d"/>
+      <path d="M1-15q7-11 18-9-5 9-18 9Z" fill="#91b49b"/>
+      <path d="M0-15q-6-8-4-16 8 7 4 16Z" fill="#6c9881"/>
+      <path d="m2-24 1-15m1 17 9-11m-16 12-7-10" stroke="#c7d2b0" stroke-width=".65" opacity=".68"/>
+    </g>
+  </defs>
+
+  <g mask="url(#floor-mask)">
+    <rect x="1" y="38" width="538" height="326" fill="url(#floor-grid)"/>
+  </g>
+  <path d="m83 263 322-103 93 74-317 105Z" fill="#080e18" opacity=".65" filter="url(#ambient-shadow)"/>
+
+  <use href="#back-chair" x="297" y="100"/>
+  <use href="#back-chair" x="149" y="146"/>
+
+  <!-- Bent steel end frames, cable tray and the laminated worktop. -->
+  <use href="#trestle" x="383" y="127"/>
+  <path d="m146 241 267-85 3 7-267 86Z" fill="#405260"/>
+  <path d="m149 242 263-84" stroke="#738593" stroke-width="1.5"/>
+  <path d="M246 215c8 20 31 13 39 2s15-15 22-16" stroke="#394a59" stroke-width="2"/>
+  <use href="#trestle" x="120" y="211"/>
+  <g transform="matrix(.97 -.31 .63 .53 90 215)">
+    <rect x="2" y="1" width="321" height="130" rx="7" fill="#405262" stroke="#3b4b58" stroke-width="1.3"/>
+  </g>
+  <g transform="matrix(.97 -.31 .63 .53 90 211)">
+    <rect width="325" height="132" rx="7" fill="#8c9899" stroke="#829091" stroke-width="1.15"/>
+  </g>
+  <g transform="matrix(.97 -.31 .63 .53 90 208)">
+    <rect width="325" height="132" rx="7" fill="#9da7a4"/>
+  </g>
+  <g transform="matrix(.97 -.31 .63 .53 90 204)">
+    <rect width="325" height="132" rx="7" fill="url(#desktop)" stroke="#edf0e6" stroke-width="1.45"/>
+    <g stroke="#8c9790" stroke-width=".9" opacity=".42">
+      <path d="M10 11c32 0 57-3 101-1m16 0 72 .8M21 120q61 3 119 .8t132 .2m15 0 22-.6M8 108q23 .6 42 .1m215-94q22-.9 45 .4"/>
+    </g>
+    <rect x="49" y="61" width="230" height="8" rx="4" fill="#e0e2d9"/>
+    <rect x="49" y="60.5" width="230" height="6.3" rx="3.2" fill="#788889"/>
+    <path d="M55 63h74m72 0h72" stroke="#a2afaa" stroke-width="1.8" stroke-linecap="round"/>
+    <g stroke="#839491" stroke-width="1.4" fill="none" opacity=".8">
+      <path d="M84 30v14q0 4 6 7l10 6q4 2 4 6M234 30v12q0 6 8 9t12 12M117 99V84q0-5-7-8t-7-13M256 99V84q0-5-6-8t-6-13"/>
+    </g>
+
+    <!-- The keyboards sit on either side of the shared cable channel and plan. -->
+    <use href="#keyboard" transform="translate(77 16) rotate(3)"/>
+    <use href="#mouse" x="49" y="17"/>
+    <use href="#keyboard" transform="translate(229 17) rotate(-2)"/>
+    <use href="#mouse" x="201" y="16"/>
+    <use href="#keyboard" transform="translate(110 113) rotate(-3)"/>
+    <use href="#mouse" x="139" y="111"/>
+    <use href="#keyboard" transform="translate(252 114) rotate(1)"/>
+    <use href="#mouse" x="280" y="111"/>
+
+    <g transform="translate(25 69) rotate(87)">
+      <rect x="-20" y="-17" width="42" height="34" rx="3" fill="#8a9692"/>
+      <rect x="-21" y="-18" width="41" height="33" rx="3" fill="#4a606c" stroke="#e1e6df" stroke-width="1"/>
+      <rect x="-18" y="-15" width="35" height="26" rx="1.5" fill="#233b4a"/>
+      <path d="M-13-9h12m-12 4h20m-20 4h15" stroke="#9cbdbe" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M-13 5h7m3 0h11" stroke="#e8b875" stroke-width="1.5" stroke-linecap="round"/>
+      <circle cx="-.5" cy="13" r=".8" fill="#adbcbf"/>
+    </g>
+    <g transform="translate(168 67) rotate(-8)">
+      <rect x="-25" y="-17" width="53" height="39" rx="1.5" fill="#627a79" opacity=".31"/>
+      <rect x="-25" y="-19" width="52" height="39" rx="1.5" fill="#a2b9be" stroke="#8ba4a8" stroke-width="1" transform="rotate(5)"/>
+      <rect x="-27" y="-21" width="50" height="37" rx="1.5" fill="#eff0e7" stroke="#99a8a7" stroke-width="1.2"/>
+      <path d="M-21-14H0" stroke="#607f8a" stroke-width="1.8"/>
+      <g stroke="#819da1" stroke-width="1.1">
+        <rect x="-20" y="-7" width="10" height="6" rx="1"/>
+        <rect x="2" y="-9" width="12" height="6" rx="1"/>
+        <rect x="2" y="3" width="12" height="6" rx="1"/>
+        <path d="M-10-4h6v10h6m-6-12h6"/>
+      </g>
+      <path d="M-21 10h9" stroke="#a9babb" stroke-width="1.3"/>
+      <path d="M11-21h7v7l-3.5-1.6L11-14Z" fill="#f4ad48"/>
+      <path d="m25-10 3-2 1 24-1.4 3-1.6-3Z" fill="#526c77"/>
+    </g>
+  </g>
+  <use href="#back-display" x="341" y="150"/>
+  <use href="#plant" x="429" y="145"/>
+  <use href="#back-display" x="195" y="196"/>
+  <use href="#mug" x="259" y="167"/>
+  <g transform="translate(389 175)">
+    <use href="#front-display"/>
+    <use href="#diff-lines"/>
+  </g>
+  <g transform="translate(251 219)">
+    <use href="#front-display"/>
+    <use href="#code-lines"/>
+  </g>
+
+  <g transform="translate(82 237)">
+    <use href="#chair-base"/>
+    <use href="#chair-seat"/>
+    <path d="m-24 7-2-7 10 6m34 0 8 4" stroke="#8194a0" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M-25 7q0-3 3-1l15 8q3 1 3 4v5q-1 3-4 1l-14-8q-3-2-3-5Z" fill="#3e5365" stroke="#728596" stroke-width=".9"/>
+  </g>
+  <use href="#front-chair" x="431" y="226"/>
+  <use href="#front-chair" x="286" y="272"/>
+</svg>

@@ -35,4 +35,18 @@ class CooldownStoreTest {
         store.clearAll();
         assertThat(store.listActive(now)).isEmpty();
     }
+
+    @Test
+    void ignoresLegacyPersistedModelUnavailableWhilePreservingRateLimited() {
+        Path file = tempDir.resolve("cooldowns.json");
+        CooldownStore writer = new CooldownStore(file);
+        writer.record("codex", FailureKind.RATE_LIMITED, 120, "429 burst");
+        writer.record("claude", FailureKind.MODEL_UNAVAILABLE, 600, "legacy model rejected");
+
+        CooldownStore reloaded = new CooldownStore(file);
+        long now = Instant.now().getEpochSecond();
+        assertThat(reloaded.activeFor("claude", now)).isEmpty();
+        assertThat(reloaded.activeFor("codex", now)).isPresent();
+        assertThat(reloaded.listActive(now)).extracting(CooldownEntry::agentId).containsExactly("codex");
+    }
 }

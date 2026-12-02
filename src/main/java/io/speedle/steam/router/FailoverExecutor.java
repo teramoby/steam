@@ -6,11 +6,13 @@ import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.util.ConsoleUi;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Executes a logical phase across ranked CLI candidates with automatic circuit-breaking
@@ -41,6 +43,17 @@ public final class FailoverExecutor {
             boolean allowWrite,
             Duration timeout
     ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, Map.of());
+    }
+
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria,
+            String prompt,
+            Path workingDir,
+            boolean allowWrite,
+            Duration timeout,
+            Map<String, ModelOptions> modelOptionsByAgent
+    ) {
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
             throw new IllegalStateException(
@@ -48,6 +61,7 @@ public final class FailoverExecutor {
             );
         }
 
+        Map<String, ModelOptions> optionsByAgent = modelOptionsByAgent == null ? Map.of() : modelOptionsByAgent;
         List<String> trail = new ArrayList<>();
         ExecutionResult lastFailure = null;
 
@@ -57,13 +71,14 @@ public final class FailoverExecutor {
             ui.step(spec.id() + ":" + criteria.phase().name().toLowerCase(),
                     "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
 
-            ExecutionResult res = runner.execute(
+            ModelOptions modelOptions = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
+            ExecutionResult res = runner.executeConfigured(
                     spec,
                     criteria.phase(),
                     prompt,
                     workingDir,
                     allowWrite,
-                    null,
+                    modelOptions,
                     timeout,
                     ui.isVerbose() ? ui::detail : null
             );
@@ -77,6 +92,9 @@ public final class FailoverExecutor {
             trail.add(spec.id() + ":" + fk.name().toLowerCase());
             lastFailure = res.withFailoverTrail(trail);
 
+            boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
+            String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
+                    ? res.stderr().trim() : null;
             if (fk.isCooldownEligible()) {
                 CooldownEntry cd = cooldownStore.record(
                         spec.id(),
@@ -85,17 +103,20 @@ public final class FailoverExecutor {
                         fk.name()
                 );
                 long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
+                String summary = "触发 " + fk;
                 if (i + 1 < ranked.size()) {
                     String nextId = ranked.get(i + 1).spec().id();
-                    ui.warn(spec.id(), "触发 " + fk + "（熔断冷却约 " + mins + "m）→ 自动切换至 [" + nextId + "] 接力执行");
+                    ui.warn(spec.id(), summary + "（熔断冷却约 " + mins + "m）→ 自动切换至 [" + nextId + "] 接力执行");
                 } else {
-                    ui.error(spec.id(), "触发 " + fk + "（熔断冷却约 " + mins + "m），已无更多备用 CLI");
+                    ui.error(spec.id(), summary + "（熔断冷却约 " + mins + "m），已无更多备用 CLI");
                 }
             } else if (fk.isFailoverEligible() && i + 1 < ranked.size()) {
                 String nextId = ranked.get(i + 1).spec().id();
-                ui.warn(spec.id(), "执行异常 (" + fk + ", exit=" + res.exitCode() + ") → 自动切换至 [" + nextId + "] 接力执行");
+                String summary = modelDetail != null ? modelDetail : "执行异常 (" + fk + ", exit=" + res.exitCode() + ")";
+                ui.warn(spec.id(), summary + " → 自动切换至 [" + nextId + "] 接力执行");
             } else {
-                ui.error(spec.id(), "执行失败 (" + fk + ", exit=" + res.exitCode() + ")");
+                String summary = modelDetail != null ? modelDetail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
+                ui.error(spec.id(), summary);
             }
         }
 

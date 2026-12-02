@@ -1,6 +1,8 @@
 package io.speedle.steam.agent;
 
 import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.AgentSpec.EffortSpec;
+import io.speedle.steam.model.AgentSpec.EffortSpec.Syntax;
 import io.speedle.steam.model.TaskPhase;
 import java.util.List;
 import java.util.Map;
@@ -10,6 +12,9 @@ import java.util.Map;
  * non-interactive flags and capability strength profiles.
  */
 public final class BuiltInAgents {
+    private static final EffortSpec LEVEL_FLAG = new EffortSpec(Syntax.FLAG, "--effort",
+            List.of("low", "medium", "high", "xhigh", "max"));
+
     private BuiltInAgents() {}
 
     public static List<AgentSpec> defaults() {
@@ -32,7 +37,7 @@ public final class BuiltInAgents {
                                 TaskPhase.JUDGE, 95
                         ),
                         List.of("architecture", "refactor", "java", "review", "complex-design"),
-                        true
+                        true, LEVEL_FLAG
                 ),
                 new AgentSpec(
                         "codex",
@@ -52,7 +57,7 @@ public final class BuiltInAgents {
                                 TaskPhase.JUDGE, 94
                         ),
                         List.of("algorithms", "debugging", "review", "tests", "backend"),
-                        true
+                        true, new EffortSpec(Syntax.CODEX_CONFIG, null, List.of())
                 ),
                 new AgentSpec(
                         "kiro",
@@ -74,7 +79,7 @@ public final class BuiltInAgents {
                                 TaskPhase.JUDGE, 89
                         ),
                         List.of("fast-iteration", "explore", "code", "git", "shell"),
-                        true
+                        true, LEVEL_FLAG
                 ),
                 new AgentSpec(
                         "agy",
@@ -94,7 +99,7 @@ public final class BuiltInAgents {
                                 TaskPhase.JUDGE, 92
                         ),
                         List.of("planning", "architecture", "fullstack", "explore"),
-                        true
+                        true, LEVEL_FLAG
                 ),
                 new AgentSpec(
                         "gemini",
@@ -128,7 +133,7 @@ public final class BuiltInAgents {
                         List.of("--profile", "headless", "--permission-mode", "danger-full-access",
                                 "--approval-policy", "never", "-"),
                         List.of("--version"),
-                        "--model",
+                        null,
                         null,
                         Map.of(
                                 TaskPhase.CODE, 90,
@@ -138,7 +143,7 @@ public final class BuiltInAgents {
                                 TaskPhase.JUDGE, 88
                         ),
                         List.of("reasoning", "math", "chinese", "code"),
-                        true
+                        true, new EffortSpec(Syntax.DSH_PATCH, null, List.of())
                 ),
                 new AgentSpec(
                         "cursor",
@@ -158,7 +163,7 @@ public final class BuiltInAgents {
                                 TaskPhase.JUDGE, 92
                         ),
                         List.of("code", "refactor", "fullstack", "tests", "ide-edit"),
-                        true
+                        true, new EffortSpec(Syntax.MODEL_PARAMETER, null, List.of())
                 )
         );
     }

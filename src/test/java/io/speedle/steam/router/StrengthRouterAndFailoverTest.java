@@ -9,10 +9,13 @@ import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
+import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
@@ -134,6 +137,111 @@ class StrengthRouterAndFailoverTest {
         assertThat(cooled.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
         assertThat(cooled.untilEpochSec() - cooled.triggeredAtEpochSec()).isEqualTo(900L);
         assertThat(store.activeFor("second", now)).isEmpty();
+    }
+
+    @Test
+    void failsOverOnUnsupportedModelEffortWithoutCoolingDownProvider() throws Exception {
+        String rawMarker = "PRIVATE_RAW_EFFORT_MARKER_9481";
+        String prompt = "SECRET_PROMPT_PAYLOAD_7321";
+        Path firstBin = writeExecutable(tempDir.resolve("first-effort-cli"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                if [ "$2:$4" = "tiny:high" ]; then
+                    echo 'PRIVATE_RAW_STDOUT_MARKER_9481'
+                    echo 'model tiny does not support reasoning effort high PRIVATE_RAW_EFFORT_MARKER_9481' >&2
+                    exit 1
+                fi
+                echo 'first-ok'
+                exit 0
+                """);
+        Path backupBin = writeExecutable(tempDir.resolve("backup-effort-cli"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo 'backup-ok'
+                exit 0
+                """);
+        AgentSpec first = new AgentSpec(
+                "first",
+                "first",
+                "vendor-a",
+                firstBin.toAbsolutePath().toString(),
+                List.of(),
+                List.of(),
+                List.of("--version"),
+                "--model",
+                "tiny",
+                Map.of(TaskPhase.CODE, 100),
+                List.of("java"),
+                true,
+                new AgentSpec.EffortSpec(AgentSpec.EffortSpec.Syntax.FLAG, "--effort", List.of("high", "low"))
+        );
+        AgentSpec backup = agent("backup", "vendor-b", backupBin, Map.of(TaskPhase.CODE, 40), List.of("docs"));
+        CooldownStore store = new CooldownStore(tempDir.resolve("effort-cooldowns.json"));
+        AgentRegistry registry = new AgentRegistry(store, List.of(first, backup), List.of(tempDir));
+        ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
+        FailoverExecutor failover = new FailoverExecutor(
+                new StrengthRouter(registry),
+                new CliRunner(registry),
+                store,
+                new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8), false, false, false)
+        );
+
+        ExecutionResult result = failover.executeWithFailover(
+                StrengthRouter.RoutingCriteria.simple(TaskPhase.CODE, "java effort failover"),
+                prompt,
+                tempDir,
+                false,
+                Duration.ofSeconds(20),
+                Map.of("first", new ModelOptions("tiny", "high"))
+        );
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.agentId()).isEqualTo("backup");
+        assertThat(result.stdout()).contains("backup-ok");
+        assertThat(result.failoverTrail()).containsExactly("first:model_unavailable", "backup:ok");
+
+        String uiText = uiOut.toString(StandardCharsets.UTF_8);
+        assertThat(uiText)
+                .contains("first", "model=tiny", "effort=high", "steam team")
+                .doesNotContain(rawMarker)
+                .doesNotContain(prompt);
+
+        long now = Instant.now().getEpochSecond();
+        assertThat(store.activeFor("first", now)).isEmpty();
+        assertThat(store.activeFor("backup", now)).isEmpty();
+
+        StrengthRouter.RoutingCriteria firstOnly = new StrengthRouter.RoutingCriteria(
+                TaskPhase.CODE, "java effort failover", Set.of("first"), null, null, null);
+
+        ExecutionResult allFail = failover.executeWithFailover(
+                firstOnly,
+                prompt,
+                tempDir,
+                false,
+                Duration.ofSeconds(20),
+                Map.of("first", new ModelOptions("tiny", "high"))
+        );
+        assertThat(allFail.isSuccess()).isFalse();
+        assertThat(allFail.stdout()).isEmpty();
+        assertThat(allFail.stderr())
+                .contains("first", "model=tiny", "effort=high")
+                .doesNotContain(rawMarker)
+                .doesNotContain(prompt);
+        assertThat(store.activeFor("first", Instant.now().getEpochSecond())).isEmpty();
+
+        ExecutionResult retryLow = failover.executeWithFailover(
+                firstOnly,
+                prompt,
+                tempDir,
+                false,
+                Duration.ofSeconds(20),
+                Map.of("first", new ModelOptions("tiny", "low"))
+        );
+        assertThat(retryLow.isSuccess()).isTrue();
+        assertThat(retryLow.exitCode()).isZero();
+        assertThat(retryLow.agentId()).isEqualTo("first");
+        assertThat(retryLow.stdout()).contains("first-ok");
     }
 
     private StrengthRouter router(List<AgentSpec> specs) {

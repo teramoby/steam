@@ -84,7 +84,9 @@ public final class CooldownStore {
             Map<String, CooldownEntry> active = new LinkedHashMap<>();
             if (raw != null) {
                 for (Map.Entry<String, CooldownEntry> e : raw.entrySet()) {
-                    if (e.getValue() != null && e.getValue().isActive(nowEpochSec)) {
+                    if (e.getValue() != null
+                            && e.getValue().kind() != FailureKind.MODEL_UNAVAILABLE
+                            && e.getValue().isActive(nowEpochSec)) {
                         active.put(e.getKey(), e.getValue());
                     }
                 }

@@ -9,6 +9,7 @@ import io.speedle.steam.agent.TeamConfigStore;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TeamConfig;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.RaceOutcome;
@@ -67,7 +68,153 @@ import picocli.CommandLine.Spec;
 public final class SteamCommand implements Callable<Integer> {
     static final ObjectMapper JSON = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
-    public static final class CommonOptions {
+    public static class RoleOptions {
+        @Spec(Spec.Target.MIXEE)
+        CommandSpec mixeeSpec;
+
+        @Option(names = {"--coordinator-model"},
+                description = "按 Agent 指定 Coordinator 模型（可重复，格式 AGENT=MODEL）")
+        List<String> coordinatorModels = new ArrayList<>();
+
+        @Option(names = {"--coordinator-effort"},
+                description = "按 Agent 指定 Coordinator 推理强度（可重复，格式 AGENT=LEVEL，如 claude=high）")
+        List<String> coordinatorEfforts = new ArrayList<>();
+
+        @Option(names = {"--worker-model"},
+                description = "按 Agent 指定 Worker 模型（可重复，格式 AGENT=MODEL）")
+        List<String> workerModels = new ArrayList<>();
+
+        @Option(names = {"--worker-effort"},
+                description = "按 Agent 指定 Worker 推理强度（可重复，格式 AGENT=LEVEL，如 codex=high）")
+        List<String> workerEfforts = new ArrayList<>();
+
+        private RoleOptions rootRoleOptions() {
+            if (mixeeSpec == null || mixeeSpec.root() == null) {
+                return null;
+            }
+            Object rootObj = mixeeSpec.root().userObject();
+            if (rootObj instanceof SteamCommand root && root.common != null && root.common != this) {
+                return root.common;
+            }
+            return null;
+        }
+
+        private boolean hasOwnAny() {
+            return !coordinatorModels.isEmpty()
+                    || !coordinatorEfforts.isEmpty()
+                    || !workerModels.isEmpty()
+                    || !workerEfforts.isEmpty();
+        }
+
+        boolean hasAny() {
+            RoleOptions root = rootRoleOptions();
+            return hasOwnAny() || (root != null && root.hasOwnAny());
+        }
+
+        Map<String, ModelOptions> parseCoordinatorOptions(AgentRegistry registry) {
+            RoleOptions root = rootRoleOptions();
+            List<String> models = root == null ? coordinatorModels : combine(root.coordinatorModels, coordinatorModels);
+            List<String> efforts = root == null ? coordinatorEfforts : combine(root.coordinatorEfforts, coordinatorEfforts);
+            return parseRoleOptions(
+                    registry, models, efforts,
+                    "--coordinator-model", "--coordinator-effort");
+        }
+
+        Map<String, ModelOptions> parseWorkerOptions(AgentRegistry registry) {
+            RoleOptions root = rootRoleOptions();
+            List<String> models = root == null ? workerModels : combine(root.workerModels, workerModels);
+            List<String> efforts = root == null ? workerEfforts : combine(root.workerEfforts, workerEfforts);
+            return parseRoleOptions(
+                    registry, models, efforts,
+                    "--worker-model", "--worker-effort");
+        }
+
+        private static List<String> combine(List<String> first, List<String> second) {
+            if (first == null || first.isEmpty()) {
+                return second;
+            }
+            if (second == null || second.isEmpty()) {
+                return first;
+            }
+            List<String> merged = new ArrayList<>(first.size() + second.size());
+            merged.addAll(first);
+            merged.addAll(second);
+            return merged;
+        }
+
+        private static Map<String, ModelOptions> parseRoleOptions(
+                AgentRegistry registry,
+                List<String> modelEntries,
+                List<String> effortEntries,
+                String modelFlag,
+                String effortFlag
+        ) {
+            Map<String, String> models = parseKeyValueList(registry, modelEntries, modelFlag);
+            Map<String, String> efforts = parseKeyValueList(registry, effortEntries, effortFlag);
+            Set<String> allIds = new LinkedHashSet<>();
+            allIds.addAll(models.keySet());
+            allIds.addAll(efforts.keySet());
+            Map<String, ModelOptions> result = new LinkedHashMap<>();
+            for (String id : allIds) {
+                result.put(id, new ModelOptions(models.get(id), efforts.get(id)));
+            }
+            return Map.copyOf(result);
+        }
+
+        private static Map<String, String> parseKeyValueList(
+                AgentRegistry registry,
+                List<String> entries,
+                String flagName
+        ) {
+            if (entries.isEmpty()) {
+                return Map.of();
+            }
+            Map<String, String> out = new LinkedHashMap<>();
+            for (String raw : entries) {
+                if (raw == null || raw.isBlank()) {
+                    throw new IllegalArgumentException(flagName + " requires non-blank AGENT=VALUE");
+                }
+                if (containsIsoControl(raw)) {
+                    throw new IllegalArgumentException(flagName + " must not contain control characters");
+                }
+                int eq = raw.indexOf('=');
+                if (eq <= 0 || eq == raw.length() - 1) {
+                    throw new IllegalArgumentException(flagName + " must use AGENT=VALUE format: " + raw);
+                }
+                String rawAgent = raw.substring(0, eq).trim();
+                String value = raw.substring(eq + 1).trim();
+                if (rawAgent.isEmpty() || value.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            flagName + " must have non-blank AGENT and VALUE: " + raw);
+                }
+                if ("auto".equalsIgnoreCase(rawAgent)) {
+                    throw new IllegalArgumentException(flagName + " does not accept 'auto' as agent ID");
+                }
+                String canonicalId = registry.findSpec(rawAgent)
+                        .orElseThrow(() -> new IllegalArgumentException(
+                                "Unknown agent for " + flagName + ": " + rawAgent))
+                        .id();
+                if (out.putIfAbsent(canonicalId, value) != null) {
+                    throw new IllegalArgumentException(
+                            "Duplicate " + flagName + " for agent: " + canonicalId);
+                }
+            }
+            return out;
+        }
+
+        private static boolean containsIsoControl(String s) {
+            for (int i = 0; i < s.length(); ) {
+                int cp = s.codePointAt(i);
+                if (Character.isISOControl(cp)) {
+                    return true;
+                }
+                i += Character.charCount(cp);
+            }
+            return false;
+        }
+    }
+
+    public static final class CommonOptions extends RoleOptions {
         @Option(names = {"-C", "--cwd"}, description = "目标工作目录（默认当前目录）")
         Path cwd = Path.of("").toAbsolutePath().normalize();
 
@@ -132,22 +279,29 @@ public final class SteamCommand implements Callable<Integer> {
             return Set.copyOf(set);
         }
 
-        TeamConfig loadTeam() {
+        TeamConfig loadTeam(AgentRegistry registry) {
+            Map<String, ModelOptions> coordOverrides = parseCoordinatorOptions(registry);
+            Map<String, ModelOptions> workerOverrides = parseWorkerOptions(registry);
             return new TeamConfigStore().loadEffective(
                     resolvedWorkspace(),
                     coordinator,
                     (workers == null || workers.isEmpty()) ? null : workers,
-                    maxParallel
+                    maxParallel,
+                    coordOverrides,
+                    workerOverrides,
+                    registry
             );
         }
 
         TeamConfig normalizedTeam(AgentRegistry registry) {
-            TeamConfig raw = loadTeam();
+            TeamConfig raw = loadTeam(registry);
             return new TeamConfig(
                     normalizeAgentId(registry, raw.coordinator()),
                     normalizeAgentIdList(registry, raw.backupCoordinators()),
                     normalizeAgentIdList(registry, raw.workers()),
-                    raw.maxParallelWorkers()
+                    raw.maxParallelWorkers(),
+                    raw.coordinatorOptions(),
+                    raw.workerOptions()
             );
         }
 
@@ -166,7 +320,9 @@ public final class SteamCommand implements Callable<Integer> {
                     Duration.ofSeconds(Math.max(5L, timeoutSeconds)),
                     team.coordinator(),
                     new LinkedHashSet<>(team.workers()),
-                    team.backupCoordinators()
+                    team.backupCoordinators(),
+                    team.coordinatorOptions(),
+                    team.workerOptions()
             );
         }
 
@@ -616,10 +772,25 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = {"--json"}, description = "以 JSON 输出当前团队")
         boolean json;
 
+        @Mixin
+        RoleOptions roleOptions = new RoleOptions();
+
         @Override
         public Integer call() throws Exception {
             Path ws = (cwd == null ? Path.of("") : cwd).toAbsolutePath().normalize();
             TeamConfigStore store = new TeamConfigStore();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            boolean hasRoleUpdates = roleOptions.hasAny();
+            boolean hasUpdates = setCoordinator != null
+                    || !setWorkers.isEmpty()
+                    || !setBackups.isEmpty()
+                    || setMaxParallel != null
+                    || hasRoleUpdates;
+
+            if (reset && hasUpdates) {
+                throw new IllegalArgumentException("--reset cannot be combined with update options");
+            }
             if (reset) {
                 if (global) {
                     store.clearGlobal();
@@ -631,8 +802,12 @@ public final class SteamCommand implements Callable<Integer> {
                             ? "已重置用户级团队配置，Coordinator / Workers 恢复为 auto。"
                             : "已重置项目团队配置（.steam/team.json），Coordinator / Workers 恢复为 auto。");
                 }
-            } else if (setCoordinator != null || !setWorkers.isEmpty() || !setBackups.isEmpty() || setMaxParallel != null) {
-                TeamConfig existing = (global ? store.loadGlobal() : store.loadProject(ws)).orElse(TeamConfig.autoDefaults());
+            } else if (hasUpdates) {
+                Map<String, ModelOptions> coordUpdates = roleOptions.parseCoordinatorOptions(registry);
+                Map<String, ModelOptions> workerUpdates = roleOptions.parseWorkerOptions(registry);
+                TeamConfig existing = global
+                        ? store.loadGlobal().orElse(TeamConfig.autoDefaults())
+                        : store.loadProjectEditBase(ws);
                 List<String> nextWorkers = existing.workers();
                 if (!setWorkers.isEmpty()) {
                     boolean autoWorkers = setWorkers.stream()
@@ -644,11 +819,17 @@ public final class SteamCommand implements Callable<Integer> {
                         ? (setBackups.stream().anyMatch(id -> id != null && "auto".equalsIgnoreCase(id.trim()))
                         ? List.of() : setBackups)
                         : existing.backupCoordinators();
+                Map<String, ModelOptions> nextCoordOptions = TeamConfigStore.mergeOptions(
+                        registry, existing.coordinatorOptions(), coordUpdates);
+                Map<String, ModelOptions> nextWorkerOptions = TeamConfigStore.mergeOptions(
+                        registry, existing.workerOptions(), workerUpdates);
                 TeamConfig updated = new TeamConfig(
                         setCoordinator != null ? setCoordinator : existing.coordinator(),
                         nextBackups,
                         nextWorkers,
-                        setMaxParallel != null ? setMaxParallel : existing.maxParallelWorkers()
+                        setMaxParallel != null ? setMaxParallel : existing.maxParallelWorkers(),
+                        nextCoordOptions,
+                        nextWorkerOptions
                 );
                 if (global) {
                     store.saveGlobal(updated);
@@ -668,28 +849,31 @@ public final class SteamCommand implements Callable<Integer> {
                 }
             }
 
-            CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
             boolean cliOverride = (coordinator != null && !coordinator.isBlank())
                     || (workers != null && !workers.isEmpty());
             TeamConfig effective = store.loadEffective(
                     ws,
                     coordinator,
                     (workers == null || workers.isEmpty()) ? null : workers,
-                    null
+                    null,
+                    Map.of(),
+                    Map.of(),
+                    registry
             );
             TeamConfig team = new TeamConfig(
                     CommonOptions.normalizeAgentId(registry, effective.coordinator()),
                     CommonOptions.normalizeAgentIdList(registry, effective.backupCoordinators()),
                     CommonOptions.normalizeAgentIdList(registry, effective.workers()),
-                    effective.maxParallelWorkers()
+                    effective.maxParallelWorkers(),
+                    effective.coordinatorOptions(),
+                    effective.workerOptions()
             );
             Map<String, Object> payload = teamPayload(registry, store, ws, team, cliOverride);
             if (json) {
                 System.out.println(JSON.writeValueAsString(payload));
-            } else if (!reset && setCoordinator == null && setWorkers.isEmpty() && setBackups.isEmpty() && setMaxParallel == null) {
+            } else if (!reset && !hasUpdates) {
                 printTeam(payload);
-            } else if (!json) {
+            } else {
                 System.out.println();
                 printTeam(payload);
             }
@@ -712,6 +896,9 @@ public final class SteamCommand implements Callable<Integer> {
             payload.put("failoverChain", failoverChain(team));
             payload.put("activeCoordinator", activeCoordinator(team, health, now));
             payload.put("maxParallelWorkers", team.maxParallelWorkers());
+            payload.put("coordinatorOptions", team.coordinatorOptions());
+            payload.put("workerOptions", team.workerOptions());
+            payload.put("coordinators", coordinatorRows(team, health, now));
             payload.put("workers", workerRows(team, health, now));
             return payload;
         }
@@ -741,12 +928,72 @@ public final class SteamCommand implements Callable<Integer> {
                         return backup;
                     }
                 }
+                if (!team.backupCoordinators().isEmpty()) {
+                    return null;
+                }
             }
             return health.stream()
                     .filter(h -> h.isHealthy(now))
                     .max(Comparator.comparingInt(h -> h.spec().strengthFor(TaskPhase.PLAN)))
                     .map(h -> h.spec().id())
-                    .orElse(team.isAutoCoordinator() ? "auto" : team.coordinator());
+                    .orElse(team.isAutoCoordinator() ? "auto" : null);
+        }
+
+        private static List<Map<String, Object>> coordinatorRows(TeamConfig team, List<AgentHealth> health, long now) {
+            List<Map<String, Object>> rows = new ArrayList<>();
+            Set<String> seen = new LinkedHashSet<>();
+            if (team.isAutoCoordinator()) {
+                for (AgentHealth h : health) {
+                    rows.add(buildCoordinatorRow(h, "auto", team.coordinatorOptions().get(h.spec().id()), now));
+                }
+                return rows;
+            }
+            addCoordinatorById(rows, seen, health, team.coordinator(), "primary", team.coordinatorOptions(), now);
+            if (team.backupCoordinators().isEmpty()) {
+                for (AgentHealth h : health) {
+                    addCoordinatorById(rows, seen, health, h.spec().id(), "fallback", team.coordinatorOptions(), now);
+                }
+            } else {
+                for (String backup : team.backupCoordinators()) {
+                    addCoordinatorById(rows, seen, health, backup, "backup", team.coordinatorOptions(), now);
+                }
+            }
+            return rows;
+        }
+
+        private static void addCoordinatorById(
+                List<Map<String, Object>> rows,
+                Set<String> seen,
+                List<AgentHealth> health,
+                String id,
+                String role,
+                Map<String, ModelOptions> coordinatorOptions,
+                long now
+        ) {
+            if (id == null || !seen.add(id)) {
+                return;
+            }
+            Optional<AgentHealth> match = health.stream().filter(h -> h.spec().id().equals(id)).findFirst();
+            match.ifPresent(h -> rows.add(buildCoordinatorRow(h, role, coordinatorOptions.get(id), now)));
+        }
+
+        private static Map<String, Object> buildCoordinatorRow(
+                AgentHealth h,
+                String role,
+                ModelOptions opts,
+                long now
+        ) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", h.spec().id());
+            row.put("role", role);
+            row.put("displayName", h.spec().displayName());
+            row.put("vendor", h.spec().vendor());
+            row.put("installed", h.installed());
+            row.put("healthy", h.isHealthy(now));
+            row.put("planStrength", h.spec().strengthFor(TaskPhase.PLAN));
+            row.put("reviewStrength", h.spec().strengthFor(TaskPhase.REVIEW));
+            putModelEffortFields(row, h.spec(), opts);
+            return row;
         }
 
         private static List<Map<String, Object>> workerRows(TeamConfig team, List<AgentHealth> health, long now) {
@@ -770,22 +1017,83 @@ public final class SteamCommand implements Callable<Integer> {
                 row.put("codeStrength", h.spec().strengthFor(TaskPhase.CODE));
                 row.put("planStrength", h.spec().strengthFor(TaskPhase.PLAN));
                 row.put("reviewStrength", h.spec().strengthFor(TaskPhase.REVIEW));
+                putModelEffortFields(row, h.spec(), team.workerOptions().get(h.spec().id()));
                 row.put("specialties", h.spec().specialties());
                 rows.add(row);
             }
             return rows;
         }
 
+        private static void putModelEffortFields(Map<String, Object> row, AgentSpec spec, ModelOptions opts) {
+            String configuredModel = opts == null ? null : opts.model();
+            String configuredEffort = opts == null ? null : opts.effort();
+            boolean hasAgentDefaultModel = spec.defaultModel() != null && !spec.defaultModel().isBlank();
+            String effectiveModel = configuredModel != null
+                    ? configuredModel
+                    : (hasAgentDefaultModel ? spec.defaultModel() : null);
+            String modelSource = configuredModel != null
+                    ? "configured"
+                    : (hasAgentDefaultModel ? "agent-default" : "cli-default");
+            row.put("configuredModel", configuredModel);
+            row.put("effectiveModel", effectiveModel);
+            row.put("modelSource", modelSource);
+            row.put("configuredEffort", configuredEffort);
+            row.put("effectiveEffort", configuredEffort);
+            row.put("effortSource", configuredEffort != null ? "configured" : "cli-default");
+        }
+
+        private static String formatModelDisplay(Map<?, ?> row) {
+            Object effective = row.get("effectiveModel");
+            Object source = row.get("modelSource");
+            if ("configured".equals(source) && effective != null) {
+                return String.valueOf(effective);
+            }
+            if ("agent-default".equals(source) && effective != null) {
+                return effective + " (agent default)";
+            }
+            return "(CLI default)";
+        }
+
+        private static String formatEffortDisplay(Map<?, ?> row) {
+            Object effective = row.get("effectiveEffort");
+            if ("configured".equals(row.get("effortSource")) && effective != null) {
+                return String.valueOf(effective);
+            }
+            return "(CLI default)";
+        }
+
         @SuppressWarnings("unchecked")
         private static void printTeam(Map<String, Object> payload) {
             System.out.println("Team source: " + payload.get("source"));
+            Object active = payload.get("activeCoordinator");
             System.out.println("Coordinator: " + payload.get("coordinator")
-                    + "  (active: " + payload.get("activeCoordinator") + ")");
+                    + "  (active: " + (active == null ? "(unavailable)" : active) + ")");
             Object chain = payload.get("failoverChain");
             System.out.println("Failover chain: " + (chain instanceof List<?> list
                     ? String.join(" -> ", list.stream().map(String::valueOf).toList())
                     : chain));
             System.out.println("maxParallelWorkers: " + payload.get("maxParallelWorkers"));
+            System.out.println("Coordinators:");
+            Object coordinators = payload.get("coordinators");
+            if (!(coordinators instanceof List<?> coordRows) || coordRows.isEmpty()) {
+                System.out.println("  (none)");
+            } else {
+                for (Object rowObj : coordRows) {
+                    if (!(rowObj instanceof Map<?, ?> row)) {
+                        continue;
+                    }
+                    String state = Boolean.TRUE.equals(row.get("healthy")) ? "READY"
+                            : (Boolean.TRUE.equals(row.get("installed")) ? "COOLDOWN" : "MISSING");
+                    System.out.printf("  %-12s %-8s %-10s PLAN=%-3s REVIEW=%-3s model=%-24s effort=%s%n",
+                            row.get("id"),
+                            row.get("role"),
+                            state,
+                            row.get("planStrength"),
+                            row.get("reviewStrength"),
+                            formatModelDisplay(row),
+                            formatEffortDisplay(row));
+                }
+            }
             System.out.println("Workers:");
             Object workers = payload.get("workers");
             if (!(workers instanceof List<?> rows) || rows.isEmpty()) {
@@ -798,13 +1106,15 @@ public final class SteamCommand implements Callable<Integer> {
                 }
                 String state = Boolean.TRUE.equals(row.get("healthy")) ? "READY"
                         : (Boolean.TRUE.equals(row.get("installed")) ? "COOLDOWN" : "MISSING");
-                System.out.printf("  %-12s %-18s %-10s CODE=%-3s PLAN=%-3s REVIEW=%-3s %s%n",
+                System.out.printf("  %-12s %-18s %-10s CODE=%-3s PLAN=%-3s REVIEW=%-3s model=%-24s effort=%-14s %s%n",
                         row.get("id"),
                         row.get("displayName"),
                         state,
                         row.get("codeStrength"),
                         row.get("planStrength"),
                         row.get("reviewStrength"),
+                        formatModelDisplay(row),
+                        formatEffortDisplay(row),
                         row.get("specialties"));
             }
         }

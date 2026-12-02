@@ -3,6 +3,7 @@ package io.speedle.steam.agent;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.speedle.steam.model.FailureKind;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class FailureClassifierTest {
@@ -70,5 +71,36 @@ class FailureClassifierTest {
 
         var silent = FailureClassifier.classify(0, "", "", false);
         assertThat(silent.kind()).isEqualTo(FailureKind.NONE);
+    }
+
+    @Test
+    void classifiesUnsupportedReasoningEffortAndAllowsSuccessfulProse() {
+        for (String stderr : List.of(
+                "Model tiny does not support effort",
+                "Unsupported effort: high",
+                "effort 'high' is not supported for this model",
+                "Unsupported value: 'reasoning.effort' does not support 'high' with this model",
+                "invalid value 'ultra' for '--effort'",
+                "model tiny does not support reasoning effort high",
+                "reasoning_effort is invalid")) {
+            var unsupported = FailureClassifier.classify(1, "", stderr, false);
+            assertThat(unsupported.kind())
+                    .as(stderr)
+                    .isEqualTo(FailureKind.MODEL_UNAVAILABLE);
+        }
+
+        var prose = FailureClassifier.classify(
+                0,
+                "Note: model tiny does not support reasoning effort high in older builds.",
+                "",
+                false);
+        assertThat(prose.kind()).isEqualTo(FailureKind.NONE);
+
+        var genericFailure = FailureClassifier.classify(
+                1,
+                "",
+                "Build failed despite best effort to compile module",
+                false);
+        assertThat(genericFailure.kind()).isEqualTo(FailureKind.EXECUTION_ERROR);
     }
 }

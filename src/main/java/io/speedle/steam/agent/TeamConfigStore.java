@@ -1,29 +1,35 @@
 package io.speedle.steam.agent;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TeamConfig;
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 /**
  * Loads and stores Coordinator-Worker team settings.
  *
- * <p>Precedence for {@link #loadEffective}: CLI flags ({@code --coordinator} / {@code --workers}
- * / max-parallel) override {@code <workspace>/.steam/team.json}, which overrides
- * {@code $XDG_CONFIG_HOME/steam/team.json} (or {@code ~/.config/steam/team.json}), which
- * overrides {@link TeamConfig#autoDefaults()}. A present file replaces the lower file entirely.
- * CLI flags overlay only the fields that were actually supplied. Backup coordinators always
- * come from the winning file.
+ * <p>Precedence for {@link #loadEffective}: CLI flags override {@code <workspace>/.steam/team.json},
+ * which overrides {@code $XDG_CONFIG_HOME/steam/team.json}, which overrides
+ * {@link TeamConfig#autoDefaults()}. Per-role {@link ModelOptions} maps merge field-by-field per
+ * canonical agent id: global &lt; project &lt; CLI overrides.
  */
 public final class TeamConfigStore {
     private static final ObjectMapper MAPPER = new ObjectMapper()
-            .enable(SerializationFeature.INDENT_OUTPUT);
+            .enable(SerializationFeature.INDENT_OUTPUT)
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
     private final Path configHome;
 
@@ -31,10 +37,6 @@ public final class TeamConfigStore {
         this(defaultConfigHome());
     }
 
-    /**
-     * @param configHome directory that contains {@code steam/team.json}
-     *                   (the XDG config home, not the {@code steam} subdirectory)
-     */
     public TeamConfigStore(Path configHome) {
         this.configHome = configHome == null ? defaultConfigHome() : configHome;
     }
@@ -56,14 +58,30 @@ public final class TeamConfigStore {
     }
 
     public Optional<TeamConfig> loadGlobal() {
-        return Optional.ofNullable(readQuiet(globalFile()));
+        return Optional.ofNullable(readStrict(globalFile()));
     }
 
     public Optional<TeamConfig> loadProject(Path workspace) {
-        if (workspace == null) {
-            return Optional.empty();
+        return workspace == null ? Optional.empty() : Optional.ofNullable(readStrict(projectFile(workspace)));
+    }
+
+    /**
+     * Returns the config a project-level edit should start from. An existing project file wins as a
+     * unit. Otherwise the user-level roster (coordinator, backups, workers, concurrency) seeds the
+     * new project file so an edit to one field does not reset the inherited roster. Model options
+     * are never copied from the user level; they keep inheriting at load time.
+     */
+    public TeamConfig loadProjectEditBase(Path workspace) {
+        TeamConfig project = loadProject(workspace).orElse(null);
+        if (project != null) {
+            return project;
         }
-        return Optional.ofNullable(readQuiet(projectFile(workspace)));
+        TeamConfig global = loadGlobal().orElse(null);
+        if (global == null) {
+            return TeamConfig.autoDefaults();
+        }
+        return new TeamConfig(global.coordinator(), global.backupCoordinators(), global.workers(),
+                global.maxParallelWorkers(), Map.of(), Map.of());
     }
 
     public TeamConfig loadEffective(
@@ -72,31 +90,82 @@ public final class TeamConfigStore {
             List<String> cliWorkers,
             Integer cliMaxParallel
     ) {
+        return loadEffective(workspace, cliCoordinator, cliWorkers, cliMaxParallel, null, null, null);
+    }
+
+    public TeamConfig loadEffective(
+            Path workspace,
+            String cliCoordinator,
+            List<String> cliWorkers,
+            Integer cliMaxParallel,
+            Map<String, ModelOptions> coordinatorOverrides,
+            Map<String, ModelOptions> workerOverrides,
+            AgentRegistry registry
+    ) {
+        AgentRegistry reg = registry != null ? registry : new AgentRegistry(null, workspace);
         TeamConfig base = TeamConfig.autoDefaults();
-        TeamConfig global = readQuiet(globalFile());
+        Path globalPath = globalFile();
+        TeamConfig global = readStrict(globalPath);
+        Map<String, ModelOptions> coordOpts = Map.of();
+        Map<String, ModelOptions> workerOpts = Map.of();
         if (global != null) {
             base = global;
+            coordOpts = canonicalizeLayer(reg, global.coordinatorOptions(), globalPath + " coordinatorOptions");
+            workerOpts = canonicalizeLayer(reg, global.workerOptions(), globalPath + " workerOptions");
         }
         if (workspace != null) {
-            TeamConfig project = readQuiet(projectFile(workspace));
+            Path projectPath = projectFile(workspace);
+            TeamConfig project = readStrict(projectPath);
             if (project != null) {
                 base = project;
+                coordOpts = mergeCanonical(coordOpts,
+                        canonicalizeLayer(reg, project.coordinatorOptions(), projectPath + " coordinatorOptions"));
+                workerOpts = mergeCanonical(workerOpts,
+                        canonicalizeLayer(reg, project.workerOptions(), projectPath + " workerOptions"));
             }
         }
+        coordOpts = mergeCanonical(coordOpts,
+                canonicalizeLayer(reg, coordinatorOverrides, "CLI coordinatorOptions"));
+        workerOpts = mergeCanonical(workerOpts,
+                canonicalizeLayer(reg, workerOverrides, "CLI workerOptions"));
+
+        validateOptions(reg, coordOpts, "effective coordinatorOptions");
+        validateOptions(reg, workerOpts, "effective workerOptions");
 
         String coordinator = hasText(cliCoordinator) ? cliCoordinator : base.coordinator();
         List<String> workers = base.workers();
-        int maxParallel = base.maxParallelWorkers();
         if (cliWorkers != null && !cliWorkers.isEmpty()) {
             boolean autoWorkers = cliWorkers.stream()
-                    .filter(id -> id != null && !id.isBlank())
+                    .filter(TeamConfigStore::hasText)
                     .anyMatch(id -> "auto".equalsIgnoreCase(id.trim()));
             workers = autoWorkers ? List.of() : cliWorkers;
         }
-        if (cliMaxParallel != null && cliMaxParallel > 0) {
-            maxParallel = cliMaxParallel;
+        int maxParallel = (cliMaxParallel != null && cliMaxParallel > 0)
+                ? cliMaxParallel
+                : base.maxParallelWorkers();
+
+        return new TeamConfig(coordinator, base.backupCoordinators(), workers, maxParallel, coordOpts, workerOpts);
+    }
+
+    /**
+     * Canonicalizes and merges two per-agent {@link ModelOptions} layers field-by-field.
+     *
+     * <p>Each layer is canonicalized via {@link AgentRegistry#findSpec(String)}, rejecting
+     * unknown ids, {@code auto}, {@code null} entries, and alias conflicts within the same layer.
+     * Model/effort combination validation is intentionally deferred until all layers are merged.
+     */
+    public static Map<String, ModelOptions> mergeOptions(
+            AgentRegistry registry,
+            Map<String, ModelOptions> lower,
+            Map<String, ModelOptions> upper
+    ) {
+        if (registry == null) {
+            throw new IllegalArgumentException("registry must not be null");
         }
-        return new TeamConfig(coordinator, base.backupCoordinators(), workers, maxParallel);
+        return mergeCanonical(
+                canonicalizeLayer(registry, lower, "lower options"),
+                canonicalizeLayer(registry, upper, "upper options")
+        );
     }
 
     public String describeSource(Path workspace, boolean cliOverride) {
@@ -106,47 +175,153 @@ public final class TeamConfigStore {
         if (workspace != null && Files.isRegularFile(projectFile(workspace))) {
             return "project";
         }
-        if (Files.isRegularFile(globalFile())) {
-            return "global";
-        }
-        return "auto";
+        return Files.isRegularFile(globalFile()) ? "global" : "auto";
     }
 
     public void saveProject(Path workspace, TeamConfig cfg) throws IOException {
         if (workspace == null) {
             throw new IOException("workspace is required to save a project team config");
         }
-        write(projectFile(workspace), cfg);
+        AgentRegistry reg = new AgentRegistry(null, workspace);
+        TeamConfig local = canonicalizeConfig(cfg, reg, "project");
+        Path globalPath = globalFile();
+        TeamConfig global = readStrict(globalPath);
+        Map<String, ModelOptions> effectiveCoord = global == null
+                ? local.coordinatorOptions()
+                : mergeCanonical(
+                        canonicalizeLayer(reg, global.coordinatorOptions(), globalPath + " coordinatorOptions"),
+                        local.coordinatorOptions());
+        Map<String, ModelOptions> effectiveWorker = global == null
+                ? local.workerOptions()
+                : mergeCanonical(
+                        canonicalizeLayer(reg, global.workerOptions(), globalPath + " workerOptions"),
+                        local.workerOptions());
+        validateOptions(reg, effectiveCoord, "project effective coordinatorOptions");
+        validateOptions(reg, effectiveWorker, "project effective workerOptions");
+        write(projectFile(workspace), local);
     }
 
     public void saveGlobal(TeamConfig cfg) throws IOException {
-        write(globalFile(), cfg);
+        AgentRegistry reg = new AgentRegistry(null, null);
+        TeamConfig local = canonicalizeConfig(cfg, reg, "global");
+        validateOptions(reg, local.coordinatorOptions(), "global coordinatorOptions");
+        validateOptions(reg, local.workerOptions(), "global workerOptions");
+        write(globalFile(), local);
     }
 
     public void clearProject(Path workspace) throws IOException {
-        if (workspace == null) {
-            return;
+        if (workspace != null) {
+            Files.deleteIfExists(projectFile(workspace));
         }
-        Files.deleteIfExists(projectFile(workspace));
     }
 
     public void clearGlobal() throws IOException {
         Files.deleteIfExists(globalFile());
     }
 
+    private static TeamConfig canonicalizeConfig(TeamConfig cfg, AgentRegistry reg, String scope) {
+        TeamConfig base = cfg == null ? TeamConfig.autoDefaults() : cfg;
+        return new TeamConfig(
+                base.coordinator(),
+                base.backupCoordinators(),
+                base.workers(),
+                base.maxParallelWorkers(),
+                canonicalizeLayer(reg, base.coordinatorOptions(), scope + " coordinatorOptions"),
+                canonicalizeLayer(reg, base.workerOptions(), scope + " workerOptions")
+        );
+    }
+
+    private static Map<String, ModelOptions> mergeCanonical(
+            Map<String, ModelOptions> lower,
+            Map<String, ModelOptions> upper
+    ) {
+        if (lower.isEmpty()) {
+            return upper;
+        }
+        if (upper.isEmpty()) {
+            return lower;
+        }
+        Map<String, ModelOptions> merged = new LinkedHashMap<>(lower);
+        upper.forEach((id, opts) -> merged.merge(id, opts, ModelOptions::merge));
+        return Collections.unmodifiableMap(merged);
+    }
+
+    private static void validateOptions(
+            AgentRegistry registry,
+            Map<String, ModelOptions> options,
+            String context
+    ) {
+        for (Map.Entry<String, ModelOptions> entry : options.entrySet()) {
+            AgentSpec spec = registry.findSpec(entry.getKey())
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            context + ": unknown agent id '" + entry.getKey() + "'"));
+            try {
+                CliRunner.validateOptions(spec, entry.getValue());
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(context + ": " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private static Map<String, ModelOptions> canonicalizeLayer(
+            AgentRegistry registry,
+            Map<String, ModelOptions> raw,
+            String context
+    ) {
+        if (raw == null || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, ModelOptions> out = new LinkedHashMap<>();
+        Map<String, String> seen = new LinkedHashMap<>();
+        for (Map.Entry<String, ModelOptions> entry : raw.entrySet()) {
+            String rawKey = entry.getKey();
+            if (!hasText(rawKey)) {
+                throw new IllegalArgumentException(context + ": agent id must not be null or blank");
+            }
+            String trimmedKey = rawKey.trim();
+            if ("auto".equalsIgnoreCase(trimmedKey)) {
+                throw new IllegalArgumentException(context + ": 'auto' is not a valid agent id for model options");
+            }
+            ModelOptions opts = entry.getValue();
+            if (opts == null) {
+                throw new IllegalArgumentException(
+                        context + ": model options for agent '" + trimmedKey + "' must not be null");
+            }
+            AgentSpec spec = registry.findSpec(trimmedKey)
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            context + ": unknown agent id '" + trimmedKey + "'"));
+            String canonicalId = spec.id().toLowerCase(Locale.ROOT);
+            String prev = seen.putIfAbsent(canonicalId, trimmedKey);
+            if (prev != null) {
+                throw new IllegalArgumentException(
+                        context + ": duplicate/conflicting agent entries '" + prev + "' and '"
+                                + trimmedKey + "' both resolve to '" + canonicalId + "'");
+            }
+            if (!opts.isEmpty()) {
+                out.put(canonicalId, opts);
+            }
+        }
+        return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
+    }
+
     private static boolean hasText(String raw) {
         return raw != null && !raw.isBlank();
     }
 
-    private TeamConfig readQuiet(Path file) {
+    private TeamConfig readStrict(Path file) {
         if (file == null || !Files.isRegularFile(file)) {
             return null;
         }
         try {
             TeamConfig cfg = MAPPER.readValue(file.toFile(), TeamConfig.class);
-            return cfg == null ? TeamConfig.autoDefaults() : cfg;
-        } catch (IOException ignored) {
-            return null;
+            if (cfg == null) {
+                throw new IllegalArgumentException(
+                        "Malformed team config file " + file + ": top-level value must be a JSON object");
+            }
+            return cfg;
+        } catch (IOException e) {
+            throw new IllegalArgumentException(
+                    "Malformed team config file " + file + ": " + e.getMessage(), e);
         }
     }
 

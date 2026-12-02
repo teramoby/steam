@@ -8,7 +8,7 @@ public enum FailureKind {
     RATE_LIMITED(true, true, 90),
     QUOTA_EXHAUSTED(true, true, 1800),
     AUTH_REQUIRED(true, true, 3600),
-    MODEL_UNAVAILABLE(true, true, 600),
+    MODEL_UNAVAILABLE(true, false, 0),
     TIMEOUT(true, false, 0),
     UNAVAILABLE(true, true, 300),
     EXECUTION_ERROR(true, false, 0);

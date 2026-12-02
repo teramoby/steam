@@ -95,7 +95,7 @@ public final class FailoverExecutor {
             boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
-            if (fk.isCooldownEligible() && !(modelUnavailable && !modelOptions.isEmpty())) {
+            if (fk.isCooldownEligible()) {
                 CooldownEntry cd = cooldownStore.record(
                         spec.id(),
                         fk,
@@ -103,7 +103,7 @@ public final class FailoverExecutor {
                         fk.name()
                 );
                 long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
-                String summary = modelDetail != null ? modelDetail : "触发 " + fk;
+                String summary = "触发 " + fk;
                 if (i + 1 < ranked.size()) {
                     String nextId = ranked.get(i + 1).spec().id();
                     ui.warn(spec.id(), summary + "（熔断冷却约 " + mins + "m）→ 自动切换至 [" + nextId + "] 接力执行");

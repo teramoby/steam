@@ -345,6 +345,78 @@ class TeamCoordinatorWorkerTest {
         assertCleanRepo(repo);
     }
 
+    @Test
+    void defaultCoordinatorModelRejectionAllowsSameCliAsOnlyWorker() throws Exception {
+        Path repo = tempDir.resolve("same-cli-worker-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path traceFile = tempDir.resolve("kiro-default-reject.log");
+        String workerBody = workerScript("marker.txt", "kiro-worker").substring("#!/bin/sh\n".length());
+        String kiroScript = """
+                #!/bin/sh
+                valid=0; p=""
+                for a in "$@"; do
+                  [ "$p" = "--model" ] && [ "$a" = "valid-worker-model" ] && valid=1
+                  p="$a"
+                done
+                if [ "$valid" = 1 ]; then
+                """ + workerBody + """
+                fi
+                /bin/cat >/dev/null
+                printf 'default-rejected\\n' >> 'TRACE_FILE'
+                printf 'unknown model\\n' >&2
+                exit 2
+                """.replace("TRACE_FILE", traceFile.toAbsolutePath().toString());
+
+        Path kiroBin = writeExecutable(tempDir.resolve("kiro-worker"), kiroScript);
+        Path claudeBin = writeExecutable(tempDir.resolve("claude-coord"), BACKUP_COORDINATOR);
+        AgentSpec kiro = agent("kiro-worker", "vendor-kiro", kiroBin, Map.of(
+                TaskPhase.PLAN, 99,
+                TaskPhase.CODE, 96,
+                TaskPhase.REVIEW, 99,
+                TaskPhase.JUDGE, 90
+        ));
+        AgentSpec claude = agent("claude-coord", "vendor-claude", claudeBin, Map.of(
+                TaskPhase.PLAN, 90,
+                TaskPhase.CODE, 10,
+                TaskPhase.REVIEW, 94,
+                TaskPhase.JUDGE, 90
+        ));
+
+        Path cooldownFile = tempDir.resolve("same-cli-cooldowns.json");
+        CooldownStore store = new CooldownStore(cooldownFile);
+        AgentRegistry registry = new AgentRegistry(store, List.of(kiro, claude), List.of(repo.getParent()));
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        OrchestratorEngine engine = new OrchestratorEngine(repo, registry, store, ui);
+
+        OrchestratorEngine.RunOutcome outcome = engine.run(
+                "Implement the marker file",
+                List.of(),
+                teamOptions("kiro-worker", List.of("claude-coord"), Set.of("kiro-worker"), true, 3,
+                        Map.of(),
+                        Map.of("kiro-worker", new ModelOptions("valid-worker-model", null)))
+        );
+
+        assertThat(traceFile).exists();
+        assertThat(Files.readString(traceFile, StandardCharsets.UTF_8)).contains("default-rejected");
+        assertThat(store.activeFor("kiro-worker", Instant.now().getEpochSecond())).isEmpty();
+        assertThat(outcome.mode()).isEqualTo("EXECUTE");
+        assertThat(outcome.plannerAgentId()).isEqualTo("claude-coord");
+        assertThat(outcome.allSucceeded()).isTrue();
+
+        OrchestratorEngine.TaskExecutionRecord task = record(outcome, "t1");
+        assertThat(task.authorAgentId()).isEqualTo("kiro-worker");
+        assertThat(task.reviewerAgentId()).isEqualTo("claude-coord");
+        assertThat(task.approved()).isTrue();
+        assertThat(task.merged()).isTrue();
+        assertThat(task.summary()).isEqualTo("Backup coordinator approved");
+        assertThat(repo.resolve("marker.txt")).content(StandardCharsets.UTF_8).isEqualTo("kiro-worker\n");
+        assertThat(git(repo, "branch", "--show-current").trim()).isEqualTo("main");
+        assertThat(git(repo, "ls-files")).contains("marker.txt");
+        assertCleanRepo(repo);
+    }
+
     private static String requireFlag(String flag, String value, String script) {
         String shebang = "#!/bin/sh\n";
         if (!script.startsWith(shebang)) {

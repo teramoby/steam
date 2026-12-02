@@ -7,6 +7,7 @@ import io.speedle.steam.git.WorktreeManager;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.RaceOutcome;
 import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskNode;
@@ -88,12 +89,36 @@ public final class OrchestratorEngine {
             Duration stepTimeout,
             String coordinatorAgent,
             Set<String> workerAgents,
-            List<String> backupCoordinators
+            List<String> backupCoordinators,
+            Map<String, ModelOptions> coordinatorOptions,
+            Map<String, ModelOptions> workerOptions
     ) {
         public OrchestrationOptions {
             allowedAgents = copySet(allowedAgents);
             workerAgents = copySet(workerAgents);
             backupCoordinators = backupCoordinators == null ? List.of() : List.copyOf(backupCoordinators);
+            coordinatorOptions = copyOptionsMap(coordinatorOptions);
+            workerOptions = copyOptionsMap(workerOptions);
+        }
+
+        public OrchestrationOptions(
+                Set<String> allowedAgents,
+                String preferredAgent,
+                boolean enableCrossReview,
+                boolean useWorktrees,
+                boolean directSingleTask,
+                int maxParallel,
+                int maxReviewRounds,
+                int raceCompetitors,
+                boolean applyWinner,
+                Duration stepTimeout,
+                String coordinatorAgent,
+                Set<String> workerAgents,
+                List<String> backupCoordinators
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, Map.of(), Map.of());
         }
 
         /**
@@ -129,6 +154,13 @@ public final class OrchestratorEngine {
             }
             return Collections.unmodifiableSet(new LinkedHashSet<>(values));
         }
+
+        private static Map<String, ModelOptions> copyOptionsMap(Map<String, ModelOptions> values) {
+            if (values == null || values.isEmpty()) {
+                return Map.of();
+            }
+            return Map.copyOf(values);
+        }
     }
 
     public record TaskExecutionRecord(
@@ -155,7 +187,7 @@ public final class OrchestratorEngine {
         String prompt = buildExplorePrompt(question, history);
         return failover.executeWithFailover(
                 coordinatorCriteria(TaskPhase.EXPLORE, question, opts),
-                prompt, workspace, false, opts.stepTimeout());
+                prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
     }
 
     public TaskPlan plan(String goal, List<String> history, OrchestrationOptions opts) {
@@ -163,7 +195,7 @@ public final class OrchestratorEngine {
         String prompt = buildPlanPrompt(goal, history, files, opts);
         ExecutionResult res = failover.executeWithFailover(
                 coordinatorCriteria(TaskPhase.PLAN, goal, opts),
-                prompt, workspace, false, opts.stepTimeout());
+                prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
         if (!res.isSuccess()) {
             throw new IllegalStateException("规划阶段所有可用 CLI 均执行失败: " + res.stderr());
         }
@@ -200,7 +232,7 @@ public final class OrchestratorEngine {
             String prompt = buildPlanPrompt(goal, history, files, opts);
             StrengthRouter.RoutingCriteria planCriteria = coordinatorCriteria(TaskPhase.PLAN, goal, opts);
             ExecutionResult planRes = failover.executeWithFailover(
-                    planCriteria, prompt, workspace, false, opts.stepTimeout());
+                    planCriteria, prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
             if (!planRes.isSuccess()) {
                 return new RunOutcome("PLAN_FAILED", planRes.agentId(),
                         planRes.stderr().trim(), List.of(), false);
@@ -261,7 +293,7 @@ public final class OrchestratorEngine {
                         TaskPhase.REVIEW, prompt, opts.allowedAgents(), blankToNull(opts.preferredAgent()), null, null)
                 : new StrengthRouter.RoutingCriteria(
                         TaskPhase.REVIEW, prompt, coordinatorAllowed(opts), coord, null, null, coordinatorChain(opts));
-        ExecutionResult res = failover.executeWithFailover(criteria, prompt, workspace, false, opts.stepTimeout());
+        ExecutionResult res = failover.executeWithFailover(criteria, prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
         ReviewVerdict parsed = parseReviewVerdict(res.stdout());
         return parsed.withParticipants(res.agentId(), "workspace");
     }
@@ -334,7 +366,7 @@ public final class OrchestratorEngine {
                         : new StrengthRouter.RoutingCriteria(
                                 TaskPhase.JUDGE, goal, Set.of(), null, firstContestant, firstVendor);
                 ExecutionResult judgeRes = failover.executeWithFailover(
-                        judgeCriteria, judgePrompt, workspace, false, opts.stepTimeout());
+                        judgeCriteria, judgePrompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
                 judgeId = judgeRes.agentId();
                 Optional<RaceOutcome.JudgeDecision> decisionOpt = JsonExtractor.extractObject(
                         judgeRes.stdout(), RaceOutcome.JudgeDecision.class, Set.of("winner", "rationale"));
@@ -401,13 +433,14 @@ public final class OrchestratorEngine {
                     "Deliver a clean, complete, verified solution.", List.of(), List.of(), ""), List.of())
                     : buildExplorePrompt(goal, List.of());
 
-            ExecutionResult res = runner.execute(
+            ModelOptions modelOptions = opts.workerOptions().getOrDefault(spec.id(), ModelOptions.EMPTY);
+            ExecutionResult res = runner.executeConfigured(
                     spec,
                     codeMode ? TaskPhase.CODE : TaskPhase.EXPLORE,
                     prompt,
                     execDir,
                     codeMode,
-                    null,
+                    modelOptions,
                     opts.stepTimeout(),
                     ui.isVerbose() ? ui::detail : null
             );
@@ -604,7 +637,7 @@ public final class OrchestratorEngine {
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
-                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout());
+                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions());
             combinedTrail.addAll(codeRes.failoverTrail());
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();
@@ -650,7 +683,7 @@ public final class OrchestratorEngine {
             StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
 
             ExecutionResult revRes = failover.executeWithFailover(
-                    reviewCriteria, reviewPrompt, handle.worktreePath(), false, opts.stepTimeout());
+                    reviewCriteria, reviewPrompt, handle.worktreePath(), false, opts.stepTimeout(), opts.coordinatorOptions());
             combinedTrail.addAll(revRes.failoverTrail());
             lastReviewer = revRes.agentId();
 

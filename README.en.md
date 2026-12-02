@@ -17,16 +17,47 @@ Steam discovers and invokes local installations of `claude`, `codex`, `cursor` (
 | Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | Split work by agent strengths, select an `assignedWorker` and review worker diffs. A backup coordinator can take over after a rate limit. |
 | Worker | `CODE` | Implement tasks in isolated Git worktrees. If the selected worker is rate-limited, fail over within the worker pool. |
 
-Configuration precedence: **CLI flags** (`--coordinator` / `--workers`) > **project configuration** (`<repo>/.steam/team.json`) > **user configuration** (`$XDG_CONFIG_HOME/steam/team.json`, defaulting to `~/.config/steam/team.json`) > **`auto`**.
+Configuration precedence: **CLI flags** (`--coordinator` / `--workers` / `--coordinator-model` / `--coordinator-effort` / `--worker-model` / `--worker-effort`) > **project configuration** (`<repo>/.steam/team.json`) > **user configuration** (`$XDG_CONFIG_HOME/steam/team.json`, defaulting to `~/.config/steam/team.json`) > **`auto`**.
 
 ```json
 {
   "coordinator": "agy",
   "backupCoordinators": ["claude", "codex"],
   "workers": ["kiro", "cursor", "codex"],
-  "maxParallelWorkers": 3
+  "maxParallelWorkers": 3,
+  "coordinatorOptions": {
+    "agy": { "model": "<agy-model>" },
+    "codex": { "model": "<codex-coordinator-model>", "effort": "high" }
+  },
+  "workerOptions": {
+    "kiro": { "model": "claude-haiku-5.5", "effort": "low" },
+    "codex": { "model": "<codex-worker-model>", "effort": "medium" }
+  }
 }
 ```
+
+### Per-role Model and Effort Options
+
+- **Saved flags (`steam team`)**: Repeatable `--coordinator-model AGENT=VALUE`, `--coordinator-effort AGENT=VALUE`, `--worker-model AGENT=VALUE`, and `--worker-effort AGENT=VALUE` flags persist into `team.json`. Arguments are validated before writing so invalid options leave existing configuration files untouched.
+- **One-shot flags (other commands)**: The same four flags on `steam`, `steam run`, `steam plan`, `steam review`, `steam race`, `steam ask`, and `steam repl` apply only to that invocation without modifying `team.json`.
+- **Per-field merge**: Options merge per field across user `team.json`, project `team.json`, and one-shot CLI flags (for example, if project `team.json` sets only `codex` `model`, `effort` is inherited from user `team.json`; a one-shot CLI override wins for that field).
+- **Distinct roles for the same agent**: A single agent (such as `codex`) can have independent `coordinatorOptions` and `workerOptions`.
+- **Unconfigured defaults**: If effective `model` is unspecified, it falls back to the agent's declared `defaultModel` when present, then to the underlying CLI's own default; unspecified `effort` uses the underlying CLI default.
+- **`auto` and failover**: Options are keyed by the **actual canonical agent ID** that runs (such as `agy`, `codex`, `kiro`, or `cursor`), never `auto`. This applies when `coordinator` is `auto`, when a backup coordinator takes over after failover (`coordinatorOptions`), and when worker failover selects another worker from the pool (`workerOptions`).
+
+Adapter model and effort support is summarized below. Available models and effort levels depend on your account and provider.
+
+| Adapter | Model | Effort | Notes |
+| --- | --- | --- | --- |
+| Kiro / AGY / Claude | `--model` | `--effort` (`low`, `medium`, `high`, `xhigh`, `max`) | `kiro` targets Kiro CLI v3.8.1. Run `kiro-cli chat --list-models` to inspect your local account |
+| Codex | `exec -m` | `-c model_reasoning_effort` | Supported levels depend on provider |
+| Cursor | `--model` | `MODEL[effort=LEVEL]` | Requires an effective model from role options or `AgentSpec.defaultModel` |
+| DSH | `provider/model` | Process-scoped `--patch` | Requires `provider/model` (e.g., `deepseek-official/deepseek-flash`), leaves user config untouched, requires an effective model |
+| Gemini | `--model` | Not supported | Model flag only |
+
+Custom `AgentSpec` definitions may declare an optional `effort` object (such as `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`). Existing specs without `effort` keep their previous defaults.
+
+Aliases (`kiro-cli` -> `kiro`, `cursor-agent` / `cursor-cli` -> `cursor`, `claude-code` -> `claude`) canonicalize to the same agent ID. Duplicate fields for the same canonical ID within one layer are rejected.
 
 ## Features
 
@@ -118,15 +149,25 @@ sh scripts/install.sh # pass the same /absolute/prefix if customized
 
 ```bash
 # Inspect or save your coordinator, backups and worker pool
+# Available models depend on your account (run kiro-cli chat --list-models for Kiro)
+# Replace <...> placeholders with provider-accepted model IDs
 steam team
-steam team --set-coordinator agy --set-workers kiro,cursor,codex --set-backups claude
+steam team --set-coordinator agy --set-workers kiro-cli,cursor,codex --set-backups claude,codex \
+  --coordinator-model 'agy=<agy-model>' \
+  --coordinator-model 'codex=<codex-coordinator-model>' --coordinator-effort codex=high \
+  --worker-model kiro-cli=claude-haiku-5.5 --worker-effort kiro-cli=low \
+  --worker-model 'codex=<codex-worker-model>' --worker-effort codex=medium
 steam team --set-coordinator claude --set-workers kiro --global
 steam team --reset
 
 # Let the coordinator plan; workers code in isolated worktrees;
 # integrate changes after review
 steam "Add null-safe handling and unit tests to StringUtils"
-steam --coordinator agy --workers kiro,cursor "Change the default port to 9090"
+steam --coordinator agy --workers kiro-cli,codex \
+  --coordinator-model 'agy=<agy-model>' \
+  --worker-model kiro-cli=claude-haiku-5.5 --worker-effort kiro-cli=low \
+  --worker-model 'codex=<codex-worker-model>' --worker-effort codex=medium \
+  "Change the default port to 9090"
 
 # Run a single task directly, without decomposition
 steam --direct "Change the default port in the configuration file to 9090"

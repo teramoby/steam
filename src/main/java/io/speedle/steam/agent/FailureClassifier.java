@@ -36,6 +36,13 @@ public final class FailureClassifier {
             "(?i)(?:model[\\s_]+not[\\s_]+found|invalidmodelerror|invalid\\s+model"
                     + "|unknown\\s+model|model\\s+.*\\s+is\\s+not\\s+available|unsupported\\s+model)"
     );
+    private static final String EFFORT_TOKEN = "(?:--?|\\b)(?:reasoning[\\s_.-]*)?effort(?:\\s+level)?\\b";
+    private static final Pattern EFFORT_PATTERN = Pattern.compile(
+            "(?i)(?:unsupported\\s+['\"]?" + EFFORT_TOKEN
+                    + "|" + EFFORT_TOKEN + "['\"]?[^\\r\\n]{0,80}(?:not\\s+supported|unsupported|does\\s+not\\s+support|is\\s+invalid)"
+                    + "|model[^\\r\\n]{0,80}does\\s+not\\s+support[^\\r\\n]{0,80}" + EFFORT_TOKEN
+                    + "|invalid\\s+(?:value[^\\r\\n]{0,60}for\\s+['\"]?" + EFFORT_TOKEN + "|['\"]?" + EFFORT_TOKEN + "))"
+    );
 
     private FailureClassifier() {}
 
@@ -78,7 +85,7 @@ public final class FailureClassifier {
                         FailureKind.AUTH_REQUIRED.defaultCooldownSeconds(),
                         summarize(combined, "authentication required"));
             }
-            if (MODEL_PATTERN.matcher(combined).find()) {
+            if (MODEL_PATTERN.matcher(combined).find() || EFFORT_PATTERN.matcher(combined).find()) {
                 return new Classification(FailureKind.MODEL_UNAVAILABLE,
                         FailureKind.MODEL_UNAVAILABLE.defaultCooldownSeconds(),
                         summarize(combined, "model unavailable"));

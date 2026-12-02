@@ -17,16 +17,47 @@
 | Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | 按特长拆任务、指定 `assignedWorker`、审查 Worker Diff。429 时备用 Coordinator 接管。 |
 | Worker | `CODE` | 在独立 Git Worktree 中改代码。指定 Worker 限流时，在 Worker 池内自动故障转移。 |
 
-配置优先级：`CLI flags` (`--coordinator` / `--workers`) > `<repo>/.steam/team.json` > `$XDG_CONFIG_HOME/steam/team.json`（默认 `~/.config/steam/team.json`）> `auto`。
+配置优先级：`CLI flags` (`--coordinator` / `--workers` / `--coordinator-model` / `--coordinator-effort` / `--worker-model` / `--worker-effort`) > `<repo>/.steam/team.json` > `$XDG_CONFIG_HOME/steam/team.json`（默认 `~/.config/steam/team.json`）> `auto`。
 
 ```json
 {
   "coordinator": "agy",
   "backupCoordinators": ["claude", "codex"],
   "workers": ["kiro", "cursor", "codex"],
-  "maxParallelWorkers": 3
+  "maxParallelWorkers": 3,
+  "coordinatorOptions": {
+    "agy": { "model": "<agy-model>" },
+    "codex": { "model": "<codex-coordinator-model>", "effort": "high" }
+  },
+  "workerOptions": {
+    "kiro": { "model": "claude-haiku-5.5", "effort": "low" },
+    "codex": { "model": "<codex-worker-model>", "effort": "medium" }
+  }
 }
 ```
+
+### 按角色配置模型与推理强度（Model / Effort）
+
+- **持久化保存（`steam team`）**：在 `steam team` 中使用可重复参数 `--coordinator-model AGENT=VALUE`、`--coordinator-effort AGENT=VALUE`、`--worker-model AGENT=VALUE`、`--worker-effort AGENT=VALUE` 写入 `team.json`；写入前会校验规范 ID 与参数能力，校验失败不会修改现有文件。
+- **单次覆盖（其他子命令）**：在 `steam`、`steam run`、`steam plan`、`steam review`、`steam race`、`steam ask`、`steam repl` 中传入相同的 4 个参数，仅对本次执行生效，不落盘。
+- **按字段合并**：用户级 `team.json`、项目级 `team.json` 与单次 CLI 参数按字段合并（例如项目级仅设置 `codex` 的 `model` 时，`effort` 继承自用户级；单次 CLI 覆盖仅对该字段生效）。
+- **同一 CLI 区分角色**：同一个 Agent（例如 `codex`）可以分别配置独立的 `coordinatorOptions` 与 `workerOptions`，互不干扰。
+- **未配置时的回退**：有效 `model` 未指定时，优先回退到 Agent 声明的 `defaultModel`（如有），再回退到底层 CLI 自身默认值；未指定 `effort` 时沿用底层 CLI 默认值。
+- **`auto` 与故障转移**：选项按**实际执行的规范 Agent ID**（如 `agy`、`codex`、`kiro`、`cursor`）查找，不支持以 `auto` 作为 key；`coordinator` 为 `auto`、备用 Coordinator 接管（读取 `coordinatorOptions`）或 Worker 池故障转移到其他 Worker（读取 `workerOptions`）时，均按实际接管的 Agent ID 应用对应配置。
+
+各适配器支持的模型与推理强度参数如下表所示，具体可用模型与档位取决于对应账号与服务商。
+
+| 适配器 | 模型参数 | 推理强度 | 说明 |
+| --- | --- | --- | --- |
+| Kiro / AGY / Claude | `--model` | `--effort`（`low` / `medium` / `high` / `xhigh` / `max`） | `kiro` 对应 Kiro CLI v3.8.1，可用模型取决于账号，可运行 `kiro-cli chat --list-models` 查看 |
+| Codex | `exec -m` | `-c model_reasoning_effort` | 档位以服务商支持为准 |
+| Cursor | `--model` | `MODEL[effort=LEVEL]` | 需由角色配置或 `AgentSpec.defaultModel` 提供有效模型 |
+| DSH | `provider/model` | 进程级 `--patch` | 需完整 `provider/model`（如 `deepseek-official/deepseek-flash`），不改用户配置，需有效模型 |
+| Gemini | `--model` | 不支持 | 仅支持模型参数 |
+
+自定义 `AgentSpec` 可通过可选的 `effort` 字段声明参数格式（例如 `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`），未声明时沿用默认行为。
+
+别名（`kiro-cli` -> `kiro`、`cursor-agent` / `cursor-cli` -> `cursor`、`claude-code` -> `claude`）会自动归一化为规范 ID。同一配置层内重复指定同一规范 ID 的同一字段会被拒绝。
 
 ## 核心特性
 
@@ -118,14 +149,23 @@ sh scripts/install.sh # 如使用了自定义前缀，请传入相同的 /absolu
 
 ```bash
 # 查看 / 保存团队：Coordinator、故障转移链、Worker 池的健康状态与特长分
+# 可用模型取决于账号，Kiro 可运行 kiro-cli chat --list-models 查看，其余 <...> 请替换为对应模型 ID
 steam team
-steam team --set-coordinator agy --set-workers kiro,cursor,codex --set-backups claude
+steam team --set-coordinator agy --set-workers kiro-cli,cursor,codex --set-backups claude,codex \
+  --coordinator-model 'agy=<agy-model>' \
+  --coordinator-model 'codex=<codex-coordinator-model>' --coordinator-effort codex=high \
+  --worker-model kiro-cli=claude-haiku-5.5 --worker-effort kiro-cli=low \
+  --worker-model 'codex=<codex-worker-model>' --worker-effort codex=medium
 steam team --set-coordinator claude --set-workers kiro --global
 steam team --reset
 
 # 单条任务：Coordinator 拆解，Workers 在隔离 Worktree 编码，审查通过后合入
 steam "为 StringUtils 增加空安全处理并补齐单元测试"
-steam --coordinator agy --workers kiro,cursor "把默认端口改为 9090"
+steam --coordinator agy --workers kiro-cli,codex \
+  --coordinator-model 'agy=<agy-model>' \
+  --worker-model kiro-cli=claude-haiku-5.5 --worker-effort kiro-cli=low \
+  --worker-model 'codex=<codex-worker-model>' --worker-effort codex=medium \
+  "把默认端口改为 9090"
 
 # 单任务直跑（跳过拆解）
 steam --direct "把配置文件中的默认端口改为 9090"

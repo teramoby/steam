@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.RaceOutcome;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
@@ -168,6 +170,103 @@ class WorktreeAndOrchestratorTest {
         assertCleanRepo(repo);
     }
 
+    @Test
+    void pureQuestionRaceAndAskPassDistinctWorkerAndCoordinatorModels() throws Exception {
+        Path repo = tempDir.resolve("question-race-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-model-cli"), """
+                #!/bin/sh
+                if [ "$1" = "--version" ]; then
+                  printf '1.0\\n'
+                  exit 0
+                fi
+                /bin/cat >/dev/null
+                if [ "$1" != "--model" ] || [ -z "$2" ]; then
+                  exit 1
+                fi
+                printf 'alpha-answer:%s\\n' "$2"
+                exit 0
+                """);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-model-cli"), """
+                #!/bin/sh
+                if [ "$1" = "--version" ]; then
+                  printf '1.0\\n'
+                  exit 0
+                fi
+                /bin/cat >/dev/null
+                if [ "$1" != "--model" ] || [ "$2" != "beta-worker-model" ]; then
+                  exit 1
+                fi
+                printf 'beta-answer:%s\\n' "$2"
+                exit 0
+                """);
+        Path judgeBin = writeExecutable(tempDir.resolve("judge-model-cli"), """
+                #!/bin/sh
+                if [ "$1" = "--version" ]; then
+                  printf '1.0\\n'
+                  exit 0
+                fi
+                /bin/cat >/dev/null
+                if [ "$1" != "--model" ] || [ "$2" != "judge-coord-model" ]; then
+                  exit 1
+                fi
+                printf '{"winner":"beta","rationale":"Judged with %s","scores":{"alpha":80,"beta":94}}\\n' "$2"
+                exit 0
+                """);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, "--model", Map.of(
+                TaskPhase.EXPLORE, 95,
+                TaskPhase.CODE, 96,
+                TaskPhase.JUDGE, 40
+        ));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, "--model", Map.of(
+                TaskPhase.EXPLORE, 90,
+                TaskPhase.CODE, 90,
+                TaskPhase.JUDGE, 40
+        ));
+        AgentSpec judge = agent("judge", "vendor-c", judgeBin, "--model", Map.of(
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 95
+        ));
+
+        OrchestratorEngine.OrchestrationOptions opts = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(), null, true, true, false, 3, 2, 2, true, Duration.ofSeconds(30),
+                alpha.id(), Set.of(), List.of(),
+                Map.of(
+                        alpha.id(), new ModelOptions("alpha-coord-model", null),
+                        judge.id(), new ModelOptions("judge-coord-model", null)
+                ),
+                Map.of(
+                        alpha.id(), new ModelOptions("alpha-worker-model", null),
+                        beta.id(), new ModelOptions("beta-worker-model", null)
+                )
+        );
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("question-race-cooldowns.json"), alpha, beta, judge);
+        RaceOutcome race = engine.race("How does steam route tasks?", opts);
+
+        assertThat(race.winnerAgentId()).isEqualTo("beta");
+        assertThat(race.judgeAgentId()).isEqualTo("judge");
+        assertThat(race.rationale()).isEqualTo("Judged with judge-coord-model");
+        assertThat(race.scores()).containsEntry("alpha", 80).containsEntry("beta", 94);
+        assertThat(race.appliedToWorkspace()).isFalse();
+        assertThat(race.candidates()).hasSize(2).allMatch(RaceOutcome.CandidateResult::succeeded);
+        assertThat(race.candidates())
+                .extracting(RaceOutcome.CandidateResult::agentId, RaceOutcome.CandidateResult::summaryText)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("alpha", "alpha-answer:alpha-worker-model"),
+                        org.assertj.core.groups.Tuple.tuple("beta", "beta-answer:beta-worker-model")
+                );
+
+        ExecutionResult ask = engine.ask("How does steam route tasks?", List.of(), opts);
+        assertThat(ask.isSuccess()).isTrue();
+        assertThat(ask.agentId()).isEqualTo("alpha");
+        assertThat(ask.stdout().trim()).isEqualTo("alpha-answer:alpha-coord-model");
+        assertCleanRepo(repo);
+    }
+
     private static String raceScript(String id) {
         return """
                 #!/bin/sh
@@ -209,6 +308,10 @@ class WorktreeAndOrchestratorTest {
     }
 
     private static AgentSpec agent(String id, String vendor, Path executable, Map<TaskPhase, Integer> strengths) {
+        return agent(id, vendor, executable, null, strengths);
+    }
+
+    private static AgentSpec agent(String id, String vendor, Path executable, String modelFlag, Map<TaskPhase, Integer> strengths) {
         return new AgentSpec(
                 id,
                 id,
@@ -217,7 +320,7 @@ class WorktreeAndOrchestratorTest {
                 List.of(),
                 List.of(),
                 List.of("--version"),
-                null,
+                modelFlag,
                 null,
                 strengths,
                 List.of("modules"),

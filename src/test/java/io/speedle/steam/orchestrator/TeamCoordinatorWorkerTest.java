@@ -8,6 +8,7 @@ import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.TeamConfigStore;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.OutputStream;
@@ -227,8 +228,8 @@ class TeamCoordinatorWorkerTest {
         Files.createDirectories(repo);
         initRepo(repo);
 
-        Path agyBin = writeExecutable(tempDir.resolve("agy-coord"), QUOTA_COORDINATOR);
-        Path claudeBin = writeExecutable(tempDir.resolve("claude-coord"), BACKUP_COORDINATOR);
+        Path agyBin = writeExecutable(tempDir.resolve("agy-coord"), requireFlag("--model", "primary-model", QUOTA_COORDINATOR));
+        Path claudeBin = writeExecutable(tempDir.resolve("claude-coord"), requireFlag("--model", "backup-model", BACKUP_COORDINATOR));
         Path kiroBin = writeExecutable(tempDir.resolve("kiro-worker"), workerScript("marker.txt", "kiro-worker"));
         AgentSpec agy = agent("agy-coord", "vendor-agy", agyBin, Map.of(
                 TaskPhase.PLAN, 99,
@@ -257,7 +258,10 @@ class TeamCoordinatorWorkerTest {
         OrchestratorEngine.RunOutcome outcome = engine.run(
                 "Implement the marker file",
                 List.of(),
-                teamOptions("agy-coord", List.of("claude-coord"), Set.of("kiro-worker"))
+                teamOptions("agy-coord", List.of("claude-coord"), Set.of("kiro-worker"), true, 3,
+                        Map.of("agy-coord", new ModelOptions("primary-model", null),
+                                "claude-coord", new ModelOptions("backup-model", null)),
+                        Map.of())
         );
 
         assertThat(store.activeFor("agy-coord", Instant.now().getEpochSecond())).isPresent();
@@ -277,6 +281,86 @@ class TeamCoordinatorWorkerTest {
         assertThat(git(repo, "branch", "--show-current").trim()).isEqualTo("main");
         assertThat(git(repo, "ls-files")).contains("marker.txt");
         assertCleanRepo(repo);
+    }
+
+    @Test
+    void kiroCoordinatorAndWorkerPoolDeliverDistinctModelAndEffortFlags() throws Exception {
+        Path repo = tempDir.resolve("kiro-options-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String kiroScript = """
+                #!/bin/sh
+                m=""; e=""
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    --model) m="$2"; shift 2 ;;
+                    --effort) e="$2"; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  [ "$m" = "coord-model" ] && [ "$e" = "high" ] || { printf 'bad coord flags: %s/%s\\n' "$m" "$e" >&2; exit 2; }
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"Assign claude","directResponse":null,"tasks":[{"id":"t1","title":"Write out","description":"Create out.txt","acceptance":"out.txt exists","dependsOn":[],"targetFiles":["out.txt"],"preferredSpecialty":"code","assignedWorker":"claude"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  [ "$m" = "worker-model" ] && [ "$e" = "low" ] || { printf 'bad worker flags: %s/%s\\n' "$m" "$e" >&2; exit 2; }
+                  printf '%s\\n' "$m:$e" > out.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                exit 2
+                """;
+        Path kiroBin = writeExecutable(tempDir.resolve("kiro-cli"), kiroScript);
+        Path claudeBin = writeExecutable(tempDir.resolve("claude"),
+                requireFlag("--model", "claude-model", requireFlag("--effort", "medium", QUOTA_COORDINATOR)));
+
+        AgentSpec kiro = agent("kiro", "kiro", kiroBin, List.of("chat", "--v2", "--no-interactive"),
+                Map.of(TaskPhase.PLAN, 95, TaskPhase.CODE, 90, TaskPhase.REVIEW, 85));
+        AgentSpec claude = agent("claude", "anthropic", claudeBin, List.of("-p"),
+                Map.of(TaskPhase.PLAN, 80, TaskPhase.CODE, 95, TaskPhase.REVIEW, 90));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("kiro-options-cooldowns.json"), kiro, claude);
+        OrchestratorEngine.RunOutcome outcome = engine.run(
+                "Create out.txt",
+                List.of(),
+                teamOptions("kiro", List.of(), Set.of("claude", "kiro"), false, 1,
+                        Map.of("kiro", new ModelOptions("coord-model", "high")),
+                        Map.of("claude", new ModelOptions("claude-model", "medium"),
+                                "kiro", new ModelOptions("worker-model", "low")))
+        );
+
+        assertThat(outcome.mode()).isEqualTo("EXECUTE");
+        assertThat(outcome.plannerAgentId()).isEqualTo("kiro");
+        assertThat(outcome.allSucceeded()).isTrue();
+        OrchestratorEngine.TaskExecutionRecord task = record(outcome, "t1");
+        assertThat(task.authorAgentId()).isEqualTo("kiro");
+        assertThat(task.failoverTrail()).containsExactly("claude:quota_exhausted", "kiro:ok");
+        assertThat(task.approved()).isTrue();
+        assertThat(task.merged()).isTrue();
+        assertThat(repo.resolve("out.txt")).content(StandardCharsets.UTF_8).isEqualTo("worker-model:low\n");
+        assertThat(git(repo, "ls-files")).contains("out.txt");
+        assertCleanRepo(repo);
+    }
+
+    private static String requireFlag(String flag, String value, String script) {
+        String shebang = "#!/bin/sh\n";
+        if (!script.startsWith(shebang)) {
+            throw new IllegalArgumentException("Expected #!/bin/sh shebang");
+        }
+        String check = """
+                ok=0; p=""
+                for a in "$@"; do
+                  [ "$p" = "FLAG" ] && [ "$a" = "VALUE" ] && ok=1
+                  p="$a"
+                done
+                [ "$ok" = 1 ] || { printf 'missing FLAG VALUE\\n' >&2; exit 2; }
+                """
+                .replace("FLAG", flag)
+                .replace("VALUE", value);
+        return shebang + check + script.substring(shebang.length());
     }
 
     private static String workerScript(String fileName, String body) {
@@ -300,20 +384,34 @@ class TeamCoordinatorWorkerTest {
             List<String> backups,
             Set<String> workers
     ) {
+        return teamOptions(coordinator, backups, workers, true, 3, Map.of(), Map.of());
+    }
+
+    private static OrchestratorEngine.OrchestrationOptions teamOptions(
+            String coordinator,
+            List<String> backups,
+            Set<String> workers,
+            boolean enableCrossReview,
+            int maxParallel,
+            Map<String, ModelOptions> coordinatorOptions,
+            Map<String, ModelOptions> workerOptions
+    ) {
         return new OrchestratorEngine.OrchestrationOptions(
                 Set.of(),
                 null,
-                true,
+                enableCrossReview,
                 true,
                 false,
-                3,
+                maxParallel,
                 2,
                 2,
                 true,
                 Duration.ofSeconds(30),
                 coordinator,
                 workers,
-                backups
+                backups,
+                coordinatorOptions,
+                workerOptions
         );
     }
 
@@ -325,19 +423,29 @@ class TeamCoordinatorWorkerTest {
     }
 
     private static AgentSpec agent(String id, String vendor, Path executable, Map<TaskPhase, Integer> strengths) {
+        return agent(id, vendor, executable, List.of(), strengths);
+    }
+
+    private static AgentSpec agent(String id, String vendor, Path executable, List<String> args, Map<TaskPhase, Integer> strengths) {
+        AgentSpec.EffortSpec effort = BuiltInAgents.defaults().stream()
+                .filter(spec -> id.equals(spec.id()))
+                .findFirst()
+                .map(AgentSpec::effort)
+                .orElse(null);
         return new AgentSpec(
                 id,
                 id,
                 vendor,
                 executable.toAbsolutePath().toString(),
-                List.of(),
-                List.of(),
+                args,
+                args,
                 List.of("--version"),
-                null,
+                "--model",
                 null,
                 strengths,
                 List.of("code"),
-                true
+                true,
+                effort
         );
     }
 

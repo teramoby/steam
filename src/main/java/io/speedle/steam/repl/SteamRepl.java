@@ -6,6 +6,7 @@ import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.RaceOutcome;
 import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskNode;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
@@ -56,6 +58,8 @@ public final class SteamRepl {
     private boolean crossReviewEnabled;
     private String coordinatorAgent;
     private final LinkedHashSet<String> workerAgents;
+    private final Map<String, ModelOptions> coordinatorOptions;
+    private final Map<String, ModelOptions> workerOptions;
 
     public SteamRepl(
             Path workspace,
@@ -98,6 +102,8 @@ public final class SteamRepl {
         this.backupCoordinators = new ArrayList<>(effective.backupCoordinators());
         this.workerAgents = new LinkedHashSet<>(effective.workers());
         this.maxParallelWorkers = Math.max(1, effective.maxParallelWorkers());
+        this.coordinatorOptions = effective.coordinatorOptions();
+        this.workerOptions = effective.workerOptions();
     }
 
     public int runLoop() {
@@ -206,7 +212,7 @@ public final class SteamRepl {
                 System.out.println("Coordinator 已恢复为 auto（按 PLAN 特长自动选择，429 时故障转移）。");
             } else {
                 coordinatorAgent = canonical(arg);
-                System.out.println("Coordinator: " + coordinatorAgent + "（遇 429/配额耗尽会自动切换备用 Coordinator）");
+                System.out.println("Coordinator: " + formatMember(coordinatorAgent, coordinatorOptions) + "（遇 429/配额耗尽会自动切换备用 Coordinator）");
             }
             return true;
         }
@@ -298,7 +304,9 @@ public final class SteamRepl {
                 timeout,
                 coordinatorAgent,
                 new LinkedHashSet<>(workerAgents),
-                List.copyOf(backupCoordinators)
+                List.copyOf(backupCoordinators),
+                coordinatorOptions,
+                workerOptions
         );
     }
 
@@ -329,7 +337,7 @@ public final class SteamRepl {
         System.out.println("Coordinator: " + coordinatorLabel());
         System.out.println("Failover: " + (backupCoordinators.isEmpty()
                 ? "(auto among healthy CLIs)"
-                : String.join(" -> ", backupCoordinators)));
+                : formatBackupCoordinators()));
         System.out.println("Workers: " + workersLabel() + "  maxParallel=" + maxParallelWorkers);
         List<AgentHealth> health = registry.inspectFast();
         for (AgentHealth h : health) {
@@ -353,12 +361,57 @@ public final class SteamRepl {
         if (coordinatorAgent == null || coordinatorAgent.isBlank()) {
             return "auto";
         }
-        String backups = backupCoordinators.isEmpty() ? "" : " (failover: " + String.join(" -> ", backupCoordinators) + ")";
-        return coordinatorAgent + backups;
+        String primary = formatMember(coordinatorAgent, coordinatorOptions);
+        if (backupCoordinators.isEmpty()) {
+            return primary;
+        }
+        return primary + " (failover: " + formatBackupCoordinators() + ")";
     }
 
     private String workersLabel() {
-        return workerAgents.isEmpty() ? "all healthy CLIs" : String.join(", ", workerAgents);
+        if (workerAgents.isEmpty()) {
+            return "all healthy CLIs";
+        }
+        List<String> labels = new ArrayList<>(workerAgents.size());
+        for (String id : workerAgents) {
+            labels.add(formatMember(id, workerOptions));
+        }
+        return String.join(", ", labels);
+    }
+
+    private String formatBackupCoordinators() {
+        List<String> labels = new ArrayList<>(backupCoordinators.size());
+        for (String id : backupCoordinators) {
+            labels.add(formatMember(id, coordinatorOptions));
+        }
+        return String.join(" -> ", labels);
+    }
+
+    private static String formatMember(String id, Map<String, ModelOptions> optionsByAgent) {
+        String opt = formatModelOptions(optionsByAgent.get(id));
+        if (opt.isEmpty()) {
+            return id;
+        }
+        return id + " " + opt;
+    }
+
+    private static String formatModelOptions(ModelOptions opts) {
+        if (opts == null) {
+            return "";
+        }
+        String model = opts.model() == null ? "" : opts.model().trim();
+        String effort = opts.effort() == null ? "" : opts.effort().trim();
+        if (model.isEmpty() && effort.isEmpty()) {
+            return "";
+        }
+        List<String> parts = new ArrayList<>(2);
+        if (!model.isEmpty()) {
+            parts.add("model=" + model);
+        }
+        if (!effort.isEmpty()) {
+            parts.add("effort=" + effort);
+        }
+        return "(" + String.join(", ", parts) + ")";
     }
 
     private String canonical(String raw) {

@@ -3,13 +3,16 @@ package io.speedle.steam.agent;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -48,6 +51,25 @@ public final class CliRunner {
             Duration timeout,
             Consumer<String> liveLineListener
     ) {
+        ModelOptions options = modelOverride == null || modelOverride.isBlank()
+                ? ModelOptions.EMPTY : new ModelOptions(modelOverride, null);
+        return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout, liveLineListener);
+    }
+
+    public static void validateOptions(AgentSpec spec, ModelOptions options) {
+        ProviderArguments.forOptions(spec, options);
+        ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), options);
+        ProviderArguments.forTemplate(spec, spec.writeArgs(), options);
+    }
+
+    public ExecutionResult executeConfigured(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            ModelOptions options, Duration timeout, Consumer<String> liveLineListener
+    ) {
+        ProviderArguments selection = ProviderArguments.forOptions(spec, options);
+        List<String> template = ProviderArguments.forTemplate(spec,
+                allowWrite ? spec.writeArgs() : spec.readOnlyArgs(), options);
+        int dshInsertAt = selection.dshConfig().isEmpty() ? 0 : 1 + DshOverlay.insertionPoint(template);
         Optional<Path> resolved = registry.resolveExecutable(spec);
         if (resolved.isEmpty()) {
             return new ExecutionResult(
@@ -59,52 +81,31 @@ public final class CliRunner {
             );
         }
 
-        List<String> template = allowWrite ? spec.writeArgs() : spec.readOnlyArgs();
         boolean usesPromptArg = template.contains(PROMPT_TOKEN);
         List<String> cmd = new ArrayList<>();
         cmd.add(resolved.get().toString());
 
-        String effectiveModel = (modelOverride != null && !modelOverride.isBlank())
-                ? modelOverride.trim()
-                : spec.defaultModel();
-
-        if (effectiveModel != null && !effectiveModel.isBlank()
-                && spec.modelFlag() != null && !spec.modelFlag().isBlank()) {
-            // Insert model flag right after subcommand if first arg is a subcommand like `chat` or `exec`
-            int insertPos = 1;
-            if (!template.isEmpty() && !template.getFirst().startsWith("-")) {
-                cmd.add(template.getFirst());
-                for (int i = 1; i < template.size(); i++) {
-                    String arg = template.get(i);
-                    if (insertPos == 1 && (arg.equals("-") || arg.equals(PROMPT_TOKEN) || arg.equals("-p") || arg.equals("--print"))) {
-                        cmd.add(spec.modelFlag());
-                        cmd.add(effectiveModel);
-                        insertPos = -1;
-                    }
-                    cmd.add(arg.equals(PROMPT_TOKEN) ? prompt : arg);
-                }
-                if (insertPos != -1) {
-                    cmd.add(spec.modelFlag());
-                    cmd.add(effectiveModel);
-                }
-            } else {
-                cmd.add(spec.modelFlag());
-                cmd.add(effectiveModel);
-                for (String arg : template) {
-                    cmd.add(arg.equals(PROMPT_TOKEN) ? prompt : arg);
-                }
-            }
-        } else {
-            for (String arg : template) {
-                cmd.add(arg.equals(PROMPT_TOKEN) ? prompt : arg);
-            }
+        int firstOption = 0;
+        if (!template.isEmpty() && !template.getFirst().startsWith("-") && !PROMPT_TOKEN.equals(template.getFirst())) {
+            cmd.add(template.getFirst()); // e.g. codex exec or kiro chat
+            firstOption = 1;
+        }
+        cmd.addAll(selection.tokens());
+        for (String arg : template.subList(firstOption, template.size())) {
+            cmd.add(PROMPT_TOKEN.equals(arg) ? prompt : arg);
         }
 
         long startNanos = System.nanoTime();
         Process process = null;
+        Path dshPatch = null;
         ExecutorService ioPool = Executors.newVirtualThreadPerTaskExecutor();
         Future<?> stdinWriter = null;
         try {
+            if (!selection.dshConfig().isEmpty()) {
+                dshPatch = Files.createTempFile("steam-dsh-", ".patch.yml");
+                DshOverlay.write(dshPatch, selection.dshConfig());
+                cmd.addAll(dshInsertAt, List.of("--patch", dshPatch.toString()));
+            }
             ProcessBuilder pb = new ProcessBuilder(cmd);
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
@@ -149,13 +150,16 @@ public final class CliRunner {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
             FailureClassifier.Classification cls = FailureClassifier.classify(exitCode, rawOut, rawErr, !finished);
+            boolean modelUnavailable = cls.kind() == FailureKind.MODEL_UNAVAILABLE;
+            String publicOut = modelUnavailable ? "" : rawOut;
+            String publicErr = modelUnavailable ? modelUnavailableMessage(spec, options) : rawErr;
             return new ExecutionResult(
                     spec.id(),
                     spec.vendor(),
                     phase,
                     exitCode,
-                    rawOut,
-                    rawErr,
+                    publicOut,
+                    publicErr,
                     durationMs,
                     cls.kind(),
                     cls.cooldownSeconds(),
@@ -186,6 +190,13 @@ public final class CliRunner {
                     killProcessTree(process);
                 }
             }
+            if (dshPatch != null) {
+                try {
+                    Files.deleteIfExists(dshPatch);
+                } catch (IOException e) {
+                    dshPatch.toFile().deleteOnExit();
+                }
+            }
             ioPool.shutdownNow();
             try {
                 ioPool.awaitTermination(3, TimeUnit.SECONDS);
@@ -193,6 +204,30 @@ public final class CliRunner {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    private static String modelUnavailableMessage(AgentSpec spec, ModelOptions options) {
+        String model = firstNonBlank(
+                options == null ? null : options.model(),
+                spec.defaultModel(),
+                "provider default"
+        );
+        String effort = firstNonBlank(
+                options == null ? null : options.effort(),
+                "provider default"
+        );
+        return "远端拒绝了 " + spec.id()
+                + " 当前的模型或推理配置（model=" + model + ", effort=" + effort
+                + "），请运行 steam team 调整角色配置后重试。";
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                return value.trim();
+            }
+        }
+        return "provider default";
     }
 
     private static void prepareEnvironment(Map<String, String> env) {

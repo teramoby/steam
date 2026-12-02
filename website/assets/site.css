@@ -412,7 +412,7 @@ code {
 }
 .get-started {
   background: var(--soft);
-  border-block: 1px solid var(--line);
+  border-top: 1px solid var(--line);
 }
 .get-started .section-heading {
   max-width: 720px;

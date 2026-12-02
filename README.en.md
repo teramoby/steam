@@ -41,9 +41,80 @@ Configuration precedence: **CLI flags** (`--coordinator` / `--workers`) > **proj
 5. **Dependency-aware parallelism and CLI races (`steam race`)**
    - Run independent tasks concurrently with virtual threads, accounting for dependencies and file conflicts. `steam race` lets multiple CLIs implement the same task in separate worktrees, then uses an independent judge to select the result to integrate.
 
-## Quick start
+## Installation
 
-See [Contributing](CONTRIBUTING.md#prerequisites) for the JDK 21+, Maven 3.9+ prerequisites and source-build instructions. Run Steam from the Git project you want the agents to work on.
+### Homebrew (Default)
+
+Supported on macOS (Apple Silicon and Intel) and Linux where Homebrew is available. Homebrew provides Java 21 automatically; Maven is used only during build.
+
+```sh
+brew tap teramoby/steam https://github.com/teramoby/steam.git
+if brew command trust >/dev/null 2>&1; then brew trust --formula teramoby/steam/steam; fi
+brew install teramoby/steam/steam
+steam --help
+st --version
+```
+
+If `brew`'s `bin` directory is not on your `PATH`, follow Homebrew's `shellenv` instructions for your shell.
+
+**Upgrade:**
+
+```sh
+brew update
+brew upgrade teramoby/steam/steam
+```
+
+**Uninstall:**
+
+```sh
+brew uninstall teramoby/steam/steam
+brew untap teramoby/steam # optional
+```
+
+### From GitHub Source (Without Homebrew)
+
+**Prerequisites:** Git, JDK 21+ (`JAVA_HOME` set or `java` on `PATH`), and Maven 3.9+ (build-only).
+
+```sh
+git clone https://github.com/teramoby/steam.git
+cd steam
+mvn -B clean package
+sh scripts/install.sh
+```
+
+`scripts/install.sh` installs to `$HOME/.local` by default and links `steam` and `st` under `<prefix>/bin` (for example, `$HOME/.local/bin/steam` and `$HOME/.local/bin/st`). To use a custom prefix, pass an absolute path: `sh scripts/install.sh /absolute/prefix`.
+
+Add the install `bin` directory to `PATH` for the current session:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Persist the equivalent `PATH` entry in your shell startup file and any subprocess or scheduled-job environment so fresh processes resolve `steam` and `st` directly—do not rely on shell aliases.
+
+**Verify:**
+
+```sh
+steam --help
+st --version
+```
+
+**Upgrade:** From your checkout directory, run:
+
+```sh
+git pull --ff-only
+mvn -B clean package
+sh scripts/install.sh # pass the same /absolute/prefix if customized
+```
+
+**Uninstall:** From your checkout directory, run `sh scripts/install.sh --uninstall` (passing the same `/absolute/prefix` if customized). After build and install, the installed CLI runs independently of the source checkout; if you removed the checkout, retrieve `scripts/install.sh` from the same version to uninstall.
+
+### Notes
+
+- Uninstalling keeps user configuration in `~/.config/steam/` and repository state in `.steam/`.
+- Run `steam` / `st` from your target project's Git repository directory.
+
+## Quick start
 
 ```bash
 # Inspect or save your coordinator, backups and worker pool

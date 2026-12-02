@@ -46,7 +46,9 @@ jobs:
     name: Analyze pull request
     needs: prepare
     if: needs.prepare.outputs.should_run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on:
+      group: aliyun-reviewbot
+      labels: [self-hosted, Linux]
     timeout-minutes: 25
     permissions:
       contents: read

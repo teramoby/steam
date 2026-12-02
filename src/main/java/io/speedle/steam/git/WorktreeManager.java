@@ -34,13 +34,147 @@ public final class WorktreeManager {
             String headSha
     ) {}
 
-    public record WorktreeHandle(
-            Path worktreePath,
-            String branchName,
-            String baseSha
-    ) {}
+    public static final class WorktreeHandle {
+        private final Path worktreePath;
+        private String branchName;
+        private final String baseSha;
+
+        public WorktreeHandle(Path worktreePath, String branchName, String baseSha) {
+            this.worktreePath = worktreePath;
+            this.branchName = branchName;
+            this.baseSha = baseSha;
+        }
+
+        public Path worktreePath() {
+            return worktreePath;
+        }
+
+        public String branchName() {
+            return branchName;
+        }
+
+        public String baseSha() {
+            return baseSha;
+        }
+
+        /** Updates the branch identity after adopting a previously published PR branch on resume. */
+        public void rebindBranch(String branchName) {
+            if (branchName != null && !branchName.isBlank()) {
+                this.branchName = branchName;
+            }
+        }
+    }
 
     public record MergeResult(boolean merged, String message) {}
+
+    public record RemoteInfo(String name, String url) {}
+
+    public record PushResult(boolean pushed, String headSha, String message) {}
+
+    public record SyncResult(boolean synced, String headSha, String message) {}
+
+    public Optional<RemoteInfo> detectRemote(Path repoRoot) {
+        CmdOut list = runGit(repoRoot, List.of("remote"));
+        if (list.exitCode != 0 || list.stdout.isBlank()) {
+            return Optional.empty();
+        }
+        List<String> names = list.stdout.lines().map(String::trim).filter(n -> !n.isEmpty()).toList();
+        if (names.isEmpty()) {
+            return Optional.empty();
+        }
+        String name = names.contains("origin") ? "origin" : names.getFirst();
+        CmdOut url = runGit(repoRoot, List.of("remote", "get-url", name));
+        if (url.exitCode != 0 || url.stdout.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(new RemoteInfo(name, url.stdout.trim()));
+    }
+
+    public PushResult pushBranch(Path worktree, String remoteName, String branchName) {
+        synchronized (gitMutationLock) {
+            String head = currentHeadSha(worktree);
+            CmdOut push = runGit(worktree, List.of(
+                    "push", "-u", remoteName, "HEAD:refs/heads/" + branchName));
+            if (push.exitCode == 0) {
+                return new PushResult(true, head, "pushed " + branchName + " to " + remoteName);
+            }
+            return new PushResult(false, head, push.stderr.trim());
+        }
+    }
+
+    public boolean isCleanWorkingTree(Path repoRoot) {
+        CmdOut status = runGit(repoRoot, List.of("status", "--porcelain"));
+        return status.exitCode == 0 && status.stdout.isBlank();
+    }
+
+    public SyncResult syncBranchFromRemote(Path repoRoot, String remoteName, String branchName) {
+        synchronized (gitMutationLock) {
+            if (branchName == null || branchName.isBlank()) {
+                return new SyncResult(false, currentHeadSha(repoRoot), "no branch name given");
+            }
+            CmdOut fetch = runGit(repoRoot, List.of("fetch", remoteName, branchName));
+            if (fetch.exitCode != 0) {
+                return new SyncResult(false, currentHeadSha(repoRoot), "git fetch failed: " + fetch.stderr.trim());
+            }
+            if ("HEAD".equals(branchName)) {
+                return new SyncResult(false, currentHeadSha(repoRoot), "detached HEAD; local branch not updated");
+            }
+            CmdOut current = runGit(repoRoot, List.of("symbolic-ref", "--quiet", "--short", "HEAD"));
+            if (current.exitCode != 0 || !current.stdout.trim().equals(branchName)) {
+                return new SyncResult(false, currentHeadSha(repoRoot),
+                        "current branch is not " + branchName + "; local branch not updated");
+            }
+            if (!isCleanWorkingTree(repoRoot)) {
+                return new SyncResult(false, currentHeadSha(repoRoot),
+                        "working tree has local changes; skipped fast-forward");
+            }
+            CmdOut merge = runGit(repoRoot, List.of("merge", "--ff-only", remoteName + "/" + branchName));
+            String head = currentHeadSha(repoRoot);
+            if (merge.exitCode == 0) {
+                return new SyncResult(true, head, "fast-forwarded " + branchName + " from " + remoteName);
+            }
+            return new SyncResult(false, head, "fast-forward failed: " + merge.stderr.trim());
+        }
+    }
+
+    /**
+     * Points an existing worktree at a previously published PR branch so resume can continue
+     * without regenerating the worker's initial commit on a fresh run id.
+     *
+     * <p>When the PR branch is already checked out in another worktree, this mirrors that commit
+     * into the current worktree's branch so pushes can still target the published PR branch.
+     */
+    public SyncResult adoptRemoteBranch(Path worktree, String remoteName, String branchName) {
+        synchronized (gitMutationLock) {
+            if (branchName == null || branchName.isBlank()) {
+                return new SyncResult(false, currentHeadSha(worktree), "no branch name given");
+            }
+            CmdOut fetch = runGit(worktree, List.of("fetch", remoteName, branchName));
+            if (fetch.exitCode != 0) {
+                return new SyncResult(false, currentHeadSha(worktree), "git fetch failed: " + fetch.stderr.trim());
+            }
+            if (!isCleanWorkingTree(worktree)) {
+                return new SyncResult(false, currentHeadSha(worktree),
+                        "working tree has local changes; skipped branch adoption");
+            }
+            CmdOut checkout = runGit(worktree, List.of(
+                    "checkout", "-B", branchName, remoteName + "/" + branchName));
+            if (checkout.exitCode == 0) {
+                return new SyncResult(true, currentHeadSha(worktree),
+                        "adopted " + branchName + " from " + remoteName);
+            }
+            // Branch may already be locked by the preserved worktree from a previous pending run.
+            CmdOut reset = runGit(worktree, List.of("reset", "--hard", remoteName + "/" + branchName));
+            String head = currentHeadSha(worktree);
+            if (reset.exitCode == 0) {
+                return new SyncResult(true, head,
+                        "mirrored " + branchName + " from " + remoteName + " into the current worktree");
+            }
+            return new SyncResult(false, head, "could not adopt branch: " + checkout.stderr.trim()
+                    + (reset.stderr.isBlank() ? "" : "; " + reset.stderr.trim()));
+        }
+    }
+
 
     public Optional<GitContext> detectContext(Path workspace) {
         if (workspace == null || !Files.isDirectory(workspace)) {

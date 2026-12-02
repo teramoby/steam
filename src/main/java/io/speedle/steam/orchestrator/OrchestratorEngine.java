@@ -6,13 +6,28 @@ import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.git.WorktreeManager;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.CoordinatorDecision;
+import io.speedle.steam.model.CoordinatorDecision.CoordinatorPrReview;
+import io.speedle.steam.model.CoordinatorDecision.PrReviewFinding;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.FindingDisposition;
+import io.speedle.steam.model.FindingPriority;
 import io.speedle.steam.model.ModelOptions;
+import io.speedle.steam.model.PrFeedbackItem;
+import io.speedle.steam.model.PullRequestFeedback;
+import io.speedle.steam.model.PullRequestInfo;
 import io.speedle.steam.model.RaceOutcome;
 import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskNode;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
+import io.speedle.steam.pr.GhCliPrClient;
+import io.speedle.steam.pr.GitHubPrClient;
+import io.speedle.steam.pr.GitHubPrClient.ReviewEvent;
+import io.speedle.steam.pr.PrProgressStore;
+import io.speedle.steam.pr.PrReadinessEvaluator;
+import io.speedle.steam.pr.PrReadinessEvaluator.ReadinessInput;
+import io.speedle.steam.pr.PrReadinessEvaluator.ReadinessResult;
 import io.speedle.steam.router.FailoverExecutor;
 import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
@@ -29,12 +44,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.Collectors;
 
 /**
  * Core multi-CLI orchestration engine combining:
@@ -53,6 +70,13 @@ public final class OrchestratorEngine {
             "fix", "implement", "add", "create", "update", "replace", "change", "remove", "refactor", "write", "build"
     );
 
+    /** Default review/fix rounds for local merges and non-issue runs. */
+    public static final int DEFAULT_MAX_REVIEW_ROUNDS = 2;
+    /** Default review/fix rounds for issue-linked GitHub PR workflow. */
+    public static final int DEFAULT_PR_MAX_REVIEW_ROUNDS = 10;
+    private static final String COORDINATOR_MARKER = "<!-- steam-coordinator -->";
+    private static final String COORDINATOR_REPAIR_MARKER = "COORDINATOR TAKEOVER REPAIR";
+
     private final Path workspace;
     private final AgentRegistry registry;
     private final CliRunner runner;
@@ -60,12 +84,37 @@ public final class OrchestratorEngine {
     private final FailoverExecutor failover;
     private final WorktreeManager worktreeManager;
     private final ConsoleUi ui;
+    private final GitHubPrClient prClient;
+    private final PrReadinessEvaluator prReadiness;
+    private final PrProgressStore progressStore;
+    private final Object prMergeLock = new Object();
 
     public OrchestratorEngine(
             Path workspace,
             AgentRegistry registry,
             CooldownStore cooldownStore,
             ConsoleUi ui
+    ) {
+        this(workspace, registry, cooldownStore, ui, new GhCliPrClient());
+    }
+
+    public OrchestratorEngine(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            GitHubPrClient prClient
+    ) {
+        this(workspace, registry, cooldownStore, ui, prClient, new PrReadinessEvaluator());
+    }
+
+    public OrchestratorEngine(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            GitHubPrClient prClient,
+            PrReadinessEvaluator prReadiness
     ) {
         this.workspace = workspace.toAbsolutePath().normalize();
         this.registry = registry;
@@ -74,6 +123,9 @@ public final class OrchestratorEngine {
         this.failover = new FailoverExecutor(router, runner, cooldownStore, ui);
         this.worktreeManager = new WorktreeManager();
         this.ui = ui;
+        this.prClient = Objects.requireNonNull(prClient, "prClient");
+        this.prReadiness = Objects.requireNonNull(prReadiness, "prReadiness");
+        this.progressStore = new PrProgressStore(this.workspace);
     }
 
     public record OrchestrationOptions(
@@ -91,7 +143,9 @@ public final class OrchestratorEngine {
             Set<String> workerAgents,
             List<String> backupCoordinators,
             Map<String, ModelOptions> coordinatorOptions,
-            Map<String, ModelOptions> workerOptions
+            Map<String, ModelOptions> workerOptions,
+            boolean allowLocalMerge,
+            Integer issueNumber
     ) {
         public OrchestrationOptions {
             allowedAgents = copySet(allowedAgents);
@@ -99,6 +153,77 @@ public final class OrchestratorEngine {
             backupCoordinators = backupCoordinators == null ? List.of() : List.copyOf(backupCoordinators);
             coordinatorOptions = copyOptionsMap(coordinatorOptions);
             workerOptions = copyOptionsMap(workerOptions);
+        }
+
+        public OrchestrationOptions(
+                Set<String> allowedAgents,
+                String preferredAgent,
+                boolean enableCrossReview,
+                boolean useWorktrees,
+                boolean directSingleTask,
+                int maxParallel,
+                int maxReviewRounds,
+                int raceCompetitors,
+                boolean applyWinner,
+                Duration stepTimeout,
+                String coordinatorAgent,
+                Set<String> workerAgents,
+                List<String> backupCoordinators,
+                Map<String, ModelOptions> coordinatorOptions,
+                Map<String, ModelOptions> workerOptions
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, coordinatorOptions, workerOptions,
+                    false, null);
+        }
+
+        public OrchestrationOptions(
+                Set<String> allowedAgents,
+                String preferredAgent,
+                boolean enableCrossReview,
+                boolean useWorktrees,
+                boolean directSingleTask,
+                int maxParallel,
+                int maxReviewRounds,
+                int raceCompetitors,
+                boolean applyWinner,
+                Duration stepTimeout,
+                String coordinatorAgent,
+                Set<String> workerAgents,
+                List<String> backupCoordinators,
+                Map<String, ModelOptions> coordinatorOptions,
+                Map<String, ModelOptions> workerOptions,
+                boolean allowLocalMerge
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, coordinatorOptions, workerOptions,
+                    allowLocalMerge, null);
+        }
+
+        /** Test/helper overload matching the unpublished prototype shape (empty model maps). */
+        public OrchestrationOptions(
+                Set<String> allowedAgents,
+                String preferredAgent,
+                boolean enableCrossReview,
+                boolean useWorktrees,
+                boolean directSingleTask,
+                int maxParallel,
+                int maxReviewRounds,
+                int raceCompetitors,
+                boolean applyWinner,
+                Duration stepTimeout,
+                String coordinatorAgent,
+                Set<String> workerAgents,
+                List<String> backupCoordinators,
+                List<String> ignoredWorkerPriority,
+                boolean allowLocalMerge
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, Map.of(), Map.of(),
+                    allowLocalMerge, null);
         }
 
         public OrchestrationOptions(
@@ -144,8 +269,19 @@ public final class OrchestratorEngine {
         public static OrchestrationOptions defaults() {
             return new OrchestrationOptions(
                     Set.of(), null, true, true, false,
-                    3, 2, 2, true, Duration.ofSeconds(300)
+                    3, DEFAULT_MAX_REVIEW_ROUNDS, 2, true, Duration.ofSeconds(300)
             );
+        }
+
+        /** Resolves local vs PR defaults when callers leave max rounds unspecified. */
+        public static int resolveMaxReviewRounds(Integer configured, boolean allowLocalMerge, Integer issueNumber) {
+            if (configured != null && configured > 0) {
+                return configured;
+            }
+            if (!allowLocalMerge && issueNumber != null) {
+                return DEFAULT_PR_MAX_REVIEW_ROUNDS;
+            }
+            return DEFAULT_MAX_REVIEW_ROUNDS;
         }
 
         private static Set<String> copySet(Set<String> values) {
@@ -172,8 +308,20 @@ public final class OrchestratorEngine {
             boolean merged,
             int reviewRounds,
             List<String> failoverTrail,
-            String summary
-    ) {}
+            String summary,
+            Integer prNumber,
+            String prUrl,
+            String headSha,
+            String coordinatorAgentId,
+            CoordinatorDecision coordinatorDecision
+    ) {
+        public TaskExecutionRecord(String taskId, String title, String authorAgentId, String reviewerAgentId,
+                                   boolean approved, boolean merged, int reviewRounds, List<String> failoverTrail,
+                                   String summary) {
+            this(taskId, title, authorAgentId, reviewerAgentId, approved, merged, reviewRounds, failoverTrail, summary,
+                    null, null, null, null, CoordinatorDecision.SKIPPED);
+        }
+    }
 
     public record RunOutcome(
             String mode,
@@ -182,6 +330,18 @@ public final class OrchestratorEngine {
             List<TaskExecutionRecord> taskRecords,
             boolean allSucceeded
     ) {}
+
+    public record PreparedPlan(
+            String mode,
+            String plannerAgentId,
+            String directAnswer,
+            TaskPlan taskPlan,
+            boolean succeeded
+    ) {
+        public boolean requiresExecution() {
+            return "EXECUTE".equals(mode) && taskPlan != null && !taskPlan.tasks().isEmpty();
+        }
+    }
 
     public ExecutionResult ask(String question, List<String> history, OrchestrationOptions opts) {
         String prompt = buildExplorePrompt(question, history);
@@ -203,18 +363,25 @@ public final class OrchestratorEngine {
     }
 
     public RunOutcome run(String goal, List<String> history, OrchestrationOptions opts) {
+        return executePreparedPlan(preparePlan(goal, history, opts), opts);
+    }
+
+    public PreparedPlan preparePlan(String goal, List<String> history, OrchestrationOptions opts) {
         if (!opts.directSingleTask() && isLikelyPureQuestion(goal)) {
             ui.step("triage", "识别为只读探查/提问，直接路由至最擅长的探查 CLI");
             ExecutionResult ans = ask(goal, history, opts);
-            return new RunOutcome(
+            return new PreparedPlan(
                     "EXPLORE",
                     ans.agentId(),
                     ans.stdout().trim(),
-                    List.of(),
+                    null,
                     ans.isSuccess()
             );
         }
+        return prepareExecutionPlan(goal, history, opts);
+    }
 
+    public PreparedPlan prepareExecutionPlan(String goal, List<String> history, OrchestrationOptions opts) {
         TaskPlan taskPlan;
         String plannerId;
         if (opts.directSingleTask()) {
@@ -234,8 +401,8 @@ public final class OrchestratorEngine {
             ExecutionResult planRes = failover.executeWithFailover(
                     planCriteria, prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
             if (!planRes.isSuccess()) {
-                return new RunOutcome("PLAN_FAILED", planRes.agentId(),
-                        planRes.stderr().trim(), List.of(), false);
+                return new PreparedPlan("PLAN_FAILED", planRes.agentId(),
+                        planRes.stderr().trim(), null, false);
             }
             plannerId = planRes.agentId();
             taskPlan = parseValidatedPlan(planRes.stdout(), goal);
@@ -245,9 +412,26 @@ public final class OrchestratorEngine {
             String reply = (taskPlan.directResponse() != null && !taskPlan.directResponse().isBlank())
                     ? taskPlan.directResponse().trim()
                     : taskPlan.summary();
-            return new RunOutcome("ANSWER", plannerId, reply == null ? "" : reply, List.of(), true);
+            return new PreparedPlan("ANSWER", plannerId, reply == null ? "" : reply, taskPlan, true);
+        }
+        return new PreparedPlan("EXECUTE", plannerId, null, taskPlan, true);
+    }
+
+    public RunOutcome executePreparedPlan(PreparedPlan prepared, OrchestrationOptions opts) {
+        if (prepared == null) {
+            throw new IllegalArgumentException("prepared plan is required");
+        }
+        if (!prepared.succeeded()) {
+            return new RunOutcome(prepared.mode(), prepared.plannerAgentId(),
+                    prepared.directAnswer() == null ? "" : prepared.directAnswer(), List.of(), false);
+        }
+        if (!"EXECUTE".equals(prepared.mode()) || prepared.taskPlan() == null || prepared.taskPlan().tasks().isEmpty()) {
+            return new RunOutcome(prepared.mode(), prepared.plannerAgentId(),
+                    prepared.directAnswer() == null ? "" : prepared.directAnswer(), List.of(), true);
         }
 
+        TaskPlan taskPlan = prepared.taskPlan();
+        String plannerId = prepared.plannerAgentId();
         ui.success(ConsoleUi.formatAgentPhase(plannerId, TaskPhase.PLAN),
                 "已拆解 " + taskPlan.tasks().size() + " 个协作子任务");
         for (TaskNode t : taskPlan.tasks()) {
@@ -257,9 +441,10 @@ public final class OrchestratorEngine {
         Optional<WorktreeManager.GitContext> gitOpt = opts.useWorktrees()
                 ? worktreeManager.detectContext(workspace)
                 : Optional.empty();
+        WorktreeManager.RemoteInfo remote = prRemote(gitOpt.orElse(null), opts);
         String runId = UUID.randomUUID().toString().substring(0, 8);
 
-        List<TaskExecutionRecord> records = executeDagWaves(taskPlan.tasks(), gitOpt.orElse(null), runId, opts);
+        List<TaskExecutionRecord> records = executeDagWaves(taskPlan.tasks(), gitOpt.orElse(null), remote, runId, opts);
         boolean allOk = records.stream().allMatch(r -> r.approved() && r.merged());
 
         StringBuilder summary = new StringBuilder();
@@ -267,15 +452,79 @@ public final class OrchestratorEngine {
             summary.append(taskPlan.summary().trim()).append("\n\n");
         }
         for (TaskExecutionRecord rec : records) {
-            summary.append(String.format("- [%s] %s (%s): coder=%s%s -> %s\n",
+            String reviewer = rec.reviewerAgentId() == null || rec.reviewerAgentId().isEmpty()
+                    ? "" : ", reviewer=" + rec.reviewerAgentId();
+            String pr = rec.prNumber() == null ? "" : ", PR #" + rec.prNumber()
+                    + (rec.prUrl() == null ? "" : " " + rec.prUrl());
+            String head = rec.headSha() == null || rec.headSha().isBlank() ? "" : ", head=" + rec.headSha();
+            String coord = rec.coordinatorAgentId() == null || rec.coordinatorAgentId().isBlank()
+                    ? "" : ", " + rec.coordinatorAgentId() + " " + rec.coordinatorDecision();
+            summary.append(String.format("- [%s] %s (%s): coder=%s%s%s%s%s -> %s\n",
                     rec.approved() && rec.merged() ? "DONE" : "NEEDS_ATTENTION",
                     rec.taskId(),
                     rec.title(),
                     rec.authorAgentId(),
-                    rec.reviewerAgentId().isEmpty() ? "" : ", reviewer=" + rec.reviewerAgentId(),
+                    reviewer,
+                    pr,
+                    head,
+                    coord,
                     rec.summary()));
         }
         return new RunOutcome("EXECUTE", plannerId, summary.toString().trim(), records, allOk);
+    }
+
+    private WorktreeManager.RemoteInfo prRemote(WorktreeManager.GitContext gitCtx, OrchestrationOptions opts) {
+        if (gitCtx == null || opts.allowLocalMerge()) {
+            return null;
+        }
+        boolean requirePr = opts.issueNumber() != null;
+        String fallback = " Use --local-merge to explicitly opt in to local merges.";
+        if (gitCtx.currentBranch().isBlank() || "HEAD".equals(gitCtx.currentBranch())) {
+            if (!requirePr) {
+                ui.warn("pr", "No named base branch; falling back to local merge." + fallback);
+                return null;
+            }
+            throw new IllegalStateException("PR workflow requires a named base branch. Check out your target branch." + fallback);
+        }
+        Optional<WorktreeManager.RemoteInfo> detected = worktreeManager.detectRemote(gitCtx.repoRoot());
+        if (detected.isEmpty()) {
+            if (!requirePr) {
+                ui.warn("pr", "No Git remote detected; falling back to local merge." + fallback);
+                return null;
+            }
+            throw new IllegalStateException("PR workflow requires a Git remote. Add a GitHub remote with git remote add."
+                    + fallback);
+        }
+        WorktreeManager.RemoteInfo remote = detected.get();
+        GitHubPrClient.PrAvailability availability;
+        try {
+            availability = Objects.requireNonNull(prClient.checkAvailability(gitCtx.repoRoot()),
+                    "GitHub CLI availability was not reported.");
+        } catch (RuntimeException e) {
+            if (!requirePr) {
+                ui.warn("pr", "Could not check gh availability; falling back to local merge. " + e.getMessage());
+                return null;
+            }
+            throw new IllegalStateException("PR workflow could not check gh availability. Verify gh --version and "
+                    + "gh auth status." + fallback + " " + e.getMessage(), e);
+        }
+        if (!availability.ghInstalled()) {
+            if (!requirePr) {
+                ui.warn("pr", "GitHub CLI unavailable; falling back to local merge. " + availability.message());
+                return null;
+            }
+            throw new IllegalStateException("PR workflow requires the GitHub CLI. Install gh and put it on PATH."
+                    + fallback + " " + availability.message());
+        }
+        if (!availability.authenticated()) {
+            if (!requirePr) {
+                ui.warn("pr", "GitHub CLI is not authenticated; falling back to local merge. " + availability.message());
+                return null;
+            }
+            throw new IllegalStateException("PR workflow requires authenticated gh. Run gh auth login."
+                    + fallback + " " + availability.message());
+        }
+        return remote;
     }
 
     public ReviewVerdict reviewCurrentChanges(String baseRef, OrchestrationOptions opts) {
@@ -395,13 +644,39 @@ public final class OrchestratorEngine {
                 if (codeMode && opts.applyWinner() && gitOpt.isPresent()) {
                     WorktreeManager.WorktreeHandle winHandle = handles.get(winnerId);
                     if (winHandle != null) {
-                        WorktreeManager.MergeResult mr = worktreeManager.mergeBranch(
-                                gitOpt.get().repoRoot(), winHandle.branchName(), "race winner [" + winnerId + "]: " + summarizeGoal(goal));
-                        applied = mr.merged();
-                        if (applied) {
-                            ui.success("git:merge", "已将胜出方案 [" + winnerId + "] 合入当前分支");
+                        WorktreeManager.RemoteInfo remote = prRemote(gitOpt.get(), opts);
+                        if (remote == null) {
+                            WorktreeManager.MergeResult mr = worktreeManager.mergeBranch(
+                                    gitOpt.get().repoRoot(), winHandle.branchName(),
+                                    "race winner [" + winnerId + "]: " + summarizeGoal(goal));
+                            applied = mr.merged();
+                            if (applied) {
+                                ui.success("git:merge", "已将胜出方案 [" + winnerId + "] 合入当前分支");
+                            } else {
+                                ui.warn("git:merge", mr.message());
+                            }
                         } else {
-                            ui.warn("git:merge", mr.message());
+                            final String selectedWinner = winnerId;
+                            AgentSpec winnerSpec = contestants.stream()
+                                    .filter(s -> s.id().equalsIgnoreCase(selectedWinner)).findFirst().orElse(null);
+                            if (winnerSpec != null) {
+                                TaskExecutionRecord record = new PrTask(
+                                        raceTask(winnerSpec, goal), gitOpt.get(), remote, winHandle, opts)
+                                        .executeRaceWinner(winnerSpec);
+                                applied = record.merged();
+                                if (applied) {
+                                    var sync = finishPrMerge(gitOpt.get(), remote, winHandle);
+                                    handles.remove(selectedWinner);
+                                    if (!sync.synced()) {
+                                        ui.warn("git:sync", sync.message());
+                                    }
+                                    rationale = (rationale == null ? "" : rationale + " ")
+                                            + (record.prUrl() == null ? "" : record.prUrl());
+                                    ui.success("pr:merge", record.summary());
+                                } else {
+                                    ui.warn("pr:merge", record.summary());
+                                }
+                            }
                         }
                     }
                 }
@@ -410,6 +685,7 @@ public final class OrchestratorEngine {
             if (gitOpt.isPresent()) {
                 for (Map.Entry<String, WorktreeManager.WorktreeHandle> entry : handles.entrySet()) {
                     boolean keepBranch = entry.getKey().equals(winnerId) && codeMode && opts.applyWinner() && !applied;
+                    // PR failures keep the branch; successful PR merges already cleaned the winner handle.
                     worktreeManager.cleanupWorktree(gitOpt.get().repoRoot(), entry.getValue(), !keepBranch);
                 }
             }
@@ -437,8 +713,11 @@ public final class OrchestratorEngine {
                 execDir = handle.worktreePath();
             }
             String prompt = codeMode
-                    ? buildCodeTaskPrompt(new TaskNode("race-" + spec.id(), summarizeGoal(goal), goal,
-                    "Deliver a clean, complete, verified solution.", List.of(), List.of(), ""), List.of())
+                    ? (opts.applyWinner() && !opts.allowLocalMerge()
+                    ? buildPrWorkerPrompt(new TaskNode("race-" + spec.id(), summarizeGoal(goal), goal,
+                    "Deliver a clean, complete, verified solution.", List.of(), List.of(), ""))
+                    : buildCodeTaskPrompt(new TaskNode("race-" + spec.id(), summarizeGoal(goal), goal,
+                    "Deliver a clean, complete, verified solution.", List.of(), List.of(), ""), List.of()))
                     : buildExplorePrompt(goal, List.of());
 
             ModelOptions modelOptions = opts.workerOptions().getOrDefault(spec.id(), ModelOptions.EMPTY);
@@ -501,6 +780,7 @@ public final class OrchestratorEngine {
     private List<TaskExecutionRecord> executeDagWaves(
             List<TaskNode> tasks,
             WorktreeManager.GitContext gitCtx,
+            WorktreeManager.RemoteInfo remote,
             String runId,
             OrchestrationOptions opts
     ) {
@@ -511,6 +791,7 @@ public final class OrchestratorEngine {
         Set<String> completed = new HashSet<>();
         Set<String> failed = new HashSet<>();
         List<TaskExecutionRecord> allRecords = new ArrayList<>();
+        boolean baseSynced = true;
 
         while (completed.size() + failed.size() < byId.size()) {
             List<TaskNode> ready = new ArrayList<>();
@@ -533,7 +814,6 @@ public final class OrchestratorEngine {
             }
 
             if (ready.isEmpty()) {
-                // Break dependency cycle gracefully by picking remaining task
                 for (TaskNode t : byId.values()) {
                     if (!completed.contains(t.id()) && !failed.contains(t.id())) {
                         ready.add(t);
@@ -545,12 +825,10 @@ public final class OrchestratorEngine {
                 break;
             }
 
-            // Select a conflict-free parallel batch (if git worktrees are disabled, serialize 1 by 1)
             int maxBatch = gitCtx != null ? Math.max(1, opts.maxParallel()) : 1;
             List<TaskNode> waveBatch = selectDisjointBatch(ready, maxBatch);
             String waveBaseSha = gitCtx != null ? worktreeManager.currentHeadSha(gitCtx.repoRoot()) : "";
 
-            // Distribute parallel tasks across distinct healthy Workers when the user didn't pin one.
             Set<String> codeAllowed = codeAllowedAgents(opts);
             List<StrengthRouter.ScoredAgent> healthyCoders = router.rankCandidates(
                     new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", codeAllowed, null, null, null)
@@ -558,7 +836,6 @@ public final class OrchestratorEngine {
 
             record WaveItemOutcome(TaskNode node, TaskExecutionRecord record, WorktreeManager.WorktreeHandle handle) {}
             List<WaveItemOutcome> waveOutcomes = new ArrayList<>();
-            // Registered as soon as the worktree exists so a sibling failure cannot leak it.
             List<WorktreeManager.WorktreeHandle> createdHandles = Collections.synchronizedList(new ArrayList<>());
 
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -572,7 +849,9 @@ public final class OrchestratorEngine {
                             handle = worktreeManager.createWorktree(gitCtx, runId, node.id(), waveBaseSha);
                             createdHandles.add(handle);
                         }
-                        TaskExecutionRecord rec = executeSingleTaskWithReview(node, gitCtx, handle, assignedPrefer, opts);
+                        TaskExecutionRecord rec = remote == null
+                                ? executeSingleTaskWithReview(node, gitCtx, handle, assignedPrefer, opts)
+                                : new PrTask(node, gitCtx, remote, handle, opts).execute(assignedPrefer);
                         return new WaveItemOutcome(node, rec, handle);
                     });
                 }
@@ -580,7 +859,7 @@ public final class OrchestratorEngine {
                     waveOutcomes.add(fut.get());
                 }
             } catch (Exception e) {
-                if (gitCtx != null) {
+                if (gitCtx != null && remote == null) {
                     for (WorktreeManager.WorktreeHandle handle : createdHandles) {
                         worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, true);
                     }
@@ -588,15 +867,23 @@ public final class OrchestratorEngine {
                 throw new IllegalStateException("并发波次执行异常: " + e.getMessage(), e);
             }
 
-            // Merge approved branches sequentially onto workspace base branch
             for (WaveItemOutcome item : waveOutcomes) {
                 TaskExecutionRecord rec = item.record();
                 WorktreeManager.WorktreeHandle handle = item.handle();
                 boolean merged = rec.merged();
                 String summary = rec.summary();
-                boolean keepBranch = false;
 
-                if (gitCtx != null && handle != null) {
+                if (remote != null) {
+                    if (merged) {
+                        WorktreeManager.SyncResult sync = finishPrMerge(gitCtx, remote, handle);
+                        if (!sync.synced()) {
+                            baseSynced = false;
+                            summary += " Local base synchronization failed: " + sync.message();
+                        }
+                    }
+                    // On PR failure keep the worktree/branch for inspection; do not local-merge.
+                } else if (gitCtx != null && handle != null) {
+                    boolean keepBranch = false;
                     if (rec.approved()) {
                         WorktreeManager.MergeResult mr = worktreeManager.mergeBranch(
                                 gitCtx.repoRoot(), handle.branchName(), item.node().id() + " - " + item.node().title());
@@ -616,7 +903,8 @@ public final class OrchestratorEngine {
 
                 TaskExecutionRecord finalized = new TaskExecutionRecord(
                         rec.taskId(), rec.title(), rec.authorAgentId(), rec.reviewerAgentId(),
-                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary
+                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary,
+                        rec.prNumber(), rec.prUrl(), rec.headSha(), rec.coordinatorAgentId(), rec.coordinatorDecision()
                 );
                 allRecords.add(finalized);
                 if (finalized.approved() && finalized.merged()) {
@@ -625,8 +913,820 @@ public final class OrchestratorEngine {
                     failed.add(item.node().id());
                 }
             }
+            if (!baseSynced) {
+                for (TaskNode node : byId.values()) {
+                    if (!completed.contains(node.id()) && !failed.contains(node.id())) {
+                        allRecords.add(new TaskExecutionRecord(node.id(), node.title(), "skipped", "",
+                                false, false, 0, List.of(),
+                                "Skipped because the local PR base could not be synchronized."));
+                        failed.add(node.id());
+                    }
+                }
+                break;
+            }
         }
         return allRecords;
+    }
+
+    private WorktreeManager.SyncResult finishPrMerge(WorktreeManager.GitContext gitCtx,
+                                                     WorktreeManager.RemoteInfo remote,
+                                                     WorktreeManager.WorktreeHandle handle) {
+        worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, true);
+        return worktreeManager.syncBranchFromRemote(gitCtx.repoRoot(), remote.name(), gitCtx.currentBranch());
+    }
+
+    private static TaskNode raceTask(AgentSpec winner, String goal) {
+        return new TaskNode("race-" + winner.id(), summarizeGoal(goal), goal,
+                "Deliver a clean, complete, verified solution.", List.of(), List.of(), "", winner.id());
+    }
+
+    private record CrossPrReview(ReviewVerdict.Decision decision, String summary,
+                                 List<PrReviewFinding> findings, List<String> issues) {}
+
+    private record WorkerDispositions(List<FindingDisposition> dispositions) {}
+
+    private record FindingContext(PrFeedbackItem finding, FindingPriority effectivePriority,
+                                  FindingDisposition disposition, String coordinatorRejection) {}
+
+    private record DispositionRejection(FindingDisposition disposition, String reason) {}
+
+    private final class PrTask {
+        private final TaskNode node;
+        private final WorktreeManager.GitContext git;
+        private final WorktreeManager.RemoteInfo remote;
+        private final WorktreeManager.WorktreeHandle handle;
+        private final OrchestrationOptions opts;
+        private final String hint;
+        private final Path repo;
+        private final Path worktree;
+        private final List<String> trail = new ArrayList<>();
+        private final Map<String, FindingPriority> triaged = new HashMap<>();
+        private final Map<String, DispositionRejection> rejections = new LinkedHashMap<>();
+        private PullRequestInfo pr;
+        private String branchName;
+        private String author = "";
+        private String authorVendor;
+        private String reviewer = "";
+        private String crossReviewedHead;
+        private String coordinator;
+        private CoordinatorDecision decision = CoordinatorDecision.PENDING;
+        private boolean approved;
+        private boolean pending;
+        private boolean escalated;
+        private int completedReviewFixRounds;
+        private String lastActionableFingerprint = "";
+        private int reportedRound;
+
+        private PrTask(TaskNode node, WorktreeManager.GitContext git, WorktreeManager.RemoteInfo remote,
+                       WorktreeManager.WorktreeHandle handle, OrchestrationOptions opts) {
+            this.node = node;
+            this.git = git;
+            this.remote = remote;
+            this.handle = handle;
+            this.opts = opts;
+            this.hint = node.title() + " " + node.description() + " " + node.preferredSpecialty();
+            this.repo = git.repoRoot();
+            this.worktree = handle.worktreePath();
+            this.branchName = handle.branchName();
+        }
+
+        private TaskExecutionRecord execute(String assignedPrefer) {
+            try {
+                if (resumeExistingPr()) {
+                    return reviewAndMerge();
+                }
+                var criteria = new StrengthRouter.RoutingCriteria(TaskPhase.CODE, hint, codeAllowedAgents(opts),
+                        assignedPrefer, null, null, codePreferenceChain(opts, assignedPrefer));
+                ExecutionResult code = runAgent(criteria, buildPrWorkerPrompt(node));
+                author = code.agentId();
+                authorVendor = code.vendor();
+                if (!code.isSuccess()) {
+                    return record(false, "Initial Worker failed: " + code.formattedFailureDetail());
+                }
+                return publishAndReview();
+            } catch (RuntimeException e) {
+                return record(false, e.getMessage());
+            }
+        }
+
+        private TaskExecutionRecord executeRaceWinner(AgentSpec winner) {
+            author = winner.id();
+            authorVendor = winner.vendor();
+            try {
+                if (resumeExistingPr()) {
+                    return reviewAndMerge();
+                }
+                return publishAndReview();
+            } catch (RuntimeException e) {
+                return record(false, e.getMessage());
+            }
+        }
+
+        private boolean resumeExistingPr() {
+            Optional<PrProgressStore.Progress> prior = progressStore.findResumable(
+                    opts.issueNumber(), node.id(), branchName);
+            Optional<PullRequestInfo> openOnBranch = prClient.findOpenPullRequest(
+                    repo, branchName, git.currentBranch());
+            if (prior.isEmpty() && openOnBranch.isEmpty()) {
+                return false;
+            }
+            PrProgressStore.Progress progress = prior.orElse(null);
+            String resumeBranch = progress != null && blankToNull(progress.headBranch()) != null
+                    ? progress.headBranch() : branchName;
+            if (progress != null && progress.prNumber() != null) {
+                Optional<PullRequestInfo> openOnStored = prClient.findOpenPullRequest(
+                        repo, resumeBranch, git.currentBranch());
+                if (openOnStored.isEmpty() && !resumeBranch.equals(branchName)) {
+                    return false;
+                }
+                if (openOnStored.isPresent()) {
+                    openOnBranch = openOnStored;
+                }
+            }
+            if (openOnBranch.isEmpty() && (progress == null || progress.prNumber() == null)) {
+                return false;
+            }
+            if (!resumeBranch.equals(branchName)) {
+                var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), resumeBranch);
+                if (!adopted.synced()) {
+                    throw new IllegalStateException("Could not resume PR branch " + resumeBranch + ": "
+                            + adopted.message());
+                }
+                branchName = resumeBranch;
+                // Only rebind cleanup identity when this worktree uniquely owns the branch name.
+                if (adopted.message().startsWith("adopted ")) {
+                    handle.rebindBranch(resumeBranch);
+                }
+            } else if (progress != null && blankToNull(progress.headSha()) != null
+                    && !progress.headSha().equals(worktreeManager.currentHeadSha(worktree))) {
+                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), branchName);
+                if (!sync.synced() && openOnBranch.isPresent()) {
+                    var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), branchName);
+                    if (!adopted.synced()) {
+                        throw new IllegalStateException("Could not sync resumed PR branch " + branchName + ": "
+                                + adopted.message());
+                    }
+                }
+            }
+            if (openOnBranch.isPresent()) {
+                pr = openOnBranch.get();
+            } else {
+                pr = prClient.createOrReusePullRequest(repo, new GitHubPrClient.CreatePrRequest(
+                        branchName, git.currentBranch(), "[" + node.id() + "] " + node.title(),
+                        "Steam task: " + node.id() + "\n\nTitle: " + node.title()
+                                + "\n\nAcceptance criteria:\n" + node.acceptance()));
+            }
+            if (progress != null) {
+                completedReviewFixRounds = Math.max(0, progress.completedReviewFixRounds());
+                lastActionableFingerprint = progress.lastActionableFingerprint() == null
+                        ? "" : progress.lastActionableFingerprint();
+                if (blankToNull(progress.authorAgentId()) != null) {
+                    author = progress.authorAgentId();
+                }
+                if (PrProgressStore.STATUS_ESCALATED.equals(progress.status())) {
+                    escalated = true;
+                    decision = CoordinatorDecision.BLOCKED;
+                }
+            }
+            reportedRound = completedReviewFixRounds;
+            ui.step("pr:resume", "Resuming task " + node.id() + " from round " + completedReviewFixRounds
+                    + " on PR #" + pr.number() + " (" + branchName + ") without regenerating initial work");
+            persistProgress("Resumed", "Resumed existing PR #" + pr.number() + " at "
+                    + worktreeManager.currentHeadSha(worktree) + " after "
+                    + completedReviewFixRounds + " completed review/fix rounds.");
+            return true;
+        }
+
+        private TaskExecutionRecord publishAndReview() {
+            String pushedHead = commitAndPush();
+            boolean reused = prClient.findOpenPullRequest(repo, branchName, git.currentBranch()).isPresent();
+            pr = prClient.createOrReusePullRequest(repo, new GitHubPrClient.CreatePrRequest(
+                    branchName, git.currentBranch(), "[" + node.id() + "] " + node.title(),
+                    "Steam task: " + node.id() + "\n\nTitle: " + node.title() + "\n\nAuthor Worker: "
+                            + author + "\n\nAcceptance criteria:\n" + node.acceptance()));
+            ui.success("pr", (reused ? "Reused" : "Opened") + " PR #" + pr.number() + " " + pr.url() + " at " + pushedHead);
+            // First publication is not an actionable review/fix round.
+            persistProgress("PR published", "Worker " + author + " published " + branchName
+                    + " as PR #" + pr.number() + ".");
+            return reviewAndMerge();
+        }
+
+        private TaskExecutionRecord reviewAndMerge() {
+            if (escalated) {
+                return record(false, "PR previously escalated after coordinator repair could not resolve remaining findings.");
+            }
+            int maxRounds = Math.max(1, opts.maxReviewRounds());
+            String reason = "PR review did not complete.";
+            boolean coordinatorRepairAttempted = false;
+            // Bound iterations so head-churn cannot spin forever; actionable rounds are counted separately.
+            int safety = Math.max(8, maxRounds * 4);
+            for (int reviewPass = 1; reviewPass <= safety; reviewPass++) {
+                reportedRound = Math.max(completedReviewFixRounds, completedReviewFixRounds > 0 ? completedReviewFixRounds : 1);
+                PullRequestFeedback snapshot = feedback();
+                String head = snapshot.pr().headSha();
+                if (!head.equals(crossReviewedHead)) {
+                    CrossPrReview cross = crossReview(snapshot);
+                    if (!head.equals(feedback().pr().headSha())) {
+                        reason = "The PR head changed during cross-review.";
+                        continue;
+                    }
+                    boolean crossApproved = cross.decision() == ReviewVerdict.Decision.APPROVE;
+                    List<PrReviewFinding> findings = crossFindings(cross, snapshot);
+                    prClient.submitReview(repo, pr.number(), head, crossApproved ? ReviewEvent.APPROVE
+                            : ReviewEvent.REQUEST_CHANGES, reviewSummary(cross.summary()), findings);
+                    snapshot = feedback();
+                    requirePublishedFindings(snapshot, findings);
+                    if (!head.equals(snapshot.pr().headSha())) {
+                        reason = "The PR head changed after cross-review.";
+                        continue;
+                    }
+                    if (!crossApproved) {
+                        reason = "Cross-review requested changes. " + summary(cross.summary());
+                        List<PrFeedbackItem> pendingFindings = pendingFindings(snapshot, null);
+                        TaskExecutionRecord handled = handleActionableFindings(
+                                snapshot, pendingFindings, reason, maxRounds, coordinatorRepairAttempted,
+                                reviewPass);
+                        if (handled != null) {
+                            return handled;
+                        }
+                        if (PrProgressStore.STATUS_COORDINATOR_REPAIR.equals(
+                                progressStore.load(opts.issueNumber(), pr.number(), branchName)
+                                        .map(PrProgressStore.Progress::status).orElse(""))) {
+                            coordinatorRepairAttempted = true;
+                        }
+                        continue;
+                    }
+                    crossReviewedHead = head;
+                }
+
+                CoordinatorPrReview review = coordinatorReview(snapshot);
+                List<PrReviewFinding> findings = validateFindings(review.newFindings(), snapshot);
+                PullRequestFeedback latest;
+                ReadinessResult readiness;
+                if (!findings.isEmpty()) {
+                    latest = feedback();
+                    readiness = evaluate(snapshot, latest, review);
+                    if (readiness.needsReassessment() && !head.equals(latest.pr().headSha())) {
+                        reason = String.join(" ", readiness.blockingReasons());
+                        continue;
+                    }
+                    prClient.submitReview(repo, pr.number(), head, ReviewEvent.COMMENT,
+                            COORDINATOR_MARKER + "\n" + reviewSummary(review.summary()), findings);
+                }
+
+                synchronized (prMergeLock) {
+                    latest = feedback();
+                    requirePublishedFindings(latest, findings);
+                    readiness = evaluate(snapshot, latest, review);
+                    // Publishing new findings changes the fingerprint, even on the reviewed head.
+                    if (decision == CoordinatorDecision.BLOCKED && (!readiness.needsReassessment()
+                            || (!findings.isEmpty() && head.equals(latest.pr().headSha())))) {
+                        return record(false, "Coordinator blocked the PR. " + summary(review.summary()));
+                    }
+                    if (readiness.ready()) {
+                        prClient.submitReview(repo, pr.number(), head, ReviewEvent.APPROVE,
+                                COORDINATOR_MARKER + "\n" + GitHubPrClient.FINAL_APPROVAL_MARKER + "\n"
+                                        + reviewSummary(review.summary()), List.of());
+                        latest = feedback();
+                        readiness = evaluate(snapshot, latest, review);
+                        if (readiness.ready()) {
+                            var merge = prClient.mergePullRequest(repo, pr.number(), head);
+                            if (merge.headMismatch()) {
+                                crossReviewedHead = null;
+                                reason = "The PR head changed at merge. " + summary(merge.message());
+                                continue;
+                            }
+                            approved = true;
+                            String mergeDetail = merge.merged() ? "Coordinator merged the PR. " + summary(review.summary())
+                                    : "GitHub did not merge the PR. " + summary(merge.message());
+                            persistProgress(merge.merged() ? PrProgressStore.STATUS_MERGED : "Merge pending", mergeDetail);
+                            return record(merge.merged(), mergeDetail);
+                        }
+                    }
+                }
+                reason = String.join(" ", readiness.blockingReasons());
+                if (onlyExternalWaits(readiness, latest)) {
+                    return pendingWait(reason);
+                }
+                List<PrFeedbackItem> pendingFindings = !findings.isEmpty() && head.equals(latest.pr().headSha())
+                        ? pendingFindings(latest, null)
+                        : pendingFindings(latest, readiness);
+                if (readiness.needsReassessment() && findings.isEmpty()) {
+                    // New feedback or head churn after the reviewed snapshot — reassess before repair.
+                    if (!head.equals(latest.pr().headSha())) {
+                        crossReviewedHead = null;
+                    }
+                    continue;
+                }
+                if (pendingFindings.isEmpty()) {
+                    if (!head.equals(latest.pr().headSha())) {
+                        crossReviewedHead = null;
+                    }
+                    continue;
+                }
+                TaskExecutionRecord handled = handleActionableFindings(
+                        latest, pendingFindings, reason + " " + summary(review.summary()),
+                        maxRounds, coordinatorRepairAttempted, reviewPass);
+                if (handled != null) {
+                    return handled;
+                }
+                if (PrProgressStore.STATUS_COORDINATOR_REPAIR.equals(
+                        progressStore.load(opts.issueNumber(), pr.number(), branchName)
+                                .map(PrProgressStore.Progress::status).orElse(""))) {
+                    coordinatorRepairAttempted = true;
+                }
+            }
+            return record(false, "PR review limit reached (" + maxRounds + "). " + reason);
+        }
+
+        private TaskExecutionRecord handleActionableFindings(
+                PullRequestFeedback snapshot,
+                List<PrFeedbackItem> pendingFindings,
+                String reason,
+                int maxRounds,
+                boolean coordinatorRepairAttempted,
+                int reviewPass
+        ) {
+            if (pendingFindings == null || pendingFindings.isEmpty()) {
+                return null;
+            }
+            String fingerprint = actionableFingerprint(pendingFindings, snapshot);
+            if (fingerprint.equals(lastActionableFingerprint)) {
+                return pendingWait("Duplicate actionable findings remain unchanged; waiting instead of re-running repair. "
+                        + reason);
+            }
+            // Workers use rounds 1..(maxRounds-1). On the PR default of 10, the final fresh round is a
+            // real coordinator repair with write access instead of another worker revise.
+            boolean escalationPath = maxRounds >= DEFAULT_PR_MAX_REVIEW_ROUNDS;
+            boolean workerSlotsExhausted = completedReviewFixRounds >= Math.max(0, maxRounds - 1)
+                    || reviewPass >= maxRounds;
+            if (workerSlotsExhausted) {
+                if (escalationPath && completedReviewFixRounds >= Math.max(0, maxRounds - 1)) {
+                    if (coordinatorRepairAttempted) {
+                        return escalate(reason);
+                    }
+                    if (!coordinatorRepair(snapshot, pendingFindings, reason)) {
+                        return escalate(reason);
+                    }
+                    return null;
+                }
+                return record(false, "PR review limit reached (" + maxRounds + "). " + reason);
+            }
+            revise(snapshot, pendingFindings, reason);
+            return null;
+        }
+
+        private boolean onlyExternalWaits(ReadinessResult readiness, PullRequestFeedback latest) {
+            if (readiness == null || readiness.ready()) {
+                return false;
+            }
+            if (!pendingFindings(latest, readiness).isEmpty()) {
+                return false;
+            }
+            if (readiness.needsReassessment()) {
+                // Feedback/head churn must re-enter review, not park as an external wait.
+                return false;
+            }
+            boolean sawExternal = false;
+            for (String blocker : readiness.blockingReasons()) {
+                String text = blocker == null ? "" : blocker;
+                boolean external = text.contains("CI checks")
+                        || text.contains("official current-head")
+                        || text.contains("ReviewBot or Codex review");
+                if (!external) {
+                    return false;
+                }
+                sawExternal = true;
+            }
+            return sawExternal;
+        }
+
+        private TaskExecutionRecord pendingWait(String reason) {
+            pending = true;
+            decision = CoordinatorDecision.PENDING;
+            String detail = "Waiting for resumable external progress. " + summary(reason);
+            persistProgress(PrProgressStore.STATUS_PENDING, detail);
+            return record(false, detail);
+        }
+
+        private TaskExecutionRecord escalate(String reason) {
+            escalated = true;
+            pending = false;
+            decision = CoordinatorDecision.BLOCKED;
+            String detail = "Escalated after " + completedReviewFixRounds
+                    + " actionable review/fix rounds; coordinator repair could not clear remaining findings. "
+                    + summary(reason)
+                    + " Durable escalation state is ready for the operational notification integration.";
+            persistProgress(PrProgressStore.STATUS_ESCALATED, detail);
+            return record(false, detail);
+        }
+
+        private boolean coordinatorRepair(
+                PullRequestFeedback snapshot,
+                List<PrFeedbackItem> pendingFindings,
+                String reason
+        ) {
+            String head = snapshot.pr().headSha();
+            if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
+                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), branchName);
+                if (!sync.synced()) {
+                    var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), branchName);
+                    if (!adopted.synced()) {
+                        return false;
+                    }
+                }
+                if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
+                    return false;
+                }
+            }
+            String prompt = """
+                    You are the Steam Coordinator taking over this pull request after exhausted worker review/fix rounds.
+                    Apply a concrete repair directly in the isolated worker branch. Do not open a new PR, merge, or post reviews.
+                    Steam will commit, push, and re-run independent cross-review plus coordinator review after your edit.
+                    """ + COORDINATOR_REPAIR_MARKER + """
+
+                    Return a short summary of the repair. Prefer editing files over commentary alone.
+
+                    """ + "\nPR: " + pr.url() + "\nHEAD SHA: " + head + "\nREVIEW RESULT: " + reason
+                    + "\nOUTSTANDING PR FEEDBACK:\n"
+                    + json(pendingFindings.stream().map(item -> findingContext(item, snapshot)).toList());
+            var configured = coordinatorCriteria(TaskPhase.CODE, hint, opts);
+            if (router.rankCandidates(configured).isEmpty()) {
+                return false;
+            }
+            ExecutionResult result = failover.executeWithFailover(
+                    configured, prompt, worktree, true, opts.stepTimeout(), opts.coordinatorOptions());
+            trail.addAll(result.failoverTrail());
+            coordinator = result.agentId();
+            if (!result.isSuccess()) {
+                return false;
+            }
+            boolean changed;
+            try {
+                changed = worktreeManager.commitPendingAndCheckChanges(worktree, handle.baseSha(),
+                        "steam(" + node.id() + "): coordinator repair after review limit");
+            } catch (RuntimeException e) {
+                return false;
+            }
+            if (!changed) {
+                return false;
+            }
+            var push = worktreeManager.pushBranch(worktree, remote.name(), branchName);
+            if (!push.pushed()) {
+                return false;
+            }
+            crossReviewedHead = null;
+            lastActionableFingerprint = actionableFingerprint(pendingFindings, snapshot);
+            completedReviewFixRounds++;
+            reportedRound = completedReviewFixRounds;
+            if (pr != null) {
+                pr = new PullRequestInfo(pr.number(), pr.url(), pr.headBranch(), pr.baseBranch(), push.headSha(),
+                        pr.state(), pr.checksPassed(), pr.checksSummary());
+            }
+            persistProgress(PrProgressStore.STATUS_COORDINATOR_REPAIR,
+                    "Coordinator " + coordinator + " pushed repair commit " + push.headSha()
+                            + " on round " + completedReviewFixRounds + ".");
+            return true;
+        }
+
+        private PullRequestFeedback feedback() {
+            PullRequestFeedback snapshot = prClient.getPullRequestFeedback(repo, pr.number());
+            if (snapshot.pr().number() != pr.number() || blankToNull(snapshot.pr().headSha()) == null) {
+                throw new IllegalStateException("GitHub did not return a head SHA for PR #" + pr.number());
+            }
+            pr = snapshot.pr();
+            return snapshot;
+        }
+
+        private CrossPrReview crossReview(PullRequestFeedback snapshot) {
+            var workers = new StrengthRouter.RoutingCriteria(TaskPhase.REVIEW, hint, codeAllowedAgents(opts),
+                    blankToNull(reviewer), author, authorVendor).withStrictExcludeAuthor();
+            var broaderPool = new StrengthRouter.RoutingCriteria(TaskPhase.REVIEW, hint, opts.allowedAgents(),
+                    blankToNull(reviewer), author, authorVendor).withStrictExcludeAuthor();
+            Set<String> workerIds = router.rankCandidates(workers).stream()
+                    .map(candidate -> candidate.spec().id()).collect(Collectors.toSet());
+            Set<String> fallbackIds = router.rankCandidates(broaderPool).stream()
+                    .map(candidate -> candidate.spec().id()).filter(id -> !workerIds.contains(id))
+                    .collect(Collectors.toSet());
+            if (workerIds.isEmpty() && fallbackIds.isEmpty()) {
+                throw new IllegalStateException("PR requires an independent cross-reviewer. No healthy non-author agent is available.");
+            }
+            String prompt = """
+                    You are the independent cross-reviewer for this Steam pull request. Review the actual PR diff and
+                    verify any Worker dispositions against the current head. Do not edit files, post reviews, or merge.
+                    Return a single JSON object with decision APPROVE or REVISE, summary, and a findings array.
+                    Each new finding needs id, priority (P0-P3), path, line, and message. Refer to existing findings
+                    by their IDs in your summary instead of filing duplicates. Steam posts your review.
+
+                    """ + reviewInput(snapshot);
+            var fallback = new StrengthRouter.RoutingCriteria(TaskPhase.REVIEW, hint, fallbackIds,
+                    blankToNull(reviewer), author, authorVendor).withStrictExcludeAuthor();
+            ExecutionResult result;
+            if (workerIds.isEmpty()) {
+                result = runAgent(fallback, prompt);
+            } else {
+                result = runAgent(workers, prompt);
+                if (!result.isSuccess() && !fallbackIds.isEmpty() && !Thread.currentThread().isInterrupted()) {
+                    result = runAgent(fallback, prompt);
+                }
+            }
+            reviewer = result.agentId();
+            if (!result.isSuccess()) {
+                throw new IllegalStateException("Cross-review failed: " + result.formattedFailureDetail());
+            }
+            return JsonExtractor.extractObject(result.stdout(), CrossPrReview.class, Set.of("decision"))
+                    .filter(review -> review.decision() != null)
+                    .orElseThrow(() -> new IllegalStateException("Cross-review did not return a valid JSON decision."));
+        }
+
+        private CoordinatorPrReview coordinatorReview(PullRequestFeedback snapshot) {
+            var configured = coordinatorCriteria(TaskPhase.REVIEW, hint, opts);
+            var criteria = new StrengthRouter.RoutingCriteria(configured.phase(), configured.taskHint(),
+                    configured.allowedAgentIds(), configured.preferredAgentId(), author, null,
+                    configured.preferenceChain()).withStrictExcludeAuthor();
+            if (router.rankCandidates(criteria).isEmpty()) {
+                throw new IllegalStateException("No healthy non-author Coordinator is available for final PR review.");
+            }
+            String prompt = """
+                    You are the Steam Coordinator performing final PR review. Inspect the PR diff and all feedback.
+                    Triages are keyed by finding ID. Assign P0-P3 to every finding with no effective priority.
+                    Verify every disposition against this head. Reject unjustified INAPPLICABLE dispositions and
+                    unverified FIXED dispositions, with concrete reasons. List only newly discovered findings.
+                    Return a single JSON object with these fields:
+                    {"decision":"APPROVED","summary":"...","triagedPriorities":{"finding-id":"P2"},
+                     "rejectedDispositions":{"finding-id":"reason"},"newFindings":[]}
+                    Use APPROVED, REVISE, or BLOCKED. Each new finding has id, priority (P0-P3), path, line, and message.
+                    Do not edit files, post reviews, or merge. Steam applies the merge gate to your decision.
+
+                    """ + reviewInput(snapshot);
+            ExecutionResult result = runAgent(criteria, prompt);
+            coordinator = result.agentId();
+            if (!result.isSuccess()) {
+                throw new IllegalStateException("Coordinator PR review failed: " + result.formattedFailureDetail());
+            }
+            CoordinatorPrReview review = JsonExtractor.extractObject(result.stdout(), CoordinatorPrReview.class, Set.of("decision"))
+                    .filter(r -> r.decision() == CoordinatorDecision.APPROVED || r.decision() == CoordinatorDecision.REVISE
+                            || r.decision() == CoordinatorDecision.BLOCKED)
+                    .orElseThrow(() -> new IllegalStateException("Coordinator did not return a valid PR review decision."));
+            for (PrFeedbackItem item : snapshot.items()) {
+                FindingPriority priority = review.triagedPriorities().get(item.id());
+                if (priority != null) {
+                    triaged.put(item.id(), priority);
+                }
+            }
+            // A later review can accept a replacement, but silence cannot clear a rejection of the same disposition.
+            rejections.entrySet().removeIf(entry -> !Objects.equals(entry.getValue().disposition(),
+                    snapshot.dispositions().get(entry.getKey())));
+            review.rejectedDispositions().forEach((id, reason) -> rejections.put(id,
+                    new DispositionRejection(snapshot.dispositions().get(id), reason)));
+            decision = review.decision();
+            return new CoordinatorPrReview(decision, review.summary(), triaged, activeRejections(snapshot), review.newFindings());
+        }
+
+        private String reviewInput(PullRequestFeedback snapshot) {
+            String diff = prClient.getPullRequestDiff(repo, pr.number(), Integer.MAX_VALUE);
+            return "TASK: " + node.id() + " " + node.title() + "\n" + node.description()
+                    + "\nACCEPTANCE CRITERIA:\n" + node.acceptance() + "\nPR: " + pr.url()
+                    + "\nHEAD SHA: " + snapshot.pr().headSha()
+                    + "\nPR FEEDBACK (reviewer comments and Worker dispositions):\n"
+                    + json(snapshot.items().stream().map(item -> findingContext(item, snapshot)).toList())
+                    + "\nPR DIFF:\n" + diff;
+        }
+
+        private List<PrReviewFinding> crossFindings(CrossPrReview cross, PullRequestFeedback snapshot) {
+            List<PrReviewFinding> findings = new ArrayList<>(cross.findings() == null ? List.of() : cross.findings());
+            if (cross.issues() != null) {
+                for (String issue : cross.issues()) {
+                    if (blankToNull(issue) != null) {
+                        findings.add(new PrReviewFinding("cross-" + UUID.randomUUID(),
+                                FindingPriority.parseFromText(issue).orElse(FindingPriority.P2), null, null, issue));
+                    }
+                }
+            }
+            if (cross.decision() == ReviewVerdict.Decision.REVISE && findings.isEmpty()
+                    && pendingFindings(snapshot, null).isEmpty()) {
+                if (blankToNull(cross.summary()) == null) {
+                    throw new IllegalStateException("Cross-review requested changes without identifying an issue.");
+                }
+                findings.add(new PrReviewFinding("cross-" + UUID.randomUUID(), FindingPriority.P2,
+                        null, null, cross.summary()));
+            }
+            return validateFindings(findings, snapshot);
+        }
+
+        private List<PrReviewFinding> validateFindings(List<PrReviewFinding> findings, PullRequestFeedback snapshot) {
+            Set<String> usedIds = new HashSet<>(snapshot.items().stream().map(PrFeedbackItem::id).toList());
+            return findings.stream().map(finding -> {
+                String id = blankToNull(finding.id());
+                if (id == null || finding.priority() == null || blankToNull(finding.message()) == null) {
+                    throw new IllegalStateException("A new PR finding is missing its ID, P0-P3 priority, or message.");
+                }
+                if (!usedIds.add(id)) {
+                    id += "-" + UUID.randomUUID();
+                }
+                return new PrReviewFinding(id, finding.priority(), finding.path(), finding.line(), finding.message());
+            }).toList();
+        }
+
+        private void requirePublishedFindings(PullRequestFeedback snapshot, List<PrReviewFinding> findings) {
+            Set<String> published = new HashSet<>(snapshot.items().stream().map(PrFeedbackItem::id).toList());
+            for (PrReviewFinding finding : findings) {
+                if (!published.contains(finding.id())) {
+                    throw new IllegalStateException("Published PR finding " + finding.id()
+                            + " is missing from GitHub feedback.");
+                }
+            }
+        }
+
+        private List<PrFeedbackItem> pendingFindings(PullRequestFeedback snapshot, ReadinessResult readiness) {
+            if (readiness == null) {
+                var prior = new CoordinatorPrReview(decision, "", triaged, activeRejections(snapshot), List.of());
+                readiness = evaluate(snapshot, snapshot, prior);
+            }
+            List<PrFeedbackItem> pending = new ArrayList<>(readiness.unresolvedFindings());
+            pending.addAll(readiness.untriagedFindings());
+            return pending;
+        }
+
+        private FindingContext findingContext(PrFeedbackItem item, PullRequestFeedback snapshot) {
+            FindingDisposition disposition = snapshot.dispositions().get(item.id());
+            FindingPriority priority = triaged.getOrDefault(item.id(), item.priority());
+            DispositionRejection previous = rejections.get(item.id());
+            String rejection = previous != null && Objects.equals(previous.disposition(), disposition)
+                    ? previous.reason() : null;
+            if (priority == null && disposition != null && rejection == null) {
+                priority = disposition.priority();
+            }
+            return new FindingContext(item, priority, disposition, rejection);
+        }
+
+        private Map<String, String> activeRejections(PullRequestFeedback snapshot) {
+            Map<String, String> active = new LinkedHashMap<>();
+            rejections.forEach((id, rejection) -> {
+                if (Objects.equals(rejection.disposition(), snapshot.dispositions().get(id))) {
+                    active.put(id, rejection.reason());
+                }
+            });
+            return active;
+        }
+
+        private void revise(PullRequestFeedback snapshot, List<PrFeedbackItem> pending, String reason) {
+            String head = snapshot.pr().headSha();
+            if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
+                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), branchName);
+                if (!sync.synced()) {
+                    var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), branchName);
+                    if (!adopted.synced()) {
+                        throw new IllegalStateException("Could not synchronize the PR worktree for fixes: "
+                                + adopted.message());
+                    }
+                }
+                if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
+                    return; // Review the newer remote head before making changes.
+                }
+            }
+            String fingerprint = actionableFingerprint(pending, snapshot);
+            String prompt = buildPrWorkerPrompt(node) + """
+
+                    Revisit your existing PR at the head below. Address all outstanding findings.
+                    For each finding, return a FIXED disposition if verified, or INAPPLICABLE with a concrete reason
+                    the Coordinator can verify. Use the existing finding IDs. Steam pushes and records the dispositions.
+                    Return a single JSON object such as {"dispositions":[{"findingId":"f1","status":"FIXED","reason":"..."}]}.
+                    """ + "\nPR: " + pr.url() + "\nHEAD SHA: " + head + "\nREVIEW RESULT: " + reason
+                    + "\nOUTSTANDING PR FEEDBACK:\n"
+                    + json(pending.stream().map(item -> findingContext(item, snapshot)).toList());
+            var criteria = new StrengthRouter.RoutingCriteria(TaskPhase.CODE, hint, Set.of(author), author, null, null);
+            ExecutionResult code = runAgent(criteria, prompt);
+            if (!code.isSuccess()) {
+                throw new IllegalStateException("Author Worker could not revise the PR: " + code.formattedFailureDetail());
+            }
+            String revisedHead = commitAndPush();
+            crossReviewedHead = null;
+            lastActionableFingerprint = fingerprint;
+            completedReviewFixRounds++;
+            reportedRound = completedReviewFixRounds;
+            persistProgress("Review round " + completedReviewFixRounds + " revised",
+                    "Author " + author + " pushed fixes to " + revisedHead + ".");
+            Map<String, PrFeedbackItem> byId = new LinkedHashMap<>();
+            pending.forEach(item -> byId.put(item.id(), item));
+            List<FindingDisposition> dispositions = JsonExtractor.extractObject(
+                            code.stdout(), WorkerDispositions.class, Set.of("dispositions"))
+                    .map(WorkerDispositions::dispositions).orElse(List.of());
+            for (FindingDisposition disposition : dispositions) {
+                PrFeedbackItem item = byId.remove(disposition.findingId());
+                if (item != null && disposition.status() != null) {
+                    prClient.recordDisposition(repo, pr.number(), item.threadId(),
+                            new FindingDisposition(item.id(), disposition.status(),
+                                    findingContext(item, snapshot).effectivePriority(),
+                                    disposition.reason(), revisedHead, author, null));
+                }
+            }
+        }
+
+        private String commitAndPush() {
+            if (!worktreeManager.commitPendingAndCheckChanges(worktree, handle.baseSha(),
+                    "steam(" + node.id() + "): " + node.title())) {
+                throw new IllegalStateException("The Worker produced no changes to publish as a PR.");
+            }
+            var push = worktreeManager.pushBranch(worktree, remote.name(), branchName);
+            if (!push.pushed()) {
+                throw new IllegalStateException("Could not push PR branch " + branchName + ": " + push.message());
+            }
+            if (pr != null) {
+                pr = new PullRequestInfo(pr.number(), pr.url(), pr.headBranch(), pr.baseBranch(), push.headSha(),
+                        pr.state(), pr.checksPassed(), pr.checksSummary());
+            }
+            return push.headSha();
+        }
+
+        private ReadinessResult evaluate(PullRequestFeedback reviewed, PullRequestFeedback latest, CoordinatorPrReview review) {
+            return prReadiness.evaluate(new ReadinessInput(author, reviewer, crossReviewedHead != null, crossReviewedHead,
+                    review, reviewed.pr().headSha(), reviewed, latest));
+        }
+
+        private ExecutionResult runAgent(StrengthRouter.RoutingCriteria criteria, String prompt) {
+            Map<String, ModelOptions> modelOptions = criteria.phase() == TaskPhase.CODE
+                    ? opts.workerOptions() : opts.coordinatorOptions();
+            ExecutionResult result = failover.executeWithFailover(criteria, prompt, worktree,
+                    criteria.phase() == TaskPhase.CODE, opts.stepTimeout(), modelOptions);
+            trail.addAll(result.failoverTrail());
+            return result;
+        }
+
+        private void persistProgress(String status, String detail) {
+            var progress = new PrProgressStore.Progress(
+                    node.id(), opts.issueNumber(), pr == null ? null : pr.number(),
+                    pr == null ? null : pr.url(), branchName,
+                    pr == null ? null : pr.headSha(), completedReviewFixRounds, status, detail,
+                    Instant.now().toString(), author, lastActionableFingerprint);
+            progressStore.save(progress);
+            if (opts.issueNumber() != null) {
+                prClient.commentOnIssue(repo, opts.issueNumber(),
+                        "Steam task `" + node.id() + "` — " + status + "\n\n" + detail);
+            }
+            ui.step("pr:progress", status + ": " + detail);
+        }
+
+        private TaskExecutionRecord record(boolean merged, String reason) {
+            String detail = merged ? reason : reason + " Worktree and branch preserved (" + branchName + ").";
+            CoordinatorDecision recordedDecision = decision;
+            if (pending && recordedDecision == CoordinatorDecision.PENDING) {
+                detail = reason + " Resumable pending status. Worktree and branch preserved (" + branchName + ").";
+            }
+            int rounds = Math.max(reportedRound, completedReviewFixRounds);
+            if (rounds <= 0 && (merged || approved)) {
+                rounds = 1;
+            }
+            return new TaskExecutionRecord(node.id(), node.title(), author, reviewer, approved, merged,
+                    rounds, List.copyOf(trail), detail,
+                    pr == null ? null : pr.number(), pr == null ? null : pr.url(), pr == null ? null : pr.headSha(),
+                    coordinator, recordedDecision);
+        }
+
+        private String actionableFingerprint(List<PrFeedbackItem> pending, PullRequestFeedback snapshot) {
+            List<String> parts = pending.stream()
+                    .map(item -> {
+                        FindingDisposition disposition = snapshot.dispositions().get(item.id());
+                        DispositionRejection rejection = rejections.get(item.id());
+                        String rejectionReason = rejection != null
+                                && Objects.equals(rejection.disposition(), disposition)
+                                ? nullToEmpty(rejection.reason()) : "";
+                        return nullToEmpty(item.id()) + "|"
+                                + (item.priority() == null ? "" : item.priority().name()) + "|"
+                                + nullToEmpty(item.body()) + "|"
+                                + nullToEmpty(item.path()) + "|"
+                                + (item.line() == null ? "" : item.line().toString()) + "|"
+                                + (disposition == null || disposition.status() == null
+                                ? "" : disposition.status().name()) + "|"
+                                + nullToEmpty(disposition == null ? null : disposition.reason()) + "|"
+                                + rejectionReason;
+                    })
+                    .sorted()
+                    .toList();
+            return nullToEmpty(snapshot.pr().headSha()) + "#" + String.join("\n", parts);
+        }
+
+        private static String nullToEmpty(String value) {
+            return value == null ? "" : value;
+        }
+    }
+
+    private static String buildPrWorkerPrompt(TaskNode node) {
+        return buildCodeTaskPrompt(node, List.of())
+                + "\nDo NOT run local merges, self-review, or run gh pr merge. Steam publishes the PR and handles reviews and merging.\n";
+    }
+
+    private static String json(Object value) {
+        return JsonExtractor.mapper().valueToTree(value).toPrettyString();
+    }
+
+    private static String summary(String value) {
+        return value == null ? "" : value.strip();
+    }
+
+    private static String reviewSummary(String value) {
+        String cleaned = summary(value).replace("<!--", "&lt;!--");
+        return cleaned.isBlank() ? "Steam review recorded." : cleaned;
     }
 
     private TaskExecutionRecord executeSingleTaskWithReview(

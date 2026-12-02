@@ -232,11 +232,18 @@ public final class SteamCommand implements Callable<Integer> {
                 description = "Worker CLI 池（逗号分隔，如 kiro,codex,cursor）。留空表示所有健康 CLI")
         List<String> workers = new ArrayList<>();
 
-        @Option(names = {"--no-review"}, description = "跳过异构交叉 Code Review")
+        @Option(names = {"--no-review"}, description = "跳过异构交叉 Code Review（仅本地合并路径；GitHub PR 路径仍要求交叉审查）")
         boolean noReview;
 
         @Option(names = {"--no-worktree"}, description = "不在隔离 Git Worktree 中运行，直接在当前目录执行")
         boolean noWorktree;
+
+        @Option(names = {"--local-merge"}, description = "显式选择本地 Git 合并（跳过 GitHub PR 流程）")
+        boolean localMerge;
+
+        @Option(names = {"--issue"},
+                description = "关联的 GitHub issue 编号；启用严格 GitHub PR 流程与英文进度跟踪/恢复")
+        Integer issueNumber;
 
         @Option(names = {"--direct"}, description = "单任务直跑模式（跳过前期任务拆解，直接进入隔离编码与审查）")
         boolean direct;
@@ -245,8 +252,9 @@ public final class SteamCommand implements Callable<Integer> {
                 description = "DAG 无冲突任务最大并发 Worker 数（默认 3，或团队配置中的 maxParallelWorkers）")
         Integer maxParallel;
 
-        @Option(names = {"--max-rounds"}, defaultValue = "2", description = "交叉审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
-        int maxRounds = 2;
+        @Option(names = {"--max-rounds"},
+                description = "交叉审查/PR 返工最大轮次（本地默认 2；--issue PR 模式默认 10）")
+        Integer maxRounds;
 
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
@@ -305,6 +313,11 @@ public final class SteamCommand implements Callable<Integer> {
             );
         }
 
+        int resolvedMaxRounds() {
+            return OrchestratorEngine.OrchestrationOptions.resolveMaxReviewRounds(
+                    maxRounds, localMerge, issueNumber);
+        }
+
         OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
             TeamConfig team = normalizedTeam(registry);
             return new OrchestratorEngine.OrchestrationOptions(
@@ -314,7 +327,7 @@ public final class SteamCommand implements Callable<Integer> {
                     !noWorktree,
                     direct,
                     Math.max(1, team.maxParallelWorkers()),
-                    Math.max(1, maxRounds),
+                    resolvedMaxRounds(),
                     Math.max(2, raceTop),
                     applyWinner,
                     Duration.ofSeconds(Math.max(5L, timeoutSeconds)),
@@ -322,7 +335,9 @@ public final class SteamCommand implements Callable<Integer> {
                     new LinkedHashSet<>(team.workers()),
                     team.backupCoordinators(),
                     team.coordinatorOptions(),
-                    team.workerOptions()
+                    team.workerOptions(),
+                    localMerge,
+                    issueNumber
             );
         }
 
@@ -369,7 +384,10 @@ public final class SteamCommand implements Callable<Integer> {
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry)
+                    common.normalizedTeam(registry),
+                    common.resolvedMaxRounds(),
+                    common.localMerge,
+                    common.issueNumber
             );
             return repl.runLoop();
         }
@@ -731,7 +749,10 @@ public final class SteamCommand implements Callable<Integer> {
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry)
+                    common.normalizedTeam(registry),
+                    common.resolvedMaxRounds(),
+                    common.localMerge,
+                    common.issueNumber
             );
             return repl.runLoop();
         }

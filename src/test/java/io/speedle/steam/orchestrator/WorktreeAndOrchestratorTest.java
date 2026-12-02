@@ -289,6 +289,145 @@ class WorktreeAndOrchestratorTest {
         assertCleanRepo(repo);
     }
 
+    private static String reviewGateScript(String reviewBody) {
+        return """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"s","directResponse":null,"tasks":[{"id":"t1","title":"Write A","description":"Create module_a.txt","acceptance":"exists","dependsOn":[],"targetFiles":["module_a.txt"],"preferredSpecialty":"modules"},{"id":"t2","title":"Write B","description":"Create module_b.txt","acceptance":"exists","dependsOn":["t1"],"targetFiles":["module_b.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  REVIEW_BODY
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  if printf '%s' "$prompt" | /usr/bin/grep -q "module_a.txt"; then printf '%s\\n' a > module_a.txt; fi
+                  if printf '%s' "$prompt" | /usr/bin/grep -q "module_b.txt"; then printf '%s\\n' b > module_b.txt; fi
+                  printf '%s\\n' implemented
+                  exit 0
+                fi
+                printf '%s\\n' ok
+                exit 0
+                """.replace("REVIEW_BODY", reviewBody);
+    }
+
+    private static String reply(String raw) {
+        return "printf '%s\\n' '" + raw.replace("'", "'\\''") + "'";
+    }
+
+    private void assertReviewBlocks(String reviewBody, boolean singleAgent, String expectedReason) throws Exception {
+        Path repo = tempDir.resolve("gate-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Map<TaskPhase, Integer> strengths = Map.of(
+                TaskPhase.PLAN, 90, TaskPhase.CODE, 90, TaskPhase.REVIEW, 80, TaskPhase.JUDGE, 40);
+        Path alphaBin = writeExecutable(tempDir.resolve("gate-alpha"), reviewGateScript(reviewBody));
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, strengths);
+        OrchestratorEngine engine;
+        if (singleAgent) {
+            engine = engine(repo, tempDir.resolve("gate-cooldowns.json"), alpha);
+        } else {
+            Path betaBin = writeExecutable(tempDir.resolve("gate-beta"), reviewGateScript(reviewBody));
+            engine = engine(repo, tempDir.resolve("gate-cooldowns.json"), alpha,
+                    agent("beta", "vendor-b", betaBin, strengths));
+        }
+        OrchestratorEngine.RunOutcome outcome = engine.run("Implement modules", List.of(), options(2));
+
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        OrchestratorEngine.TaskExecutionRecord t2 = record(outcome, "t2");
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertThat(t1.approved()).isFalse();
+        assertThat(t1.merged()).isFalse();
+        assertThat(t1.summary()).contains(expectedReason).contains("分支已保留");
+        assertThat(t2.approved()).isFalse();
+        assertThat(t2.merged()).isFalse();
+        assertThat(t2.authorAgentId()).isEqualTo("skipped");
+        assertThat(repo.resolve("module_a.txt")).doesNotExist();
+        assertThat(repo.resolve("module_b.txt")).doesNotExist();
+        assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
+        String branch = git(repo, "branch", "--list", "steam/*");
+        assertThat(branch).isNotBlank();
+        String branchName = branch.lines().findFirst().orElseThrow().replace("*", "").trim();
+        assertThat(git(repo, "show", "--stat", "--format=", branchName)).contains("module_a.txt");
+        assertThat(branch.lines().filter(l -> !l.isBlank())).hasSize(1);
+    }
+
+    @Test
+    void reviewerProcessFailureDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks("exit 3", false, "审查进程失败");
+    }
+
+    @Test
+    void unusableReviewVerdictDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks("printf '%s\\n' 'This is not approved, but looks fine'", false, "JSON");
+    }
+
+    @Test
+    void approveExampleEmbeddedInProseDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks(reply("Example: {\"decision\":\"APPROVE\",\"summary\":\"ok\"}"), false, "JSON");
+    }
+
+    @Test
+    void escapedDuplicateDecisionKeyDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks(reply("{\"decision\":\"REVISE\",\"\\u0064ecision\":\"APPROVE\",\"summary\":\"x\"}"),
+                false, "JSON");
+    }
+
+    @Test
+    void approveCarryingRealFindingDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks(reply("{\"decision\":\"APPROVE\",\"summary\":\"ok\",\"issues\":[\"NPE in parse()\"]}"),
+                false, "自相矛盾");
+    }
+
+    @Test
+    void standaloneReviewFailsClosedOnReviewerFailureAndProse() throws Exception {
+        for (String body : List.of("exit 3", "printf '%s\\n' 'not approved, LGTM maybe'")) {
+            Path repo = tempDir.resolve("standalone-" + Math.abs(body.hashCode()));
+            Files.createDirectories(repo);
+            initRepo(repo);
+            Files.writeString(repo.resolve("README.md"), "changed\n");
+            Map<TaskPhase, Integer> strengths = Map.of(
+                    TaskPhase.PLAN, 90, TaskPhase.CODE, 90, TaskPhase.REVIEW, 80, TaskPhase.JUDGE, 40);
+            Path bin = writeExecutable(tempDir.resolve("sa-" + Math.abs(body.hashCode())), reviewGateScript(body));
+            OrchestratorEngine engine = engine(repo, tempDir.resolve("sa-cd-" + Math.abs(body.hashCode()) + ".json"),
+                    agent("alpha", "vendor-a", bin, strengths));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.reviewCurrentChanges(null, options(2)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("独立审查结论");
+        }
+    }
+
+    @Test
+    void ambiguousReviewVerdictDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks("printf '%s\\n' '{\"decision\":\"APPROVE\",\"summary\":\"a\"} {\"decision\":\"REVISE\",\"summary\":\"b\"}'",
+                false, "JSON");
+    }
+
+    @Test
+    void reviewerThatIsTheAuthorDoesNotApproveOrMerge() throws Exception {
+        assertReviewBlocks("printf '%s\\n' '{\"decision\":\"APPROVE\",\"summary\":\"ok\",\"issues\":[]}'",
+                true, "审查者与作者相同");
+    }
+
+    @Test
+    void noReviewModeStillMergesWithoutReviewer() throws Exception {
+        Path repo = tempDir.resolve("noreview-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Map<TaskPhase, Integer> strengths = Map.of(
+                TaskPhase.PLAN, 90, TaskPhase.CODE, 90, TaskPhase.REVIEW, 80, TaskPhase.JUDGE, 40);
+        Path bin = writeExecutable(tempDir.resolve("nr-alpha"), reviewGateScript("exit 3"));
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("nr-cooldowns.json"),
+                agent("alpha", "vendor-a", bin, strengths));
+        OrchestratorEngine.OrchestrationOptions noReview = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(), null, false, true, false, 3, 2, 2, true, Duration.ofSeconds(30));
+        OrchestratorEngine.RunOutcome outcome = engine.run("Implement modules", List.of(), noReview);
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(record(outcome, "t1").merged()).isTrue();
+        assertThat(repo.resolve("module_a.txt")).exists();
+        assertThat(repo.resolve("module_b.txt")).exists();
+    }
+
     private static String raceScript(String id) {
         return """
                 #!/bin/sh

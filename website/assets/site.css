@@ -567,6 +567,10 @@ body footer.site-footer {
   }
 }
 @media (max-width: 700px) {
+  .get-started .code-card pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
   .wrap {
     width: min(1160px, calc(100% - 28px));
   }

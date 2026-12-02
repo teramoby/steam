@@ -1,0 +1,97 @@
+# Agents
+
+Steam treats each local coding CLI as an `AgentSpec`. The built-in specs are in `BuiltInAgents.defaults()`. Custom agents are added in `~/.config/steam/agents.json` (or `$XDG_CONFIG_HOME/steam/agents.json`) and `<repo>/.steam/agents.json`. An entry with a built-in `id` overrides that built-in.
+
+## Phases
+
+| Phase | Used for |
+| --- | --- |
+| `EXPLORE` | Read-only questions and code search |
+| `PLAN` | Splitting a goal into tasks |
+| `CODE` | Editing files in a worktree (Worker role) |
+| `REVIEW` | Checking a diff against acceptance criteria |
+| `JUDGE` | Choosing a winner in `steam race` |
+
+## AgentSpec
+
+An `AgentSpec` has `id`, `displayName`, `vendor`, `executable`, `readOnlyArgs` (used outside `CODE`), `writeArgs` (used for `CODE`), `versionArgs` (default `--version`), `modelFlag`, `defaultModel`, `strengths` (0-100 per phase, 70 when omitted), `specialties` (keywords), `enabled` and an optional `effort` declaration.
+
+If an argument list contains `{prompt}`, the prompt replaces that token. Otherwise the prompt is written to the process's standard input. When a model is configured, `modelFlag` and the model are added to the command line.
+
+```json
+[
+  {
+    "id": "my-agent",
+    "displayName": "My Agent",
+    "vendor": "custom",
+    "executable": "my-cli",
+    "readOnlyArgs": ["chat", "--read-only", "{prompt}"],
+    "writeArgs": ["chat", "--write", "{prompt}"],
+    "modelFlag": "--model",
+    "strengths": {"PLAN": 85, "CODE": 90, "REVIEW": 85, "EXPLORE": 85, "JUDGE": 85},
+    "specialties": ["backend", "shell"],
+    "enabled": true
+  }
+]
+```
+
+## Built-in agents
+
+Strengths are listed as PLAN / CODE / REVIEW / EXPLORE / JUDGE.
+
+| ID | Binary | Vendor | Strengths | Read-only invocation | Write invocation |
+| --- | --- | --- | --- | --- | --- |
+| `claude` | `claude` | `anthropic` | 95 / 95 / 93 / 88 / 95 | `--permission-mode plan -p` | `--allowedTools Read,Edit,Write,Glob,Grep,Bash -p` |
+| `codex` | `codex` | `openai` | 91 / 96 / 95 / 86 / 94 | `exec --skip-git-repo-check --sandbox read-only -` | `exec ... --sandbox workspace-write -` |
+| `kiro` | `kiro-cli` | `aws-kiro` | 89 / 92 / 90 / 94 / 89 | `chat --v2 --no-interactive --wrap never --trust-tools=fs_read,grep,glob,code,introspect` | same with `--trust-all-tools` |
+| `agy` | `agy` | `google-agy` | 94 / 91 / 90 / 93 / 92 | `--sandbox --print {prompt}` | `--sandbox --mode accept-edits --print {prompt}` |
+| `gemini` | `gemini` | `google-gemini` | 91 / 88 / 89 / 95 / 90 | `--skip-trust --approval-mode plan -p ...` | `--skip-trust --approval-mode yolo -p ...` |
+| `dsh` | `dsh` | `deepseek` | 89 / 90 / 88 / 87 / 88 | `--profile headless --permission-mode plan --approval-policy never -` | `--permission-mode danger-full-access` instead of `plan` |
+| `cursor` | `cursor-agent` | `cursor` | 92 / 95 / 92 / 90 / 92 | `--trust --print --output-format text --mode plan {prompt}` | `--trust --force --print --output-format text {prompt}` |
+
+The aliases `kiro-cli` (for `kiro`), `cursor-agent` and `cursor-cli` (for `cursor`) and `claude-code` (for `claude`) resolve to the canonical IDs. `cursor` always uses the standalone `cursor-agent` binary, not the IDE shim.
+
+The `dsh` agent is the DeepSeek Harness command-line tool. It is unrelated to the DeepSeek intake client below, which needs `DEEPSEEK_API_KEY` and is not an agent.
+
+## Model and effort
+
+`--coordinator-model AGENT=MODEL`, `--coordinator-effort AGENT=LEVEL`, `--worker-model` and `--worker-effort` can be repeated. `steam team` stores them in `team.json`. Other commands apply them for one run only. Options are keyed by the canonical agent that actually runs, so a failover or backup coordinator uses its own settings. The `effort` syntax differs by agent: a flag (`--effort`) for `claude`, `kiro` and `agy`, a config override for `codex`, a model-name parameter for `cursor` and a process-level patch for `dsh`. `gemini` has no effort option.
+
+## Discovery
+
+`AgentRegistry` looks for each executable in `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, the directories in `PATH`, `/usr/bin`, `/bin` and, for Cursor, `/Applications/Cursor.app/Contents/Resources/app/bin`. Hot routing uses a fast check that only resolves paths and cooldowns. `steam agents` (alias `steam doctor`) runs `--version` for every installed agent in parallel on virtual threads. `steam agents --probe` additionally sends a real connectivity probe to each installed agent that is not in a cooldown.
+
+An agent is healthy when it is enabled, installed and not in a cooldown.
+
+## Running a CLI
+
+`CliRunner` starts the process in the target directory, writes the prompt on a virtual thread, reads stdout and stderr on separate virtual threads so neither pipe can fill, strips ANSI escape codes and enforces the step timeout (`--timeout`, default 300 seconds). On timeout it terminates the process and its descendants.
+
+## Failures and cooldowns
+
+`FailureClassifier` maps the exit code and output to a `FailureKind`:
+
+| Kind | Triggers | Default cooldown | Cooldown recorded |
+| --- | --- | --- | --- |
+| `RATE_LIMITED` | HTTP 429, `RESOURCE_EXHAUSTED`, "rate limit", "too many requests" | 90 s | yes |
+| `QUOTA_EXHAUSTED` | "quota exceeded", insufficient balance or credits, HTTP 402 | 30 min | yes |
+| `AUTH_REQUIRED` | HTTP 401/403, "not logged in", invalid API key, `cursor_api_key` | 1 h | yes |
+| `UNAVAILABLE` | exit code 126 or 127 | 5 min | yes |
+| `MODEL_UNAVAILABLE` | unknown or unsupported model or effort | none | no |
+| `TIMEOUT` | step timeout | none | no |
+| `EXECUTION_ERROR` | other non-zero exits, or an `Error:` banner on exit 0 | none | no |
+
+If an error message contains a reset window such as `Resets in 1h36m25s` or `retry after 45s`, that window is used as the cooldown, limited to between 15 seconds and 4 hours. A 429 with a window of 10 minutes or more is treated as `QUOTA_EXHAUSTED`. `CooldownStore` keeps cooldowns in `$XDG_CONFIG_HOME/steam/cooldowns.json` (default `~/.config/steam/cooldowns.json`), written to a temporary file and moved into place atomically. `steam cooldowns` lists them and `steam cooldowns --clear` removes them.
+
+## DeepSeek intake client
+
+`DeepSeekClient` and `IntakeAgent` (package `io.speedle.steam.agent`) implement the optional REPL intake step described in [architecture.md](architecture.md#conversational-intake). They are used only for natural-language turns in the interactive shell when `DEEPSEEK_API_KEY` is set; one-shot CLI commands do not call them. The client posts to `https://api.deepseek.com/chat/completions` with model `deepseek-flash`, JSON mode and thinking disabled. A 60 second limit applies to the response headers. Streamed responses also stop after 30 seconds without data or 180 seconds in total. HTTP error responses are reported by status code only, and the response body is not copied into messages. Prior chat in a request is capped at about 24,000 characters while the latest user instruction is kept in full; local `docs/` context is bounded separately at 32,000 characters.
+
+Set the key in your shell (macOS zsh / bash; input is hidden and is not written to shell history). Do not put it in a chat or a repository file:
+
+```sh
+printf 'DEEPSEEK_API_KEY (hidden): '
+read -rs DEEPSEEK_API_KEY
+printf '\n'
+export DEEPSEEK_API_KEY
+```

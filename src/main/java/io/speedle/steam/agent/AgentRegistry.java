@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.util.ChildEnvironment;
 import io.speedle.steam.model.CooldownEntry;
 import java.io.File;
 import java.io.IOException;
@@ -150,6 +151,7 @@ public final class AgentRegistry {
         ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
+            ChildEnvironment.scrub(pb);
             pb.redirectErrorStream(true);
             p = pb.start();
             p.getOutputStream().close();

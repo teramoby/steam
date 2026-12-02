@@ -63,6 +63,35 @@
 
 别名（`kiro-cli` -> `kiro`、`cursor-agent` / `cursor-cli` -> `cursor`、`claude-code` -> `claude`）会自动归一化为规范 ID。同一配置层内重复指定同一规范 ID 的同一字段会被拒绝。
 
+## 对话式入口（可选 DeepSeek）
+
+设置 `DEEPSEEK_API_KEY` 后，**仅 REPL 中的自然语言输入**会先发给 DeepSeek。单次命令（如 `steam "<目标>"`）不变，不会走该入口。结果是 `CHAT`（显示回复后本轮结束）或 `PLAN`（校验通过后先确认，再把整理好的目标交给 Coordinator）。提问、征求方案和含糊请求保持 `CHAT`。`/ask`、`/direct`、`/plan` 会跳过当次入口调用；`/run <目标>` 也不经 DeepSeek，直接进入同一确认后再交给 Coordinator。确认提示下的纯是/否仍不调用 DeepSeek。若在确认时明确追问（例如 `/run` 之后），会把当前待确认目标与该问题作为当次上下文发给 DeepSeek，以便回答或修订目标，但不会因此开工；只有明确确认后才会启动 Worker。普通自然语言输入都会立即打印并 flush 一条回执；仅在有密钥时才会流式显示模型回复。完整响应通过校验之前不会开始规划或启动 Worker。
+
+**请在本机设置密钥，不要写进聊天或仓库文件。** 以下在 macOS 的 zsh（及 bash）中可隐藏输入，且不会把密钥写入 Shell 历史（请粘贴你自己的密钥，勿使用示例值）：
+
+```sh
+printf 'DEEPSEEK_API_KEY (hidden): '
+read -rs DEEPSEEK_API_KEY
+printf '\n'
+export DEEPSEEK_API_KEY
+steam
+```
+
+如需长期生效，请把 `export` 放进只有自己可读的启动文件（例如 `chmod 600`），或使用系统的密钥存储。不要把密钥粘贴到与 Steam 或任何助手的对话里，也不要提交到仓库。
+
+**子进程不会收到该密钥。** Steam 启动任何可能运行 Agent 或仓库代码的进程（Coordinator / Worker CLI、Agent 版本探测、Git）前，只会移除环境变量 `DEEPSEEK_API_KEY`，其余变量（含各服务商配置）原样传递。若某个 Agent CLI 本身使用 DeepSeek（例如 `dsh` 搭配 `deepseek-official/...` 模型），需要为它单独完成登录或服务商配置（如其自身配置文件或另一个变量名），它不会从 Steam 的环境中继承入口密钥。
+
+**发送给 DeepSeek 的内容**（`https://api.deepseek.com/chat/completions`，HTTPS）：
+
+- 入口系统提示词、当前 REPL 会话中的先前对话，以及你的最新消息（最新指令完整保留；先前对话按字符计，上限约 24,000）；
+- 工作区 `docs/` 下 Markdown（`*.md`）内容，按路径顺序最多 32,000 个字符。
+
+不会新增跨工作区的全局持久化用户对话记录。源码、`docs/` 之外的文件、`.steam/` 与环境变量不会发送。密钥只出现在 `Authorization` 请求头。斜杠命令会跳过当次入口调用，但并非永久私密通道：后续自然语言轮次仍可能把先前已记录的会话回复（例如 `/ask` 或已完成的执行结果）作为上下文发送；确认阶段的明确追问会把待确认目标与该问题发给 DeepSeek。入口轮次中输入的内容会发给 DeepSeek；想跳过当次调用可用斜杠命令，并避免在确认追问中写入机密。
+
+**未设置密钥时**不会向 DeepSeek 发送任何内容；普通输入仍会先打印回执，然后按以往逻辑直接交给编排器，纯提问由探查类 Agent 回答，其余进入规划与执行。空白密钥视为未设置。若 DeepSeek 不可用或返回错误，本轮只显示简短失败提示且不记入会话，可重试或使用 `/run <目标>`。
+
+详细说明：[architecture](docs/architecture.md)、[agents](docs/agents.md)、[router](docs/router.md)。
+
 ## 核心特性
 
 1. **零配置自动发现 (`steam agents` / `steam doctor`)**

@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Speedle Steam — 让 coding agents 组成虚拟团队</title>
+    <title>Speedle Steam — 多 coding agent 协同编排工具（Beta）</title>
     <meta
       name="description"
-      content="让已有的 AI 工具物尽其用。Steam 将本机的 coding agents 组织成虚拟团队，各展所长，协作完成高质量项目。"
+      content="Speedle Steam 是开源的多 coding agent 协同编排工具。将本机的编码智能体组织成虚拟团队，规划任务、并行实现、隔离 Git worktree 并审查代码。当前为 Beta。"
     />
     <link rel="canonical" href="https://steam.speedle.io/zh/" />
     <link rel="alternate" hreflang="en" href="https://steam.speedle.io/" />
@@ -23,11 +23,11 @@
     <meta property="og:type" content="website" />
     <meta
       property="og:title"
-      content="Speedle Steam — 让 coding agents 组成虚拟团队"
+      content="Speedle Steam — 多 coding agent 协同编排工具（Beta）"
     />
     <meta
       property="og:description"
-      content="让已有的 AI 工具物尽其用。Steam 将本机的 coding agents 组织成虚拟团队，各展所长，协作完成高质量项目。"
+      content="Speedle Steam 是开源的多 coding agent 协同编排工具。将本机的编码智能体组织成虚拟团队，规划任务、并行实现、隔离 Git worktree 并审查代码。当前为 Beta。"
     />
     <meta property="og:url" content="https://steam.speedle.io/zh/" />
     <meta name="theme-color" content="#11161e" />
@@ -37,6 +37,108 @@
     <link rel="stylesheet" href="/assets/hero-motion.css" />
     <script src="/assets/site.js" defer></script>
     <script src="/assets/hero-motion.js" defer></script>
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <meta property="og:site_name" content="Speedle Steam" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:locale:alternate" content="en_US" />
+    <meta
+      property="og:image"
+      content="https://steam.speedle.io/assets/social-card.png"
+    />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Speedle Steam Beta：在共享工作台旁协作的虚拟 coding agent 团队"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Speedle Steam — 多 coding agent 协同编排工具（Beta）"
+    />
+    <meta
+      name="twitter:description"
+      content="Speedle Steam 是开源的多 coding agent 协同编排工具。将本机的编码智能体组织成虚拟团队，规划任务、并行实现、隔离 Git worktree 并审查代码。当前为 Beta。"
+    />
+    <meta
+      name="twitter:image"
+      content="https://steam.speedle.io/assets/social-card.png"
+    />
+    <meta
+      name="twitter:image:alt"
+      content="Speedle Steam Beta：在共享工作台旁协作的虚拟 coding agent 团队"
+    />
+    <link
+      rel="alternate"
+      type="text/plain"
+      href="/llms.txt"
+      title="AI-readable project summary"
+    />
+    <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
+    <script id="structured-data" type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://steam.speedle.io/#website",
+            "url": "https://steam.speedle.io/",
+            "name": "Speedle Steam",
+            "alternateName": "Steam by Speedle",
+            "inLanguage": ["en", "zh-CN"],
+            "sameAs": ["https://github.com/teramoby/steam"]
+          },
+          {
+            "@type": "WebPage",
+            "@id": "https://steam.speedle.io/zh/#webpage",
+            "url": "https://steam.speedle.io/zh/",
+            "name": "Speedle Steam — 多 coding agent 协同编排工具（Beta）",
+            "description": "Speedle Steam 是开源的多 coding agent 协同编排工具。将本机的编码智能体组织成虚拟团队，规划任务、并行实现、隔离 Git worktree 并审查代码。当前为 Beta。",
+            "inLanguage": "zh-CN",
+            "isPartOf": {
+              "@id": "https://steam.speedle.io/#website"
+            },
+            "about": {
+              "@id": "https://steam.speedle.io/#software"
+            },
+            "isAccessibleForFree": true,
+            "primaryImageOfPage": {
+              "@type": "ImageObject",
+              "url": "https://steam.speedle.io/assets/social-card.png",
+              "width": 1200,
+              "height": 630
+            }
+          },
+          {
+            "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+            "@id": "https://steam.speedle.io/#software",
+            "name": "Speedle Steam",
+            "alternateName": "steam",
+            "url": "https://steam.speedle.io/",
+            "description": "Speedle Steam 是开源的多 coding agent 协同编排工具。将本机的编码智能体组织成虚拟团队，规划任务、并行实现、隔离 Git worktree 并审查代码。当前为 Beta。",
+            "applicationCategory": "DeveloperApplication",
+            "applicationSubCategory": "Multi-agent coding orchestration",
+            "codeRepository": "https://github.com/teramoby/steam",
+            "programmingLanguage": "Java",
+            "license": "https://www.apache.org/licenses/LICENSE-2.0",
+            "softwareRequirements": "JDK 21+, Maven 3.9+, Git and locally installed coding-agent CLIs",
+            "featureList": [
+              "Coordinator-worker virtual teams",
+              "Task routing by agent strengths",
+              "Isolated Git worktrees",
+              "Coordinator review before integration",
+              "Agent cooldown and failover"
+            ],
+            "image": "https://steam.speedle.io/assets/social-card.png"
+          }
+        ]
+      }
+    </script>
+    <script
+      type="module"
+      src="https://static.cloudflareinsights.com/beacon.min.js"
+      data-cf-beacon='{"token": "4e418c902b8b40a58a248a5183194513"}'
+    ></script>
   </head>
   <body data-locale="zh" data-copy="复制" data-copied="已复制">
     <a class="skip-link" href="#main">跳到正文</a>
@@ -214,7 +316,7 @@
               工具越来越多。怎样让它们物尽其用、发挥各自的长处？
             </p>
             <p>
-              Steam 从软件开发入手，把你本机的 coding agents
+              Speedle Steam 从软件开发入手，把你本机的 coding agents
               组织成一个虚拟团队，让它们共同协作，完成高质量项目。
             </p>
             <div class="actions">
@@ -516,9 +618,22 @@ java -jar /path/to/steam/target/steam.jar</code></pre>
             ></a
           >
           <p class="footer-tagline">让 coding agents 组成虚拟团队</p>
-          <nav class="social" aria-label="GitHub">
+          <nav class="social" aria-label="社区链接">
+            <a
+              href="mailto:contact@speedle.io"
+              aria-label="Email contact@speedle.io"
+              ><img src="/assets/mail.svg" width="40" height="40" alt=""
+            /></a>
+            <a
+              href="https://groups.google.com/forum/#!forum/speedle-users"
+              aria-label="Google Groups"
+              ><img src="/assets/groups.svg" width="40" height="40" alt=""
+            /></a>
             <a href="https://github.com/teramoby/steam" aria-label="GitHub"
               ><img src="/assets/github.svg" width="40" height="40" alt=""
+            /></a>
+            <a href="https://discord.gg/AAsSTwPEar" aria-label="Discord"
+              ><img src="/assets/discord.svg" width="40" height="40" alt=""
             /></a>
           </nav>
         </div>
@@ -612,10 +727,14 @@ java -jar /path/to/steam/target/steam.jar</code></pre>
       </div>
       <div class="wrap footer-bar">
         <p class="footer-legal">
-          <a href="https://github.com/teramoby/steam/blob/main/LICENSE"
-            >Apache License 2.0</a
-          ><span class="footer-legal-sep"> · </span
-          ><span>Speedle 开源项目</span>
+          <span
+            >基于
+            <a href="https://github.com/teramoby/steam/blob/main/LICENSE"
+              >Apache License 2.0</a
+            >
+            授权。</span
+          >
+          <span>版权所有 © 2019–2026 The Speedle Authors。</span>
         </p>
       </div>
     </footer>

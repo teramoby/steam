@@ -6,8 +6,8 @@ The canonical website is https://steam.speedle.io/. The alias https://team.speed
 
 ## Product
 
-- [English overview](https://steam.speedle.io/): What Steam does, how agents collaborate, current features and source-build instructions.
-- [中文介绍](https://steam.speedle.io/zh/): Speedle Steam 是开源的多 coding agent 协同编排工具，将本机已有的编码智能体组织成虚拟团队。当前为 Beta。
+- [English overview](https://steam.speedle.io/): What Steam does, how agents collaborate, current features and installation with Homebrew or from GitHub source.
+- [中文介绍](https://steam.speedle.io/zh/): Speedle Steam 是开源的多 coding agent 协同编排工具，将本机已有的编码智能体组织成虚拟团队。提供 Homebrew 和 GitHub 源码安装说明。当前为 Beta。
 - [Source and README](https://github.com/teramoby/steam): CLI commands, configuration, prerequisites and implementation details.
 - [English README](https://github.com/teramoby/steam/blob/main/README.en.md): The complete English project guide and command examples.
 - [Contribution and custom CLI guide](https://github.com/teramoby/steam/blob/main/CONTRIBUTING.md): How to build Steam and register a coding-agent CLI.
@@ -19,7 +19,16 @@ The coordinator agent plans, explores the project, assigns work and reviews chan
 
 Teams and roles are configurable. Product icons on the homepage illustrate one possible virtual team; they are examples of coding agents, not a fixed vendor bundle. A team is made of agents, rather than multiple people.
 
-Steam uses existing local CLI installations and accounts. It discovers installed coding CLIs and supports custom registrations. Building from source requires JDK 21+, Maven 3.9+ and Git. Agent cooldown and failover handle supported rate-limit, quota, authentication and timeout failures. The `steam race` command compares worker approaches with an independent judge.
+Steam uses existing local CLI installations and accounts. It discovers installed coding CLIs and supports custom registrations. Agent cooldown and failover handle supported rate-limit, quota, authentication and timeout failures. The `steam race` command compares worker approaches with an independent judge.
+
+## Installation
+
+Homebrew is the default on macOS (Apple Silicon and Intel) and Linux with Homebrew. Tap the source repository with `brew tap teramoby/steam https://github.com/teramoby/steam.git`, run `brew trust --formula teramoby/steam/steam` on Homebrew versions that provide that command, then `brew install teramoby/steam/steam`. Homebrew supplies Java 21.
+
+A GitHub source install requires Git, JDK 21+ and Maven 3.9+ for the build. Run `mvn -B clean package` and `sh scripts/install.sh` from the checkout, then add `$HOME/.local/bin` to PATH. Both installation paths provide the `steam` executable and its `st` alias. Run `steam agents` or `st team` inside the Git project you want to work on.
+
+- [Install, upgrade and uninstall in English](https://github.com/teramoby/steam/blob/main/README.en.md#installation)
+- [安装、升级和卸载](https://github.com/teramoby/steam/blob/main/README.md#安装)
 
 ## Related Speedle projects
 

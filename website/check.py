@@ -17,6 +17,9 @@ class Page(HTMLParser):
     def __init__(self, source):
         super().__init__()
         self.ids = set()
+        self.copy_targets = []
+        self.snippets = {}
+        self.current_snippet = None
         self.links = []
         self.beta_labels = []
         self.in_beta = False
@@ -44,6 +47,11 @@ class Page(HTMLParser):
             self.beacons.append(json.loads(attrs["data-cf-beacon"]))
         if "steam-beta" in attrs.get("class", "").split():
             self.in_beta = True
+        if tag == "button" and "data-copy-target" in attrs:
+            self.copy_targets.append(attrs["data-copy-target"])
+        if tag == "code" and "id" in attrs:
+            self.current_snippet = attrs["id"]
+            self.snippets[self.current_snippet] = ""
         if "id" in attrs:
             assert attrs["id"] not in self.ids, "Duplicate element ID"
             self.ids.add(attrs["id"])
@@ -52,12 +60,16 @@ class Page(HTMLParser):
                 self.links.append(attrs[attribute])
 
     def handle_data(self, data):
+        if self.current_snippet is not None:
+            self.snippets[self.current_snippet] += data
         if self.json_buffer is not None:
             self.json_buffer.append(data)
         if self.in_beta and data.strip():
             self.beta_labels.append(data.strip())
 
     def handle_endtag(self, tag):
+        if tag == "code":
+            self.current_snippet = None
         if tag == "script" and self.json_buffer is not None:
             self.structured_data.append(json.loads("".join(self.json_buffer)))
             self.json_buffer = None
@@ -66,10 +78,18 @@ class Page(HTMLParser):
 
 
 expected_pages = {"index.html": (BASE + "/", "en"), "zh/index.html": (BASE + "/zh/", "zh-CN")}
+installation = {}
 for relative, (canonical, language) in expected_pages.items():
     source = (ROOT / relative).read_text()
     page = Page(source)
     assert page.beta_labels == ["Beta", "Beta"]
+    for target in page.copy_targets:
+        assert page.snippets.get(target, "").strip(), f"Empty copy target {target} on {relative}"
+    install_ids = ("install-code", "source-code", "run-code")
+    assert all(page.copy_targets.count(target) == 1 for target in install_ids)
+    installation[language] = [page.snippets[target] for target in install_ids]
+    assert "brew install teramoby/steam/steam" in page.snippets["install-code"].splitlines()
+    assert "sh scripts/install.sh" in page.snippets["source-code"].splitlines()
     assert 'https://github.com/teramoby/steam' in source
     assert 'https://steam.speedle.io' in source
     assert page.canonical == canonical
@@ -102,6 +122,7 @@ for relative, (canonical, language) in expected_pages.items():
         if parsed.fragment:
             target_page = page if target == ROOT / relative else Page(target.read_text())
             assert parsed.fragment in target_page.ids, f"Missing anchor {link}"
+assert installation["en"] == installation["zh-CN"], "Bilingual installation commands differ"
 assert (ROOT / "CNAME").read_text().strip() == "steam.speedle.io"
 ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9", "x": "http://www.w3.org/1999/xhtml"}
 sitemap = ElementTree.parse(ROOT / "sitemap.xml").getroot()

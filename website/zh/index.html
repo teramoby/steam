@@ -121,7 +121,7 @@
             "codeRepository": "https://github.com/teramoby/steam",
             "programmingLanguage": "Java",
             "license": "https://www.apache.org/licenses/LICENSE-2.0",
-            "softwareRequirements": "JDK 21+, Maven 3.9+, Git and locally installed coding-agent CLIs",
+            "softwareRequirements": "Git 和本机的编程智能体 CLI。Homebrew 会安装 Java 21；从 GitHub 源码构建需要 JDK 21+ 和 Maven 3.9+。",
             "featureList": [
               "Coordinator-worker virtual teams",
               "Task routing by agent strengths",
@@ -537,58 +537,51 @@
       <section class="get-started section" id="get-started">
         <div class="wrap">
           <div class="section-heading">
-            <span class="eyebrow">从你自己的项目开始</span>
-            <h2>让 coding agents 一起开始工作</h2>
-            <p>
-              从源码构建 steam，然后在要开发的 Git 项目中运行。本机 coding CLI
-              沿用已有的安装和账号。
-            </p>
-            <span class="requirements">JDK 21+ · Maven 3.9+ · Git</span>
+            <h2>安装 Steam</h2>
+            <p>在 Mac（Apple Silicon 或 Intel）和 Linux 上，可以用 Homebrew 一起安装 Steam 和 Java 21。编程智能体沿用你在本机登录的账号。</p>
           </div>
           <div class="quickstart-grid">
             <div class="code-card">
               <div class="code-card-heading">
-                <h3>从源码构建</h3>
-                <button
-                  class="copy-button"
-                  type="button"
-                  data-copy-target="install-code"
-                >
-                  复制
-                </button>
+                <h3>使用 Homebrew 安装</h3>
+                <button class="copy-button" type="button" data-copy-target="install-code">复制</button>
               </div>
-              <pre
-                tabindex="0"
-              ><code id="install-code">git clone https://github.com/teramoby/steam.git
-cd steam
-mvn clean test package</code></pre>
+              <pre tabindex="0"><code id="install-code">brew tap teramoby/steam https://github.com/teramoby/steam.git
+if brew command trust &gt;/dev/null 2&gt;&amp;1; then
+  brew trust --formula teramoby/steam/steam
+fi
+brew install teramoby/steam/steam
+steam --help</code></pre>
             </div>
             <div class="code-card">
               <div class="code-card-heading">
-                <h3>在你的项目中运行</h3>
-                <button
-                  class="copy-button"
-                  type="button"
-                  data-copy-target="run-code"
-                >
-                  复制
-                </button>
+                <h3>在项目中运行</h3>
+                <button class="copy-button" type="button" data-copy-target="run-code">复制</button>
               </div>
-              <pre
-                tabindex="0"
-              ><code id="run-code">java -jar /path/to/steam/target/steam.jar agents
-java -jar /path/to/steam/target/steam.jar team
-java -jar /path/to/steam/target/steam.jar</code></pre>
-              <p class="path-note">
-                请将 /path/to/steam 替换为 steam 源码目录的完整路径。
-              </p>
+              <pre tabindex="0"><code id="run-code">cd /path/to/your/project
+steam agents
+st team</code></pre>
+              <p class="path-note">请将 <code>/path/to/your/project</code> 替换为你现有项目的 Git 目录。<code>st</code> 与 <code>steam</code> 指向同一个可执行文件。</p>
             </div>
           </div>
-          <a
-            class="text-link source-link"
-            href="https://github.com/teramoby/steam/blob/main/CONTRIBUTING.md"
-            >源码与贡献指南</a
-          >
+          <details class="source-install">
+            <summary>从 GitHub 源码安装</summary>
+            <div class="code-card">
+              <div class="code-card-heading">
+                <h3>构建并安装</h3>
+                <button class="copy-button" type="button" data-copy-target="source-code">复制</button>
+              </div>
+              <p class="source-prerequisites">源码构建需要预先安装 Git、JDK 21+ 和 Maven 3.9+。</p>
+              <pre tabindex="0"><code id="source-code">git clone https://github.com/teramoby/steam.git
+cd steam
+mvn -B clean package
+sh scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+st --version</code></pre>
+              <p class="path-note">请将 <code>export PATH="$HOME/.local/bin:$PATH"</code> 写入 shell 启动配置文件（如 <code>~/.zshrc</code> 或 <code>~/.bashrc</code>），以便后续终端会话生效。</p>
+            </div>
+          </details>
+          <p><a class="text-link source-link" href="https://github.com/teramoby/steam/blob/main/README.md#安装">查看升级、卸载与完整安装说明</a></p>
         </div>
       </section>
       <section class="our-story">

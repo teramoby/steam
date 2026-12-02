@@ -18,6 +18,13 @@ from reviewbot_response import OUTPUT_TOKEN_LIMIT
 DEFAULT_PROVIDER = "ark"
 HTTP_BUDGET_SECONDS = 360
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+SAFE_HTTP_ERROR_CODES = frozenset({
+    "InvalidSubscription", "AuthenticationError", "InvalidApiKey",
+    "InvalidParameter", "InvalidParameter.Unsupported", "MissingParameter",
+    "ModelNotFound", "ResourceNotFound", "AccessDenied", "OperationDenied",
+    "OperationDenied.ServiceNotOpen", "InsufficientQuota", "QuotaExceeded",
+    "RateLimitExceeded", "ServerOverloaded", "InternalServiceError",
+})
 MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 ARGUMENT_NAMES = (
     "input", "retry_input", "result", "request", "response",
@@ -197,6 +204,21 @@ def http_post(request_path, response_path, timeout, url):
     return status
 
 
+def safe_http_error_code(path):
+    """Expose only recognized literal codes, never arbitrary provider error text."""
+    try:
+        with Path(path).open("rb") as stream:
+            data = stream.read(65537)
+        if len(data) > 65536:
+            return ""
+        body = json.loads(data)
+        error = body.get("error") if isinstance(body, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        return code if isinstance(code, str) and code in SAFE_HTTP_ERROR_CODES else ""
+    except (OSError, ValueError, RecursionError):
+        return ""
+
+
 def _inputs(config, paths):
     limit = config["input_limit"]
     if config["provider"] == "ark":
@@ -275,9 +297,11 @@ def run(config, paths, transport=None, clock=time.monotonic, sleeper=time.sleep,
             if status is None:
                 break
             if not 200 <= status <= 299:
+                code = safe_http_error_code(paths["response"])
+                diagnostic = f"provider_code={code} " if code else ""
                 print(
                     f"ReviewBot reason_code=http_error HTTP {status} model={model} "
-                    "(response body omitted)",
+                    f"{diagnostic}(response body omitted)",
                     file=sys.stderr,
                 )
                 break

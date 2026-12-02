@@ -37,6 +37,8 @@ Model response validation, bounded transport retries and output-limit handling r
 
 Match the head commit and actual model shown in the formal ReviewBot `COMMENT` review to the PR revision you intend to merge. A successful PR-event pointer only confirms that the event was recorded; it does not establish that model analysis or publication succeeded. If a review is missing, inspect the downstream **ReviewBot** run, including its analysis and publication jobs. Treat a failed, cancelled or approval-pending run as incomplete.
 
+HTTP failures report the status and, when recognized, a fixed allowlisted provider error code. Provider messages and response bodies stay out of logs. For example, `InvalidSubscription` identifies an account subscription problem without disclosing the account identifier from the error message.
+
 ### Local checks
 
 ```bash

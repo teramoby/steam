@@ -25,4 +25,3 @@ Steam uses existing local CLI installations and accounts. It discovers installed
 - [Speedle Engine](https://engine.speedle.io/): Open-source authorization engine.
 - [Speedle Cloud](https://cloud.speedle.io/): Hosted authorization service.
 - [Speedle AI](https://ai.speedle.io/): AI for access control and access control for AI.
-

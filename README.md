@@ -82,7 +82,9 @@ source <(steam completion)
 
 ## Pull request 审查
 
-ReviewBot 自动审查来自本仓库的非草稿 PR；Codex 已配置为在每次推送时自动审查所有 PR。支持的触发方式和审查边界见[自动审查配置与命令](.github/REVIEWBOT.md)。
+ReviewBot 已配置为审查来自本仓库的非草稿 PR；Codex 已配置为在每次推送时自动审查所有 PR。支持的触发方式和审查边界见[自动审查配置与命令](.github/REVIEWBOT.md)。
+
+使用审查结论前，请[核对审查结果及对应提交](.github/REVIEWBOT.md#checking-a-review)。记录了触发事件或构建成功，并不代表模型审查已完成。
 
 GitHub issue 与 PR 沟通统一使用英语。
 

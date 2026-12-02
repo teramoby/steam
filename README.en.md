@@ -87,7 +87,9 @@ See the [custom CLI registration example](CONTRIBUTING.md#add-a-custom-cli-worke
 
 ## Pull-request review
 
-ReviewBot automatically reviews non-draft pull requests from this repository. Codex automatic reviews are configured for all pull requests on every push. See [automated review configuration and commands](.github/REVIEWBOT.md) for the supported triggers and review boundaries.
+ReviewBot is configured to review non-draft pull requests from this repository. Codex automatic reviews are configured for all pull requests on every push. See [automated review configuration and commands](.github/REVIEWBOT.md) for the supported triggers and review boundaries.
+
+Before relying on a review, [check its result and reviewed commit](.github/REVIEWBOT.md#checking-a-review). A recorded trigger or a successful build does not establish that model review completed.
 
 Use English for GitHub issue and pull-request communication.
 

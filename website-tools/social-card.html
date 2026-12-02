@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="robots" content="noindex" />
+    <title>Steam social image source</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/assets/site.css" />
+    <style>
+      html, body { width: 1200px; height: 630px; overflow: hidden; }
+      .card { position: relative; width: 1200px; height: 630px; background: radial-gradient(ellipse at 78% 44%, #14302e, transparent 60%), #0f131b; }
+      .lockup { position: absolute; top: 48px; left: 64px; display: flex; align-items: center; gap: 18px; }
+      .lockup img { width: 180px; }
+      .divider { height: 30px; width: 1px; background: #596370; }
+      .product { font-size: 30px; font-weight: 700; color: #35d3ae; }
+      .beta { font-size: 13px; font-weight: 650; color: #6fe2c6; border: 1px solid #35675b; border-radius: 5px; padding: 3px 8px; }
+      .copy { position: absolute; top: 207px; left: 64px; width: 550px; }
+      .copy h1 { margin: 0; font-size: 54px; line-height: 1.13; letter-spacing: -2.1px; }
+      .copy h1 span { color: #6fe2c6; }
+      .copy p { margin-top: 22px; max-width: 460px; font-size: 19px; color: #b6c0ce; line-height: 1.65; }
+      .scene { position: absolute; top: 165px; right: 26px; width: 560px; }
+      .descriptor { position: absolute; left: 64px; top: 153px; font-size: 16px; font-weight: 650; color: #6fe2c6; }
+      .address { position: absolute; bottom: 48px; left: 64px; font-size: 18px; color: #aab4c3; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="lockup"><img src="/assets/Speedle_logo_home_bold.svg" alt="Speedle" /><span class="divider"></span><span class="product">Steam</span><span class="beta">Beta</span></div>
+      <div class="descriptor">Multi-agent coding orchestrator</div>
+      <div class="copy"><h1>Your coding agents.<br /><span>One virtual team.</span></h1><p>Bring the agents already on your machine together. Plan, code, review.</p></div>
+      <div class="scene studio-scene">
+        <img class="studio-furniture" src="/assets/team-studio.svg" width="540" height="370" alt="" />
+        <img class="studio-agent studio-claude" src="/assets/agents/claude-code.png" alt="" />
+        <img class="studio-agent studio-codex" src="/assets/agents/codex.png" alt="" />
+        <img class="studio-agent studio-cursor" src="/assets/agents/cursor.svg" alt="" />
+        <img class="studio-agent studio-antigravity" src="/assets/agents/antigravity.svg" alt="" />
+        <img class="studio-agent studio-kiro" src="/assets/agents/kiro.svg" alt="" />
+      </div>
+      <div class="address">steam.speedle.io</div>
+    </div>
+  </body>
+</html>

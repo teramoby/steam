@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Speedle Steam — Your coding agents, one virtual team</title>
+    <title>Speedle Steam — Multi-agent coding orchestrator (Beta)</title>
     <meta
       name="description"
-      content="Make the most of the AI tools you already use. Steam brings your local coding agents together as one virtual team."
+      content="Speedle Steam is an open-source orchestrator for local coding agents. Plan tasks, route work, isolate Git worktrees and review changes as a virtual team. Beta."
     />
     <link rel="canonical" href="https://steam.speedle.io/" />
     <link rel="alternate" hreflang="en" href="https://steam.speedle.io/" />
@@ -23,11 +23,11 @@
     <meta property="og:type" content="website" />
     <meta
       property="og:title"
-      content="Speedle Steam — Your coding agents, one virtual team"
+      content="Speedle Steam — Multi-agent coding orchestrator (Beta)"
     />
     <meta
       property="og:description"
-      content="Make the most of the AI tools you already use. Steam brings your local coding agents together as one virtual team."
+      content="Speedle Steam is an open-source orchestrator for local coding agents. Plan tasks, route work, isolate Git worktrees and review changes as a virtual team. Beta."
     />
     <meta property="og:url" content="https://steam.speedle.io/" />
     <meta name="theme-color" content="#11161e" />
@@ -37,6 +37,108 @@
     <link rel="stylesheet" href="/assets/hero-motion.css" />
     <script src="/assets/site.js" defer></script>
     <script src="/assets/hero-motion.js" defer></script>
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <meta property="og:site_name" content="Speedle Steam" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="zh_CN" />
+    <meta
+      property="og:image"
+      content="https://steam.speedle.io/assets/social-card.png"
+    />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Speedle Steam Beta: a virtual coding-agent team around a shared worktable"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Speedle Steam — Multi-agent coding orchestrator (Beta)"
+    />
+    <meta
+      name="twitter:description"
+      content="Speedle Steam is an open-source orchestrator for local coding agents. Plan tasks, route work, isolate Git worktrees and review changes as a virtual team. Beta."
+    />
+    <meta
+      name="twitter:image"
+      content="https://steam.speedle.io/assets/social-card.png"
+    />
+    <meta
+      name="twitter:image:alt"
+      content="Speedle Steam Beta: a virtual coding-agent team around a shared worktable"
+    />
+    <link
+      rel="alternate"
+      type="text/plain"
+      href="/llms.txt"
+      title="AI-readable project summary"
+    />
+    <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
+    <script id="structured-data" type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://steam.speedle.io/#website",
+            "url": "https://steam.speedle.io/",
+            "name": "Speedle Steam",
+            "alternateName": "Steam by Speedle",
+            "inLanguage": ["en", "zh-CN"],
+            "sameAs": ["https://github.com/teramoby/steam"]
+          },
+          {
+            "@type": "WebPage",
+            "@id": "https://steam.speedle.io/#webpage",
+            "url": "https://steam.speedle.io/",
+            "name": "Speedle Steam — Multi-agent coding orchestrator (Beta)",
+            "description": "Speedle Steam is an open-source orchestrator for local coding agents. Plan tasks, route work, isolate Git worktrees and review changes as a virtual team. Beta.",
+            "inLanguage": "en",
+            "isPartOf": {
+              "@id": "https://steam.speedle.io/#website"
+            },
+            "about": {
+              "@id": "https://steam.speedle.io/#software"
+            },
+            "isAccessibleForFree": true,
+            "primaryImageOfPage": {
+              "@type": "ImageObject",
+              "url": "https://steam.speedle.io/assets/social-card.png",
+              "width": 1200,
+              "height": 630
+            }
+          },
+          {
+            "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+            "@id": "https://steam.speedle.io/#software",
+            "name": "Speedle Steam",
+            "alternateName": "steam",
+            "url": "https://steam.speedle.io/",
+            "description": "Speedle Steam is an open-source orchestrator for local coding agents. Plan tasks, route work, isolate Git worktrees and review changes as a virtual team. Beta.",
+            "applicationCategory": "DeveloperApplication",
+            "applicationSubCategory": "Multi-agent coding orchestration",
+            "codeRepository": "https://github.com/teramoby/steam",
+            "programmingLanguage": "Java",
+            "license": "https://www.apache.org/licenses/LICENSE-2.0",
+            "softwareRequirements": "JDK 21+, Maven 3.9+, Git and locally installed coding-agent CLIs",
+            "featureList": [
+              "Coordinator-worker virtual teams",
+              "Task routing by agent strengths",
+              "Isolated Git worktrees",
+              "Coordinator review before integration",
+              "Agent cooldown and failover"
+            ],
+            "image": "https://steam.speedle.io/assets/social-card.png"
+          }
+        ]
+      }
+    </script>
+    <script
+      type="module"
+      src="https://static.cloudflareinsights.com/beacon.min.js"
+      data-cf-beacon='{"token": "4e418c902b8b40a58a248a5183194513"}'
+    ></script>
   </head>
   <body data-locale="en" data-copy="Copy" data-copied="Copied">
     <a class="skip-link" href="#main">Skip to content</a>
@@ -217,8 +319,8 @@
               strengths?
             </p>
             <p>
-              Steam brings that idea to software development, organizing the
-              coding agents on your machine into a virtual team that works
+              Speedle Steam brings that idea to software development, organizing
+              the coding agents on your machine into a virtual team that works
               together to deliver high-quality projects.
             </p>
             <div class="actions">
@@ -628,10 +730,16 @@ java -jar /path/to/steam/target/steam.jar</code></pre>
       </div>
       <div class="wrap footer-bar">
         <p class="footer-legal">
-          <a href="https://github.com/teramoby/steam/blob/main/LICENSE"
-            >Apache License 2.0</a
-          ><span class="footer-legal-sep"> · </span
-          ><span>An open-source Speedle project</span>
+          <span
+            >Licensed under the
+            <a href="https://github.com/teramoby/steam/blob/main/LICENSE"
+              >Apache License 2.0</a
+            >.</span
+          >
+          <span
+            >Copyright © 2019–2026 The Speedle Authors. All rights
+            reserved.</span
+          >
         </p>
       </div>
     </footer>

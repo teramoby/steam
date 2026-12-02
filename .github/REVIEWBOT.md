@@ -8,7 +8,9 @@ This implementation is ported from [teramoby/speedle-hub at e5a9143](https://git
 
 Opening, updating, reopening or marking a same-repository PR ready starts automatic review. Draft and fork PRs are skipped. Each head commit receives a formal `COMMENT` review identifying the commit and actual model. Existing results suppress duplicate reviews for the same head.
 
-The PR-event workflow is a pointer only: it has no checkout, secrets or token scopes. A `workflow_run` workflow from the default branch revalidates the authoritative PR, its repository and its current head before analysis. It fetches Git objects to construct a static diff; it does not check out, build or execute PR code. Analysis and publication run on GitHub-hosted `ubuntu-24.04`.
+The PR-event workflow is a pointer only: it has no checkout, secrets or token scopes. A `workflow_run` workflow from the default branch revalidates the authoritative PR, its repository and its current head before analysis. It fetches Git objects to construct a static diff; it does not check out, build or execute PR code. Authorization and publication run on GitHub-hosted `ubuntu-24.04`. Model analysis selects Linux runners specifically from the existing `aliyun-reviewbot` group, because the first GitHub-hosted run timed out while connecting to Ark. This route applies to both automatic reviews and collaborator commands.
+
+GitHub may hold a new or changed privileged workflow for approval. A maintainer should inspect the trusted default-branch workflow before approving that run. Keep this platform protection enabled; approval is separate from model analysis succeeding.
 
 The analysis job has read-only repository and PR permissions. Its report is validated and scanned for available secret values before it is handed off through a same-run artifact. A separate publication job holds PR-write permission and revalidates the report's identity and head before publishing.
 

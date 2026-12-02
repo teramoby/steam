@@ -10,6 +10,7 @@ import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.RaceOutcome;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
+import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -94,7 +95,9 @@ class WorktreeAndOrchestratorTest {
                 TaskPhase.JUDGE, 40
         ));
 
-        OrchestratorEngine engine = engine(repo, tempDir.resolve("run-cooldowns.json"), alpha, beta);
+        ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
+        ConsoleUi ui = new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8), false, false, false);
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("run-cooldowns.json"), ui, alpha, beta);
         OrchestratorEngine.RunOutcome outcome = engine.run(
                 "Implement disjoint module files",
                 List.of(),
@@ -125,6 +128,25 @@ class WorktreeAndOrchestratorTest {
         assertThat(repo.resolve("module_b.txt")).content(StandardCharsets.UTF_8).isEqualTo("module-b\n");
         assertThat(git(repo, "ls-files")).contains("module_a.txt", "module_b.txt");
         assertCleanRepo(repo);
+
+        String uiText = uiOut.toString(StandardCharsets.UTF_8);
+        assertThat(uiText)
+                .contains(
+                        "▸ [alpha:plan]",
+                        "✔ [alpha:plan]",
+                        "▸ [task:t1]",
+                        "▸ [task:t2]",
+                        "▸ [alpha:code]",
+                        "▸ [beta:code]",
+                        "▸ [beta:review]",
+                        "⚡ [beta:review]",
+                        "✔ [beta:review]",
+                        "▸ [alpha:review]",
+                        "✔ [alpha:review]",
+                        "✔ [git:merge]"
+                )
+                .contains("第 1 轮审查要求修订")
+                .doesNotContain("[plan:alpha]", "[review:beta]", "[review:alpha]", "[race:alpha]");
     }
 
     @Test
@@ -286,9 +308,13 @@ class WorktreeAndOrchestratorTest {
     }
 
     private static OrchestratorEngine engine(Path repo, Path cooldownFile, AgentSpec... specs) {
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        return engine(repo, cooldownFile, ui, specs);
+    }
+
+    private static OrchestratorEngine engine(Path repo, Path cooldownFile, ConsoleUi ui, AgentSpec... specs) {
         CooldownStore store = new CooldownStore(cooldownFile);
         AgentRegistry registry = new AgentRegistry(store, List.of(specs), List.of(repo.getParent()));
-        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
         return new OrchestratorEngine(repo, registry, store, ui);
     }
 

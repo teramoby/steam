@@ -805,7 +805,9 @@ public final class SteamCommand implements Callable<Integer> {
             } else if (hasUpdates) {
                 Map<String, ModelOptions> coordUpdates = roleOptions.parseCoordinatorOptions(registry);
                 Map<String, ModelOptions> workerUpdates = roleOptions.parseWorkerOptions(registry);
-                TeamConfig existing = (global ? store.loadGlobal() : store.loadProject(ws)).orElse(TeamConfig.autoDefaults());
+                TeamConfig existing = global
+                        ? store.loadGlobal().orElse(TeamConfig.autoDefaults())
+                        : store.loadProjectEditBase(ws);
                 List<String> nextWorkers = existing.workers();
                 if (!setWorkers.isEmpty()) {
                     boolean autoWorkers = setWorkers.stream()

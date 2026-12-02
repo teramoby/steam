@@ -2,6 +2,7 @@ package io.speedle.steam.repl;
 
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.TeamConfigStore;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
@@ -46,6 +47,7 @@ public final class SteamRepl {
     );
 
     private final Path workspace;
+    private final TeamConfigStore teamStore = new TeamConfigStore();
     private final AgentRegistry registry;
     private final CooldownStore cooldownStore;
     private final OrchestratorEngine engine;
@@ -201,37 +203,65 @@ public final class SteamRepl {
             printTeam();
             return true;
         }
-        if (input.startsWith("/coordinator")) {
+        if (input.equals("/coordinator") || input.startsWith("/coordinator ")) {
             String arg = input.substring("/coordinator".length()).trim();
             if (arg.isEmpty()) {
                 System.out.println("Coordinator: " + coordinatorLabel());
                 return true;
             }
-            if (arg.equalsIgnoreCase("auto") || arg.equalsIgnoreCase("none")) {
-                coordinatorAgent = null;
-                System.out.println("Coordinator 已恢复为 auto（按 PLAN 特长自动选择，429 时故障转移）。");
+            boolean auto = arg.equalsIgnoreCase("auto") || arg.equalsIgnoreCase("none");
+            String next = null;
+            if (!auto) {
+                next = knownAgent(arg);
+                if (next == null) {
+                    ui.error("coordinator", "未知的 CLI id: " + arg + "（未做任何修改）");
+                    return true;
+                }
+            }
+            if (!persistRoster(auto ? "auto" : next, null)) {
+                return true;
+            }
+            coordinatorAgent = next;
+            if (auto) {
+                System.out.println("Coordinator 已恢复为 auto（按 PLAN 特长自动选择，429 时故障转移）。已保存到项目团队配置。");
             } else {
-                coordinatorAgent = canonical(arg);
-                System.out.println("Coordinator: " + formatMember(coordinatorAgent, coordinatorOptions) + "（遇 429/配额耗尽会自动切换备用 Coordinator）");
+                System.out.println("Coordinator: " + formatMember(coordinatorAgent, coordinatorOptions)
+                        + "（遇 429/配额耗尽会自动切换备用 Coordinator）。已保存到项目团队配置。");
             }
             return true;
         }
-        if (input.startsWith("/workers")) {
+        if (input.equals("/workers") || input.startsWith("/workers ")) {
             String arg = input.substring("/workers".length()).trim();
             if (arg.isEmpty()) {
                 System.out.println("Workers: " + workersLabel());
                 return true;
             }
-            workerAgents.clear();
+            List<String> next = new ArrayList<>();
             if (!arg.equalsIgnoreCase("auto") && !arg.equalsIgnoreCase("none") && !arg.equalsIgnoreCase("all")) {
                 for (String part : arg.split(",")) {
                     if (part == null || part.isBlank()) {
                         continue;
                     }
-                    workerAgents.add(canonical(part));
+                    String id = knownAgent(part);
+                    if (id == null) {
+                        ui.error("workers", "未知的 CLI id: " + part.trim() + "（未做任何修改）");
+                        return true;
+                    }
+                    if (!next.contains(id)) {
+                        next.add(id);
+                    }
+                }
+                if (next.isEmpty()) {
+                    ui.error("workers", "未提供有效的 Worker CLI id（未做任何修改）");
+                    return true;
                 }
             }
-            System.out.println("Workers: " + workersLabel());
+            if (!persistRoster(null, next)) {
+                return true;
+            }
+            workerAgents.clear();
+            workerAgents.addAll(next);
+            System.out.println("Workers: " + workersLabel() + "。已保存到项目团队配置。");
             return true;
         }
         if (input.startsWith("/prefer")) {
@@ -414,8 +444,32 @@ public final class SteamRepl {
         return "(" + String.join(", ", parts) + ")";
     }
 
-    private String canonical(String raw) {
-        return registry.findSpec(raw).map(AgentSpec::id).orElse(raw.trim().toLowerCase(Locale.ROOT));
+    private String knownAgent(String raw) {
+        return registry.findSpec(raw.trim()).map(AgentSpec::id).orElse(null);
+    }
+
+    /**
+     * Writes only the explicit roster edit into the project team.json. The base is the stored
+     * project file (or the user-level roster when none exists), never the session team, so
+     * one-shot CLI overrides and their model options are not persisted. A null argument leaves that
+     * field as saved; coordinator "auto" or an empty workers list resets it to auto.
+     */
+    private boolean persistRoster(String coordinator, List<String> workers) {
+        try {
+            TeamConfig base = teamStore.loadProjectEditBase(workspace);
+            TeamConfig updated = new TeamConfig(
+                    coordinator != null ? coordinator : base.coordinator(),
+                    base.backupCoordinators(),
+                    workers != null ? workers : base.workers(),
+                    base.maxParallelWorkers(),
+                    base.coordinatorOptions(),
+                    base.workerOptions());
+            teamStore.saveProject(workspace, updated);
+            return true;
+        } catch (java.io.IOException | RuntimeException e) {
+            ui.error("team", "保存项目团队配置失败，当前会话团队保持不变: " + e.getMessage());
+            return false;
+        }
     }
 
     private void printAgentsSummary() {
@@ -442,8 +496,8 @@ public final class SteamRepl {
                   /review [baseRef]    对当前工作区未提交变更或指定基准运行独立代码审查
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态
                   /team                查看 Coordinator、故障转移链与 Workers 池（健康状态与特长分）
-                  /coordinator <id|auto>  指定 Coordinator（规划/探查/审查）。auto 按 PLAN 特长选择
-                  /workers <id1,id2|auto> 指定 Worker 池。auto 表示所有健康 CLI
+                  /coordinator <id|auto>  指定并保存 Coordinator（规划/探查/审查）到 .steam/team.json。auto 按 PLAN 特长选择
+                  /workers <id1,id2|auto> 指定并保存 Worker 池到 .steam/team.json。auto 表示所有健康 CLI
                   /prefer <id|auto>    优先指定主用 CLI（如 /prefer kiro 或 /prefer auto）
                   /cooldowns           查看处于 429/配额熔断冷却中的 CLI
                   /clear-cooldowns     一键解除所有熔断冷却记录

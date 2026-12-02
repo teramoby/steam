@@ -65,6 +65,25 @@ public final class TeamConfigStore {
         return workspace == null ? Optional.empty() : Optional.ofNullable(readStrict(projectFile(workspace)));
     }
 
+    /**
+     * Returns the config a project-level edit should start from. An existing project file wins as a
+     * unit. Otherwise the user-level roster (coordinator, backups, workers, concurrency) seeds the
+     * new project file so an edit to one field does not reset the inherited roster. Model options
+     * are never copied from the user level; they keep inheriting at load time.
+     */
+    public TeamConfig loadProjectEditBase(Path workspace) {
+        TeamConfig project = loadProject(workspace).orElse(null);
+        if (project != null) {
+            return project;
+        }
+        TeamConfig global = loadGlobal().orElse(null);
+        if (global == null) {
+            return TeamConfig.autoDefaults();
+        }
+        return new TeamConfig(global.coordinator(), global.backupCoordinators(), global.workers(),
+                global.maxParallelWorkers(), Map.of(), Map.of());
+    }
+
     public TeamConfig loadEffective(
             Path workspace,
             String cliCoordinator,

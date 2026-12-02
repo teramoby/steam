@@ -393,17 +393,16 @@ class IntakeAgentTest {
         assertThat(agent.converse("How does steam work?").succeeded()).isTrue();
 
         JsonNode previousMessages = body(requests.get(1)).path("messages");
-        assertThat(previousMessages).hasSize(4);
-        String seededPrompt = previousMessages.at("/0/content").asText();
-        assertThat(seededPrompt).contains("Previously discussed issue #42.");
+        assertThat(previousMessages).hasSize(6);
+        String resetPrompt = previousMessages.at("/0/content").asText();
+        assertThat(previousMessages.at("/1/role").asText()).isEqualTo("user");
+        assertThat(previousMessages.at("/1/content").asText()).contains("Previously discussed issue #42.");
 
         JsonNode resetMessages = body(requests.getLast()).path("messages");
         assertThat(resetMessages).hasSize(2);
         assertThat(resetMessages.get(1)).isEqualTo(message("user", "How does steam work?"));
-        String resetPrompt = resetMessages.at("/0/content").asText();
-        assertThat(resetPrompt).endsWith("Steam creates isolated worktrees.");
-        assertThat(seededPrompt).startsWith(resetPrompt + "\n\nPRIOR SESSION HISTORY");
-        assertThat(resetPrompt).doesNotContain("PRIOR SESSION HISTORY", "Previously discussed issue #42.");
+        assertThat(resetMessages.at("/0/content").asText()).isEqualTo(resetPrompt).endsWith("Steam creates isolated worktrees.");
+        assertThat(resetMessages.toString()).doesNotContain("Previously discussed issue #42.");
     }
 
     @Test
@@ -421,9 +420,10 @@ class IntakeAgentTest {
         assertThat(agent.converse("What would help?", List.of("New seed to ignore")).succeeded()).isTrue();
 
         JsonNode firstMessages = body(requests.getFirst()).path("messages");
-        assertThat(firstMessages).hasSize(2);
-        assertThat(firstMessages.at("/0/content").asText()).doesNotContain("Outdated topic").endsWith("""
-                PRIOR SESSION HISTORY (use this as context for the current conversation):
+        assertThat(firstMessages).hasSize(4);
+        assertThat(firstMessages.at("/0/content").asText()).doesNotContain("SESSION ACTIVITY");
+        assertThat(firstMessages.at("/1/role").asText()).isEqualTo("user");
+        assertThat(firstMessages.at("/1/content").asText()).doesNotContain("Outdated topic").endsWith("""
                 - Earlier question
                 - Earlier answer
                 - Follow-up question
@@ -433,9 +433,12 @@ class IntakeAgentTest {
                 - Retry limit
                 - Retry limit details
                 """.stripTrailing());
-        assertThat(body(requests.getLast()).path("messages")).containsExactly(firstMessages.get(0),
-                message("user", "Where did we leave off?"), message("assistant", CHAT.strip()),
-                message("user", "What would help?"));
+        assertThat(firstMessages.get(3)).isEqualTo(message("user", "Where did we leave off?"));
+        JsonNode lastMessages = body(requests.getLast()).path("messages");
+        assertThat(lastMessages).hasSize(8);
+        assertThat(lastMessages.at("/5/content").asText()).endsWith("- New seed to ignore");
+        assertThat(lastMessages.get(4)).isEqualTo(message("assistant", CHAT.strip()));
+        assertThat(lastMessages.get(7)).isEqualTo(message("user", "What would help?"));
     }
 
     @Test
@@ -458,16 +461,15 @@ class IntakeAgentTest {
         assertThat(invalidResponse.reply()).contains("invalid intake response");
         assertThat(agent.converse("Retry with no seed", null).succeeded()).isTrue();
 
-        String firstPrompt = body(requests.getFirst()).at("/messages/0/content").asText();
-        assertThat(firstPrompt).endsWith("- First seed");
+        assertThat(body(requests.getFirst()).at("/messages/1/content").asText()).endsWith("- First seed");
         JsonNode secondMessages = body(requests.get(1)).path("messages");
-        assertThat(secondMessages).hasSize(2);
-        assertThat(secondMessages.at("/0/content").asText()).endsWith("- Second seed").doesNotContain("First seed");
+        assertThat(secondMessages).hasSize(4);
+        assertThat(secondMessages.at("/1/content").asText()).endsWith("- Second seed").doesNotContain("First seed");
         assertThat(requests).hasSize(4);
         JsonNode retryMessages = body(requests.getLast()).path("messages");
         assertThat(retryMessages).hasSize(2);
         assertThat(retryMessages.get(1)).isEqualTo(message("user", "Retry with no seed"));
-        assertThat(retryMessages.at("/0/content").asText()).doesNotContain("PRIOR SESSION HISTORY");
+        assertThat(retryMessages.at("/0/content").asText()).doesNotContain("SESSION ACTIVITY");
     }
 
     private static DeepSeekClient client(DeepSeekClient.Transport transport) {

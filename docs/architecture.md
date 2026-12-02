@@ -34,7 +34,7 @@ When the environment variable `DEEPSEEK_API_KEY` is set and not blank, natural-l
 - `CHAT`: the reply is shown and the turn ends. No agent CLI is started.
 - `PLAN`: after the response is validated, Steam shows the goal, asks for confirmation, and only then passes `planGoal` to `OrchestratorEngine` for planning and execution.
 
-`PLAN` is meant only for a clear request to start work. Questions, requests for options and ambiguous input stay `CHAT`. In the REPL, `/ask`, `/direct` and `/plan` bypass intake; `/run <goal>` skips DeepSeek and uses the same confirmation before the Coordinator. With a key set, each natural-language turn prints and flushes a short receipt, then streams the decoded reply text.
+`PLAN` is meant only for a clear request to start work. Questions, requests for options and ambiguous input stay `CHAT`. In the REPL, `/ask`, `/direct` and `/plan` bypass the immediate intake call; `/run <goal>` skips DeepSeek and uses the same confirmation before the Coordinator. Plain yes/no at confirmation still bypasses DeepSeek. An explicitly asked follow-up question at confirmation sends the current pending goal plus that question to DeepSeek as per-call context; work still starts only after an explicit yes. Slash commands are not a permanently private channel: later natural-language turns may include prior recorded session replies as context. With a key set, each natural-language turn prints and flushes a short receipt, then streams the decoded reply text.
 
 Without a key, no DeepSeek request is made. The REPL sends the input straight to `OrchestratorEngine.run`, which first checks whether the input is a pure question (`isLikelyPureQuestion`, a keyword heuristic). A pure question goes to the best `EXPLORE` agent. Anything else is planned and executed.
 
@@ -46,7 +46,7 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 
 ### Streaming
 
-`IntakeAgent.converse(message, priorHistory, onReplyDelta)` requests a streamed completion and passes only the decoded text of the `reply` property to the callback while it arrives. The action and plan goal are never passed on. The returned turn is decided only from the complete, validated response, so no plan is started from partial output. A stream that stalls for 30 seconds, runs longer than 180 seconds or closes early fails the turn. The other `converse` overloads buffer the whole response.
+`IntakeAgent.converse(message, priorHistory, onReplyDelta)` requests a streamed completion and passes only the decoded text of the `reply` property to the callback while it arrives. The action and plan goal are never passed on. Confirmation follow-ups use `converse(message, priorHistory, currentPendingGoal, onReplyDelta)` so the pending goal is ephemeral per-call context and is not written into committed intake history by itself. The returned turn is decided only from the complete, validated response, so no plan is started from partial output. A stream that stalls for 30 seconds, runs longer than 180 seconds or closes early fails the turn. The other `converse` overloads buffer the whole response.
 
 ## Plan execution
 

@@ -46,6 +46,7 @@ class SteamReplIntakeTest {
 
     private HttpServer server;
     private final List<String> contents = new ArrayList<>();
+    private final List<String> requestBodies = new ArrayList<>();
     private volatile CountDownLatch gate;
     private final AtomicBoolean gateOpenedByOutput = new AtomicBoolean();
     private PrintStream originalOut;
@@ -57,7 +58,10 @@ class SteamReplIntakeTest {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         int[] served = {0};
         server.createContext("/chat/completions", exchange -> {
-            exchange.getRequestBody().readAllBytes();
+            byte[] raw = exchange.getRequestBody().readAllBytes();
+            synchronized (requestBodies) {
+                requestBodies.add(new String(raw, StandardCharsets.UTF_8));
+            }
             String content = contents.get(served[0]++);
             exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
             exchange.sendResponseHeaders(200, 0);
@@ -209,6 +213,65 @@ class SteamReplIntakeTest {
 
         assertThat(runGoals).isEmpty();
         assertThat(out).contains("Cancelled");
+    }
+
+    @Test
+    void explicitRunWithPlainYesOrNoBypassesDeepSeek() {
+        String yesOut = drive(repl(true), new ArrayList<>(), "/run ship it\nyes\n");
+        assertThat(runGoals).containsExactly("ship it");
+        assertThat(yesOut).doesNotContain("Received");
+        synchronized (requestBodies) {
+            assertThat(requestBodies).isEmpty();
+        }
+
+        runGoals.clear();
+        synchronized (shown) {
+            shown.setLength(0);
+        }
+        String noOut = drive(repl(true), new ArrayList<>(), "/run ship it\nn\n");
+        assertThat(runGoals).isEmpty();
+        assertThat(noOut).contains("Cancelled");
+        synchronized (requestBodies) {
+            assertThat(requestBodies).isEmpty();
+        }
+    }
+
+    @Test
+    void confirmationFollowUpSendsPendingGoalAndQuestionToDeepSeek() {
+        String pending = "migrate storage to SQLite";
+        String question = "will this preserve data?";
+        contents.add("{\"action\":\"CHAT\",\"reply\":\"Yes, existing rows stay.\",\"planGoal\":null}");
+        List<String> history = new ArrayList<>();
+
+        String out = drive(repl(true), history, "/run " + pending + "\n" + question + "\nn\n");
+
+        assertThat(runGoals).isEmpty();
+        assertThat(out).contains("Yes, existing rows stay.").contains("Cancelled");
+        assertThat(history).hasSize(1);
+        assertThat(history.get(0)).contains(question).contains("Yes, existing rows stay.");
+        synchronized (requestBodies) {
+            assertThat(requestBodies).hasSize(1);
+            String body = requestBodies.get(0);
+            assertThat(body).contains(pending).contains(question);
+        }
+    }
+
+    @Test
+    void confirmationFollowUpRevisionUsesLatestPendingGoalOnce() {
+        String original = "migrate storage to SQLite";
+        String revised = "migrate storage to SQLite without dropping tables";
+        contents.add("{\"action\":\"PLAN\",\"reply\":\"Updated goal.\",\"planGoal\":\"" + revised + "\"}");
+        List<String> history = new ArrayList<>();
+
+        String out = drive(repl(true), history,
+                "/run " + original + "\nplease keep existing tables\nyes\n");
+
+        assertThat(runGoals).containsExactly(revised);
+        assertThat(out.indexOf(revised)).isLessThan(out.indexOf("RAN "));
+        synchronized (requestBodies) {
+            assertThat(requestBodies).hasSize(1);
+            assertThat(requestBodies.get(0)).contains(original).contains("please keep existing tables");
+        }
     }
 
     @Test

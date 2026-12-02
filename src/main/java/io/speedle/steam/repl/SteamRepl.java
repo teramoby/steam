@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
@@ -432,13 +433,24 @@ public final class SteamRepl {
 
     /** Streams the intake reply as it decodes. Failures and a differing final reply are always shown. */
     private CoordinatorTurn converse(String text, List<String> history) {
+        return converse(text, history, null);
+    }
+
+    /**
+     * Streams the intake reply. When {@code currentPendingGoal} is non-blank (confirmation follow-up),
+     * passes it as per-call context so DeepSeek sees the goal that {@code /run} never recorded.
+     */
+    private CoordinatorTurn converse(String text, List<String> history, String currentPendingGoal) {
         PrintStream out = System.out;
         StringBuilder shown = new StringBuilder();
-        CoordinatorTurn turn = intake.converse(text, history, delta -> {
+        Consumer<String> onDelta = delta -> {
             shown.append(delta);
             out.print(delta);
             out.flush();
-        });
+        };
+        CoordinatorTurn turn = currentPendingGoal == null || currentPendingGoal.isBlank()
+                ? intake.converse(text, history, onDelta)
+                : intake.converse(text, history, currentPendingGoal, onDelta);
         String reply = turn.reply() == null ? "" : turn.reply();
         String streamed = shown.toString();
         if (turn.succeeded()) {
@@ -514,7 +526,8 @@ public final class SteamRepl {
                 System.out.println("请回复 y 确认或 n 取消。 / Reply y to confirm or n to cancel.");
                 continue;
             }
-            CoordinatorTurn turn = converse(reply, history);
+            // Pass the live pending goal: /run skipped intake, so DeepSeek has never seen it otherwise.
+            CoordinatorTurn turn = converse(reply, history, pending);
             if (!turn.succeeded()) {
                 continue;
             }

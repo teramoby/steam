@@ -31,6 +31,9 @@ import java.util.function.Consumer;
 
 /** Sends JSON-mode chat completions to DeepSeek, either buffered or as a server-sent event stream. */
 public final class DeepSeekClient {
+    private static final String INVALID_KEY =
+            "DeepSeek API key is invalid: it contains spaces, line breaks or non-ASCII characters. "
+                    + "Set DEEPSEEK_API_KEY again.";
     private static final URI DEFAULT_ENDPOINT = URI.create("https://api.deepseek.com/chat/completions");
     private static final String DEFAULT_MODEL = "deepseek-flash";
     private static final ObjectMapper JSON = JsonExtractor.mapper();
@@ -44,6 +47,7 @@ public final class DeepSeekClient {
     private static final ScheduledExecutorService WATCHDOG = watchdogExecutor();
 
     private final String apiKey;
+    private final boolean keyUsable;
     private final URI endpoint;
     private final String model;
     private final Transport transport;
@@ -72,6 +76,7 @@ public final class DeepSeekClient {
             throw new IllegalArgumentException("A DeepSeek API key is required");
         }
         this.apiKey = apiKey.strip();
+        this.keyUsable = isHeaderSafe(this.apiKey);
         this.endpoint = Objects.requireNonNull(endpoint, "endpoint");
         this.model = Objects.requireNonNull(model, "model");
         HttpClient http = transport == null ? newHttpClient() : null;
@@ -99,7 +104,9 @@ public final class DeepSeekClient {
         try {
             response = transport.send(request);
         } catch (IOException e) {
-            throw new IOException("Could not reach DeepSeek", e);
+            throw unreachable(e);
+        } catch (IllegalArgumentException e) {
+            throw new IOException(INVALID_KEY);
         }
         requireSuccess(response.statusCode());
         return extractContent(response.body());
@@ -120,7 +127,9 @@ public final class DeepSeekClient {
         try {
             response = streamTransport.open(request);
         } catch (IOException e) {
-            throw new IOException("Could not reach DeepSeek", e);
+            throw unreachable(e);
+        } catch (IllegalArgumentException e) {
+            throw new IOException(INVALID_KEY);
         }
         try (Watched body = new Watched(response.body(), idleTimeout, totalTimeout)) {
             requireSuccess(response.statusCode());
@@ -142,6 +151,9 @@ public final class DeepSeekClient {
     }
 
     private HttpRequest request(List<Message> messages, boolean stream) throws IOException {
+        if (!keyUsable) {
+            throw new IOException(INVALID_KEY);
+        }
         Map<String, Object> payload = new java.util.LinkedHashMap<>();
         payload.put("model", model);
         payload.put("messages", messages);
@@ -150,12 +162,39 @@ public final class DeepSeekClient {
         if (stream) {
             payload.put("stream", true);
         }
-        return HttpRequest.newBuilder(endpoint)
-                .header("Authorization", "Bearer " + apiKey)
-                .header("Content-Type", "application/json")
-                .timeout(Duration.ofSeconds(60))
-                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(payload)))
-                .build();
+        try {
+            return HttpRequest.newBuilder(endpoint)
+                    .header("Authorization", "Bearer " + apiKey)
+                    .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(60))
+                    .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(payload)))
+                    .build();
+        } catch (IllegalArgumentException e) {
+            // The JDK may echo the rejected header value, so neither its message nor the exception is kept.
+            throw new IOException(INVALID_KEY);
+        }
+    }
+
+    /** Header-safe keys contain only visible ASCII. Anything else could be echoed by request validation. */
+    private static boolean isHeaderSafe(String key) {
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (c < 0x21 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Keeps the transport failure as the cause unless the key could appear in its message chain. */
+    private IOException unreachable(Exception e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            String message = t.getMessage();
+            if (message != null && message.contains(apiKey)) {
+                return new IOException("Could not reach DeepSeek");
+            }
+        }
+        return new IOException("Could not reach DeepSeek", e);
     }
 
     private static void requireSuccess(int status) throws IOException {

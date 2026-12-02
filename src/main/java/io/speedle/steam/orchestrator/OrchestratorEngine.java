@@ -70,8 +70,12 @@ public final class OrchestratorEngine {
             "fix", "implement", "add", "create", "update", "replace", "change", "remove", "refactor", "write", "build"
     );
 
-    public static final int DEFAULT_MAX_REVIEW_ROUNDS = 10;
+    /** Default review/fix rounds for local merges and non-issue runs. */
+    public static final int DEFAULT_MAX_REVIEW_ROUNDS = 2;
+    /** Default review/fix rounds for issue-linked GitHub PR workflow. */
+    public static final int DEFAULT_PR_MAX_REVIEW_ROUNDS = 10;
     private static final String COORDINATOR_MARKER = "<!-- steam-coordinator -->";
+    private static final String COORDINATOR_REPAIR_MARKER = "COORDINATOR TAKEOVER REPAIR";
 
     private final Path workspace;
     private final AgentRegistry registry;
@@ -267,6 +271,17 @@ public final class OrchestratorEngine {
                     Set.of(), null, true, true, false,
                     3, DEFAULT_MAX_REVIEW_ROUNDS, 2, true, Duration.ofSeconds(300)
             );
+        }
+
+        /** Resolves local vs PR defaults when callers leave max rounds unspecified. */
+        public static int resolveMaxReviewRounds(Integer configured, boolean allowLocalMerge, Integer issueNumber) {
+            if (configured != null && configured > 0) {
+                return configured;
+            }
+            if (!allowLocalMerge && issueNumber != null) {
+                return DEFAULT_PR_MAX_REVIEW_ROUNDS;
+            }
+            return DEFAULT_MAX_REVIEW_ROUNDS;
         }
 
         private static Set<String> copySet(Set<String> values) {
@@ -948,6 +963,7 @@ public final class OrchestratorEngine {
         private final Map<String, FindingPriority> triaged = new HashMap<>();
         private final Map<String, DispositionRejection> rejections = new LinkedHashMap<>();
         private PullRequestInfo pr;
+        private String branchName;
         private String author = "";
         private String authorVendor;
         private String reviewer = "";
@@ -955,7 +971,11 @@ public final class OrchestratorEngine {
         private String coordinator;
         private CoordinatorDecision decision = CoordinatorDecision.PENDING;
         private boolean approved;
-        private int round;
+        private boolean pending;
+        private boolean escalated;
+        private int completedReviewFixRounds;
+        private String lastActionableFingerprint = "";
+        private int reportedRound;
 
         private PrTask(TaskNode node, WorktreeManager.GitContext git, WorktreeManager.RemoteInfo remote,
                        WorktreeManager.WorktreeHandle handle, OrchestrationOptions opts) {
@@ -967,15 +987,14 @@ public final class OrchestratorEngine {
             this.hint = node.title() + " " + node.description() + " " + node.preferredSpecialty();
             this.repo = git.repoRoot();
             this.worktree = handle.worktreePath();
+            this.branchName = handle.branchName();
         }
 
         private TaskExecutionRecord execute(String assignedPrefer) {
             try {
-                progressStore.load(node.id()).ifPresent(prior -> {
-                    round = Math.max(0, prior.completedReviewFixRounds());
-                    ui.step("pr:resume", "Resuming task " + node.id() + " from round " + round
-                            + (prior.prNumber() == null ? "" : " on PR #" + prior.prNumber()));
-                });
+                if (resumeExistingPr()) {
+                    return reviewAndMerge();
+                }
                 var criteria = new StrengthRouter.RoutingCriteria(TaskPhase.CODE, hint, codeAllowedAgents(opts),
                         assignedPrefer, null, null, codePreferenceChain(opts, assignedPrefer));
                 ExecutionResult code = runAgent(criteria, buildPrWorkerPrompt(node));
@@ -994,29 +1013,115 @@ public final class OrchestratorEngine {
             author = winner.id();
             authorVendor = winner.vendor();
             try {
+                if (resumeExistingPr()) {
+                    return reviewAndMerge();
+                }
                 return publishAndReview();
             } catch (RuntimeException e) {
                 return record(false, e.getMessage());
             }
         }
 
+        private boolean resumeExistingPr() {
+            Optional<PrProgressStore.Progress> prior = progressStore.findResumable(
+                    opts.issueNumber(), node.id(), branchName);
+            Optional<PullRequestInfo> openOnBranch = prClient.findOpenPullRequest(
+                    repo, branchName, git.currentBranch());
+            if (prior.isEmpty() && openOnBranch.isEmpty()) {
+                return false;
+            }
+            PrProgressStore.Progress progress = prior.orElse(null);
+            String resumeBranch = progress != null && blankToNull(progress.headBranch()) != null
+                    ? progress.headBranch() : branchName;
+            if (progress != null && progress.prNumber() != null) {
+                Optional<PullRequestInfo> openOnStored = prClient.findOpenPullRequest(
+                        repo, resumeBranch, git.currentBranch());
+                if (openOnStored.isEmpty() && !resumeBranch.equals(branchName)) {
+                    return false;
+                }
+                if (openOnStored.isPresent()) {
+                    openOnBranch = openOnStored;
+                }
+            }
+            if (openOnBranch.isEmpty() && (progress == null || progress.prNumber() == null)) {
+                return false;
+            }
+            if (!resumeBranch.equals(branchName)) {
+                var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), resumeBranch);
+                if (!adopted.synced()) {
+                    throw new IllegalStateException("Could not resume PR branch " + resumeBranch + ": "
+                            + adopted.message());
+                }
+                branchName = resumeBranch;
+                // Only rebind cleanup identity when this worktree uniquely owns the branch name.
+                if (adopted.message().startsWith("adopted ")) {
+                    handle.rebindBranch(resumeBranch);
+                }
+            } else if (progress != null && blankToNull(progress.headSha()) != null
+                    && !progress.headSha().equals(worktreeManager.currentHeadSha(worktree))) {
+                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), branchName);
+                if (!sync.synced() && openOnBranch.isPresent()) {
+                    var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), branchName);
+                    if (!adopted.synced()) {
+                        throw new IllegalStateException("Could not sync resumed PR branch " + branchName + ": "
+                                + adopted.message());
+                    }
+                }
+            }
+            if (openOnBranch.isPresent()) {
+                pr = openOnBranch.get();
+            } else {
+                pr = prClient.createOrReusePullRequest(repo, new GitHubPrClient.CreatePrRequest(
+                        branchName, git.currentBranch(), "[" + node.id() + "] " + node.title(),
+                        "Steam task: " + node.id() + "\n\nTitle: " + node.title()
+                                + "\n\nAcceptance criteria:\n" + node.acceptance()));
+            }
+            if (progress != null) {
+                completedReviewFixRounds = Math.max(0, progress.completedReviewFixRounds());
+                lastActionableFingerprint = progress.lastActionableFingerprint() == null
+                        ? "" : progress.lastActionableFingerprint();
+                if (blankToNull(progress.authorAgentId()) != null) {
+                    author = progress.authorAgentId();
+                }
+                if (PrProgressStore.STATUS_ESCALATED.equals(progress.status())) {
+                    escalated = true;
+                    decision = CoordinatorDecision.BLOCKED;
+                }
+            }
+            reportedRound = completedReviewFixRounds;
+            ui.step("pr:resume", "Resuming task " + node.id() + " from round " + completedReviewFixRounds
+                    + " on PR #" + pr.number() + " (" + branchName + ") without regenerating initial work");
+            persistProgress("Resumed", "Resumed existing PR #" + pr.number() + " at "
+                    + worktreeManager.currentHeadSha(worktree) + " after "
+                    + completedReviewFixRounds + " completed review/fix rounds.");
+            return true;
+        }
+
         private TaskExecutionRecord publishAndReview() {
             String pushedHead = commitAndPush();
-            boolean reused = prClient.findOpenPullRequest(repo, handle.branchName(), git.currentBranch()).isPresent();
+            boolean reused = prClient.findOpenPullRequest(repo, branchName, git.currentBranch()).isPresent();
             pr = prClient.createOrReusePullRequest(repo, new GitHubPrClient.CreatePrRequest(
-                    handle.branchName(), git.currentBranch(), "[" + node.id() + "] " + node.title(),
+                    branchName, git.currentBranch(), "[" + node.id() + "] " + node.title(),
                     "Steam task: " + node.id() + "\n\nTitle: " + node.title() + "\n\nAuthor Worker: "
                             + author + "\n\nAcceptance criteria:\n" + node.acceptance()));
             ui.success("pr", (reused ? "Reused" : "Opened") + " PR #" + pr.number() + " " + pr.url() + " at " + pushedHead);
-            persistProgress("PR published", "Worker " + author + " published " + handle.branchName()
+            // First publication is not an actionable review/fix round.
+            persistProgress("PR published", "Worker " + author + " published " + branchName
                     + " as PR #" + pr.number() + ".");
             return reviewAndMerge();
         }
 
         private TaskExecutionRecord reviewAndMerge() {
+            if (escalated) {
+                return record(false, "PR previously escalated after coordinator repair could not resolve remaining findings.");
+            }
             int maxRounds = Math.max(1, opts.maxReviewRounds());
             String reason = "PR review did not complete.";
-            for (round = 1; round <= maxRounds; round++) {
+            boolean coordinatorRepairAttempted = false;
+            // Bound iterations so head-churn cannot spin forever; actionable rounds are counted separately.
+            int safety = Math.max(8, maxRounds * 4);
+            for (int reviewPass = 1; reviewPass <= safety; reviewPass++) {
+                reportedRound = Math.max(completedReviewFixRounds, completedReviewFixRounds > 0 ? completedReviewFixRounds : 1);
                 PullRequestFeedback snapshot = feedback();
                 String head = snapshot.pr().headSha();
                 if (!head.equals(crossReviewedHead)) {
@@ -1037,8 +1142,17 @@ public final class OrchestratorEngine {
                     }
                     if (!crossApproved) {
                         reason = "Cross-review requested changes. " + summary(cross.summary());
-                        if (round < maxRounds) {
-                            revise(snapshot, pendingFindings(snapshot, null), reason);
+                        List<PrFeedbackItem> pendingFindings = pendingFindings(snapshot, null);
+                        TaskExecutionRecord handled = handleActionableFindings(
+                                snapshot, pendingFindings, reason, maxRounds, coordinatorRepairAttempted,
+                                reviewPass);
+                        if (handled != null) {
+                            return handled;
+                        }
+                        if (PrProgressStore.STATUS_COORDINATOR_REPAIR.equals(
+                                progressStore.load(opts.issueNumber(), pr.number(), branchName)
+                                        .map(PrProgressStore.Progress::status).orElse(""))) {
+                            coordinatorRepairAttempted = true;
                         }
                         continue;
                     }
@@ -1052,7 +1166,7 @@ public final class OrchestratorEngine {
                 if (!findings.isEmpty()) {
                     latest = feedback();
                     readiness = evaluate(snapshot, latest, review);
-                    if (readiness.needsReassessment()) {
+                    if (readiness.needsReassessment() && !head.equals(latest.pr().headSha())) {
                         reason = String.join(" ", readiness.blockingReasons());
                         continue;
                     }
@@ -1085,41 +1199,194 @@ public final class OrchestratorEngine {
                             approved = true;
                             String mergeDetail = merge.merged() ? "Coordinator merged the PR. " + summary(review.summary())
                                     : "GitHub did not merge the PR. " + summary(merge.message());
-                            persistProgress(merge.merged() ? "Merged" : "Merge pending", mergeDetail);
+                            persistProgress(merge.merged() ? PrProgressStore.STATUS_MERGED : "Merge pending", mergeDetail);
                             return record(merge.merged(), mergeDetail);
                         }
                     }
                 }
                 reason = String.join(" ", readiness.blockingReasons());
-                if (round < maxRounds) {
-                    if (!findings.isEmpty() && head.equals(latest.pr().headSha())) {
-                        // Publication changed the snapshot. Send the new findings for fixes and
-                        // review the resulting snapshot before any merge attempt.
-                        revise(latest, pendingFindings(latest, null), reason + " " + summary(review.summary()));
-                    } else if (!readiness.needsReassessment()) {
-                        revise(latest, pendingFindings(latest, readiness), reason + " " + summary(review.summary()));
-                    }
+                if (onlyExternalWaits(readiness, latest)) {
+                    return pendingWait(reason);
                 }
-            }
-            // Round-count takeover: coordinator attempts one direct fix before stopping short of merge.
-            var prior = progressStore.load(node.id()).orElse(null);
-            int completedRounds = prior == null ? maxRounds : Math.max(maxRounds, prior.completedReviewFixRounds());
-            persistProgress("Review limit reached", "Completed " + completedRounds
-                    + " review/fix rounds. Coordinator takeover attempted; merge blocked without evidence. " + reason);
-            if (author != null && !author.isBlank()) {
-                try {
-                    PullRequestFeedback snapshot = feedback();
-                    CoordinatorPrReview takeover = coordinatorReview(snapshot);
-                    if (takeover.decision() == CoordinatorDecision.APPROVED) {
-                        persistProgress("Coordinator takeover",
-                                "Coordinator inspected the blocked PR after " + completedRounds
-                                        + " rounds but merge remains gated on readiness evidence.");
+                List<PrFeedbackItem> pendingFindings = !findings.isEmpty() && head.equals(latest.pr().headSha())
+                        ? pendingFindings(latest, null)
+                        : pendingFindings(latest, readiness);
+                if (readiness.needsReassessment() && findings.isEmpty()) {
+                    // New feedback or head churn after the reviewed snapshot — reassess before repair.
+                    if (!head.equals(latest.pr().headSha())) {
+                        crossReviewedHead = null;
                     }
-                } catch (RuntimeException ignored) {
-                    // Keep the original blocker; do not merge without readiness evidence.
+                    continue;
+                }
+                if (pendingFindings.isEmpty()) {
+                    if (!head.equals(latest.pr().headSha())) {
+                        crossReviewedHead = null;
+                    }
+                    continue;
+                }
+                TaskExecutionRecord handled = handleActionableFindings(
+                        latest, pendingFindings, reason + " " + summary(review.summary()),
+                        maxRounds, coordinatorRepairAttempted, reviewPass);
+                if (handled != null) {
+                    return handled;
+                }
+                if (PrProgressStore.STATUS_COORDINATOR_REPAIR.equals(
+                        progressStore.load(opts.issueNumber(), pr.number(), branchName)
+                                .map(PrProgressStore.Progress::status).orElse(""))) {
+                    coordinatorRepairAttempted = true;
                 }
             }
             return record(false, "PR review limit reached (" + maxRounds + "). " + reason);
+        }
+
+        private TaskExecutionRecord handleActionableFindings(
+                PullRequestFeedback snapshot,
+                List<PrFeedbackItem> pendingFindings,
+                String reason,
+                int maxRounds,
+                boolean coordinatorRepairAttempted,
+                int reviewPass
+        ) {
+            if (pendingFindings == null || pendingFindings.isEmpty()) {
+                return null;
+            }
+            String fingerprint = actionableFingerprint(pendingFindings, snapshot);
+            if (fingerprint.equals(lastActionableFingerprint)) {
+                return pendingWait("Duplicate actionable findings remain unchanged; waiting instead of re-running repair. "
+                        + reason);
+            }
+            // Workers use rounds 1..(maxRounds-1). On the PR default of 10, the final fresh round is a
+            // real coordinator repair with write access instead of another worker revise.
+            boolean escalationPath = maxRounds >= DEFAULT_PR_MAX_REVIEW_ROUNDS;
+            boolean workerSlotsExhausted = completedReviewFixRounds >= Math.max(0, maxRounds - 1)
+                    || reviewPass >= maxRounds;
+            if (workerSlotsExhausted) {
+                if (escalationPath && completedReviewFixRounds >= Math.max(0, maxRounds - 1)) {
+                    if (coordinatorRepairAttempted) {
+                        return escalate(reason);
+                    }
+                    if (!coordinatorRepair(snapshot, pendingFindings, reason)) {
+                        return escalate(reason);
+                    }
+                    return null;
+                }
+                return record(false, "PR review limit reached (" + maxRounds + "). " + reason);
+            }
+            revise(snapshot, pendingFindings, reason);
+            return null;
+        }
+
+        private boolean onlyExternalWaits(ReadinessResult readiness, PullRequestFeedback latest) {
+            if (readiness == null || readiness.ready()) {
+                return false;
+            }
+            if (!pendingFindings(latest, readiness).isEmpty()) {
+                return false;
+            }
+            if (readiness.needsReassessment()) {
+                // Feedback/head churn must re-enter review, not park as an external wait.
+                return false;
+            }
+            boolean sawExternal = false;
+            for (String blocker : readiness.blockingReasons()) {
+                String text = blocker == null ? "" : blocker;
+                boolean external = text.contains("CI checks")
+                        || text.contains("official current-head")
+                        || text.contains("ReviewBot or Codex review");
+                if (!external) {
+                    return false;
+                }
+                sawExternal = true;
+            }
+            return sawExternal;
+        }
+
+        private TaskExecutionRecord pendingWait(String reason) {
+            pending = true;
+            decision = CoordinatorDecision.PENDING;
+            String detail = "Waiting for resumable external progress. " + summary(reason);
+            persistProgress(PrProgressStore.STATUS_PENDING, detail);
+            return record(false, detail);
+        }
+
+        private TaskExecutionRecord escalate(String reason) {
+            escalated = true;
+            pending = false;
+            decision = CoordinatorDecision.BLOCKED;
+            String detail = "Escalated after " + completedReviewFixRounds
+                    + " actionable review/fix rounds; coordinator repair could not clear remaining findings. "
+                    + summary(reason)
+                    + " Durable escalation state is ready for the operational notification integration.";
+            persistProgress(PrProgressStore.STATUS_ESCALATED, detail);
+            return record(false, detail);
+        }
+
+        private boolean coordinatorRepair(
+                PullRequestFeedback snapshot,
+                List<PrFeedbackItem> pendingFindings,
+                String reason
+        ) {
+            String head = snapshot.pr().headSha();
+            if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
+                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), branchName);
+                if (!sync.synced()) {
+                    var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), branchName);
+                    if (!adopted.synced()) {
+                        return false;
+                    }
+                }
+                if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
+                    return false;
+                }
+            }
+            String prompt = """
+                    You are the Steam Coordinator taking over this pull request after exhausted worker review/fix rounds.
+                    Apply a concrete repair directly in the isolated worker branch. Do not open a new PR, merge, or post reviews.
+                    Steam will commit, push, and re-run independent cross-review plus coordinator review after your edit.
+                    """ + COORDINATOR_REPAIR_MARKER + """
+
+                    Return a short summary of the repair. Prefer editing files over commentary alone.
+
+                    """ + "\nPR: " + pr.url() + "\nHEAD SHA: " + head + "\nREVIEW RESULT: " + reason
+                    + "\nOUTSTANDING PR FEEDBACK:\n"
+                    + json(pendingFindings.stream().map(item -> findingContext(item, snapshot)).toList());
+            var configured = coordinatorCriteria(TaskPhase.CODE, hint, opts);
+            if (router.rankCandidates(configured).isEmpty()) {
+                return false;
+            }
+            ExecutionResult result = failover.executeWithFailover(
+                    configured, prompt, worktree, true, opts.stepTimeout(), opts.coordinatorOptions());
+            trail.addAll(result.failoverTrail());
+            coordinator = result.agentId();
+            if (!result.isSuccess()) {
+                return false;
+            }
+            boolean changed;
+            try {
+                changed = worktreeManager.commitPendingAndCheckChanges(worktree, handle.baseSha(),
+                        "steam(" + node.id() + "): coordinator repair after review limit");
+            } catch (RuntimeException e) {
+                return false;
+            }
+            if (!changed) {
+                return false;
+            }
+            var push = worktreeManager.pushBranch(worktree, remote.name(), branchName);
+            if (!push.pushed()) {
+                return false;
+            }
+            crossReviewedHead = null;
+            lastActionableFingerprint = actionableFingerprint(pendingFindings, snapshot);
+            completedReviewFixRounds++;
+            reportedRound = completedReviewFixRounds;
+            if (pr != null) {
+                pr = new PullRequestInfo(pr.number(), pr.url(), pr.headBranch(), pr.baseBranch(), push.headSha(),
+                        pr.state(), pr.checksPassed(), pr.checksSummary());
+            }
+            persistProgress(PrProgressStore.STATUS_COORDINATOR_REPAIR,
+                    "Coordinator " + coordinator + " pushed repair commit " + push.headSha()
+                            + " on round " + completedReviewFixRounds + ".");
+            return true;
         }
 
         private PullRequestFeedback feedback() {
@@ -1306,14 +1573,19 @@ public final class OrchestratorEngine {
         private void revise(PullRequestFeedback snapshot, List<PrFeedbackItem> pending, String reason) {
             String head = snapshot.pr().headSha();
             if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
-                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), handle.branchName());
+                var sync = worktreeManager.syncBranchFromRemote(worktree, remote.name(), branchName);
                 if (!sync.synced()) {
-                    throw new IllegalStateException("Could not synchronize the PR worktree for fixes: " + sync.message());
+                    var adopted = worktreeManager.adoptRemoteBranch(worktree, remote.name(), branchName);
+                    if (!adopted.synced()) {
+                        throw new IllegalStateException("Could not synchronize the PR worktree for fixes: "
+                                + adopted.message());
+                    }
                 }
-                if (!head.equals(sync.headSha())) {
+                if (!head.equals(worktreeManager.currentHeadSha(worktree))) {
                     return; // Review the newer remote head before making changes.
                 }
             }
+            String fingerprint = actionableFingerprint(pending, snapshot);
             String prompt = buildPrWorkerPrompt(node) + """
 
                     Revisit your existing PR at the head below. Address all outstanding findings.
@@ -1330,7 +1602,10 @@ public final class OrchestratorEngine {
             }
             String revisedHead = commitAndPush();
             crossReviewedHead = null;
-            persistProgress("Review round " + round + " revised",
+            lastActionableFingerprint = fingerprint;
+            completedReviewFixRounds++;
+            reportedRound = completedReviewFixRounds;
+            persistProgress("Review round " + completedReviewFixRounds + " revised",
                     "Author " + author + " pushed fixes to " + revisedHead + ".");
             Map<String, PrFeedbackItem> byId = new LinkedHashMap<>();
             pending.forEach(item -> byId.put(item.id(), item));
@@ -1353,9 +1628,9 @@ public final class OrchestratorEngine {
                     "steam(" + node.id() + "): " + node.title())) {
                 throw new IllegalStateException("The Worker produced no changes to publish as a PR.");
             }
-            var push = worktreeManager.pushBranch(worktree, remote.name(), handle.branchName());
+            var push = worktreeManager.pushBranch(worktree, remote.name(), branchName);
             if (!push.pushed()) {
-                throw new IllegalStateException("Could not push PR branch " + handle.branchName() + ": " + push.message());
+                throw new IllegalStateException("Could not push PR branch " + branchName + ": " + push.message());
             }
             if (pr != null) {
                 pr = new PullRequestInfo(pr.number(), pr.url(), pr.headBranch(), pr.baseBranch(), push.headSha(),
@@ -1379,18 +1654,11 @@ public final class OrchestratorEngine {
         }
 
         private void persistProgress(String status, String detail) {
-            int rounds = Math.max(round, progressStore.load(node.id())
-                    .map(PrProgressStore.Progress::completedReviewFixRounds).orElse(0));
-            if ("PR published".equals(status) || status.startsWith("Review round")) {
-                rounds = Math.max(rounds, round);
-            }
-            if (status.startsWith("Review round") || status.contains("revised") || status.contains("Merged")) {
-                rounds = Math.max(1, round);
-            }
             var progress = new PrProgressStore.Progress(
                     node.id(), opts.issueNumber(), pr == null ? null : pr.number(),
-                    pr == null ? null : pr.url(), handle.branchName(),
-                    pr == null ? null : pr.headSha(), rounds, status, detail, Instant.now().toString());
+                    pr == null ? null : pr.url(), branchName,
+                    pr == null ? null : pr.headSha(), completedReviewFixRounds, status, detail,
+                    Instant.now().toString(), author, lastActionableFingerprint);
             progressStore.save(progress);
             if (opts.issueNumber() != null) {
                 prClient.commentOnIssue(repo, opts.issueNumber(),
@@ -1400,11 +1668,46 @@ public final class OrchestratorEngine {
         }
 
         private TaskExecutionRecord record(boolean merged, String reason) {
-            String detail = merged ? reason : reason + " Worktree and branch preserved (" + handle.branchName() + ").";
+            String detail = merged ? reason : reason + " Worktree and branch preserved (" + branchName + ").";
+            CoordinatorDecision recordedDecision = decision;
+            if (pending && recordedDecision == CoordinatorDecision.PENDING) {
+                detail = reason + " Resumable pending status. Worktree and branch preserved (" + branchName + ").";
+            }
+            int rounds = Math.max(reportedRound, completedReviewFixRounds);
+            if (rounds <= 0 && (merged || approved)) {
+                rounds = 1;
+            }
             return new TaskExecutionRecord(node.id(), node.title(), author, reviewer, approved, merged,
-                    Math.min(round, Math.max(1, opts.maxReviewRounds())), List.copyOf(trail), detail,
+                    rounds, List.copyOf(trail), detail,
                     pr == null ? null : pr.number(), pr == null ? null : pr.url(), pr == null ? null : pr.headSha(),
-                    coordinator, decision);
+                    coordinator, recordedDecision);
+        }
+
+        private String actionableFingerprint(List<PrFeedbackItem> pending, PullRequestFeedback snapshot) {
+            List<String> parts = pending.stream()
+                    .map(item -> {
+                        FindingDisposition disposition = snapshot.dispositions().get(item.id());
+                        DispositionRejection rejection = rejections.get(item.id());
+                        String rejectionReason = rejection != null
+                                && Objects.equals(rejection.disposition(), disposition)
+                                ? nullToEmpty(rejection.reason()) : "";
+                        return nullToEmpty(item.id()) + "|"
+                                + (item.priority() == null ? "" : item.priority().name()) + "|"
+                                + nullToEmpty(item.body()) + "|"
+                                + nullToEmpty(item.path()) + "|"
+                                + (item.line() == null ? "" : item.line().toString()) + "|"
+                                + (disposition == null || disposition.status() == null
+                                ? "" : disposition.status().name()) + "|"
+                                + nullToEmpty(disposition == null ? null : disposition.reason()) + "|"
+                                + rejectionReason;
+                    })
+                    .sorted()
+                    .toList();
+            return nullToEmpty(snapshot.pr().headSha()) + "#" + String.join("\n", parts);
+        }
+
+        private static String nullToEmpty(String value) {
+            return value == null ? "" : value;
         }
     }
 

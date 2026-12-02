@@ -79,6 +79,17 @@ class PrWorkflowOrchestratorTest {
                         exit 3
                     fi
                     cat "$state/coordinator.json" ;;
+                'You are the Steam Coordinator taking over'*)
+                    printf '%s\n' "$prompt" >> "$state/$agent.coordinator-repair.log"
+                    if [ -f "$state/coord-repair-edit" ]; then
+                        target=$(ls *.txt 2>/dev/null | head -n 1)
+                        if [ -n "$target" ]; then
+                            echo 'coordinator-repair' >> "$target"
+                        else
+                            echo 'coordinator-repair' > alpha.txt
+                        fi
+                    fi
+                    echo 'coordinator repaired the branch' ;;
                 'You are the impartial Judge'*)
                     echo '{"winner":"alpha","rationale":"Selected alpha"}' ;;
                 'You are an implementation agent'*)
@@ -495,10 +506,100 @@ class PrWorkflowOrchestratorTest {
         assertThat(git(repo, "worktree", "list").lines()).hasSize(1);
     }
 
+    @Test
+    void repeatedFindingsAtTheSameHeadReturnResumablePendingWithoutAnotherRepair() {
+        github.seed = List.of(finding("stuck", SourceType.CODEX, FindingPriority.P2));
+        write(temp.resolve("edit-on-fix"), "");
+        write(temp.resolve("fix.json"), """
+                {"dispositions":[{"findingId":"stuck","status":"FIXED"}]}
+                """);
+        String[] frozenHead = {null};
+        github.afterDisposition = ignored -> {
+            var pr = github.prs.get(1);
+            pr.dispositions.clear();
+            // Rewind to the pre-revise head that was fingerprinted so the next pass sees a duplicate.
+            if (frozenHead[0] == null) {
+                frozenHead[0] = git(remote, "rev-parse", pr.request.headBranch() + "^");
+            }
+            git(remote, "update-ref", "refs/heads/" + pr.request.headBranch(), frozenHead[0]);
+        };
+
+        var first = run(options(Set.of("alpha", "beta"), 4, true, false, 16), task("alpha", "alpha"));
+        assertThat(first.allSucceeded()).isFalse();
+        assertThat(first.taskRecords().getFirst().coordinatorDecision()).isEqualTo(CoordinatorDecision.PENDING);
+        assertThat(first.finalAnswer()).contains("Duplicate actionable findings", "Resumable pending");
+        assertThat(first.taskRecords().getFirst().reviewRounds()).isEqualTo(1);
+        int fixPrompts = log("alpha.code").split("OUTSTANDING PR FEEDBACK:", -1).length - 1;
+        assertThat(fixPrompts).isEqualTo(1);
+        assertThat(github.mergeHeads).isEmpty();
+    }
+
+    @Test
+    void reconstructedRunWithSameIssueResumesExistingPrWithoutRegeneratingInitialWork() {
+        github.checksPassed = false;
+
+        var first = run(options(Set.of("alpha", "beta"), 3, true, false, 16), task("alpha", "alpha"));
+        assertThat(first.allSucceeded()).isFalse();
+        assertThat(first.taskRecords().getFirst().coordinatorDecision()).isEqualTo(CoordinatorDecision.PENDING);
+        assertThat(first.finalAnswer()).containsIgnoringCase("waiting").contains("Resumable pending");
+        assertThat(github.prs).hasSize(1);
+        assertThat(github.mergeHeads).isEmpty();
+        String branch = github.prs.get(1).request.headBranch();
+        String head = github.prs.get(1).info().headSha();
+        assertThat(log("alpha.code")).contains("TASK ID: alpha");
+        assertThat(log("alpha.code")).doesNotContain("OUTSTANDING PR FEEDBACK");
+
+        github.checksPassed = true;
+        var second = run(options(Set.of("alpha", "beta"), 3, true, false, 16), task("alpha", "alpha"));
+        assertThat(second.allSucceeded()).as(second.finalAnswer()).isTrue();
+        assertThat(second.taskRecords().getFirst().prNumber()).isEqualTo(1);
+        assertThat(github.prs).hasSize(1);
+        assertThat(github.prs.get(1).request.headBranch()).isEqualTo(branch);
+        assertThat(github.prs.get(1).info().headSha()).isEqualTo(head);
+        String resumedCode = log("alpha.code");
+        int initialPrompts = resumedCode.split("(?m)^TASK ID: alpha$", -1).length - 1;
+        assertThat(initialPrompts).isEqualTo(1);
+        assertThat(resumedCode).doesNotContain("OUTSTANDING PR FEEDBACK");
+        assertThat(github.events).contains("merge:1");
+    }
+
+    @Test
+    void tenthFreshRoundRunsTangibleCoordinatorRepairCommitThenEscalatesWhenStillBlocked() {
+        github.seed = List.of(finding("stuck", SourceType.INLINE_THREAD, FindingPriority.P1));
+        write(temp.resolve("edit-on-fix"), "");
+        write(temp.resolve("coord-repair-edit"), "");
+        write(temp.resolve("fix.json"), """
+                {"dispositions":[{"findingId":"stuck","status":"FIXED"}]}
+                """);
+        github.afterDisposition = ignored -> github.clearDispositions(1);
+
+        var outcome = run(options(Set.of("alpha", "beta"), 10, true, false, 16), task("alpha", "alpha"));
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        var record = outcome.taskRecords().getFirst();
+        assertThat(record.reviewRounds()).isGreaterThanOrEqualTo(10);
+        assertThat(record.coordinatorDecision()).isEqualTo(CoordinatorDecision.BLOCKED);
+        assertThat(outcome.finalAnswer()).contains("Escalated", "operational notification");
+        assertThat(log("primary.coordinator-repair")).contains("COORDINATOR TAKEOVER REPAIR", "stuck");
+        String branch = github.prs.get(1).request.headBranch();
+        assertThat(git(remote, "log", "--oneline", branch)).contains("coordinator repair after review limit");
+        assertThat(git(remote, "show", branch + ":alpha.txt")).contains("coordinator-repair");
+        assertThat(github.mergeHeads).isEmpty();
+        var progress = new io.speedle.steam.pr.PrProgressStore(repo)
+                .load(16, 1, branch)
+                .orElseThrow();
+        assertThat(progress.status()).isEqualTo(io.speedle.steam.pr.PrProgressStore.STATUS_ESCALATED);
+        assertThat(progress.completedReviewFixRounds()).isGreaterThanOrEqualTo(10);
+    }
+
     private OrchestrationOptions options(Set<String> workers, int rounds, boolean review, boolean local) {
+        return options(workers, rounds, review, local, local ? null : 16);
+    }
+
+    private OrchestrationOptions options(Set<String> workers, int rounds, boolean review, boolean local, Integer issue) {
         return new OrchestrationOptions(Set.of(), null, review, true, false,
                 2, rounds, 2, true, Duration.ofSeconds(10), "primary", workers, List.of("backup"),
-                Map.of(), Map.of(), local, local ? null : 16);
+                Map.of(), Map.of(), local, issue);
     }
 
     private static TaskNode task(String id, String worker, String... dependencies) {
@@ -603,6 +704,11 @@ class PrWorkflowOrchestratorTest {
         private Consumer<ReviewPost> afterReview = ignored -> {};
         private Consumer<DispositionPost> afterDisposition = ignored -> {};
         private boolean changeHeadAtMerge;
+        private boolean checksPassed = true;
+
+        private void clearDispositions(int number) {
+            prs.get(number).dispositions.clear();
+        }
 
         @Override
         public PrAvailability checkAvailability(Path root) {
@@ -715,7 +821,8 @@ class PrWorkflowOrchestratorTest {
             private PullRequestInfo info() {
                 String head = git(remote, "rev-parse", request.headBranch());
                 return new PullRequestInfo(number, "https://github.example/steam/test/pull/" + number,
-                        request.headBranch(), request.baseBranch(), head, "OPEN", true, "green");
+                        request.headBranch(), request.baseBranch(), head, "OPEN", checksPassed,
+                        checksPassed ? "green" : "pending");
             }
         }
     }

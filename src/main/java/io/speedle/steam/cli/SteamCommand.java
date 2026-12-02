@@ -253,9 +253,8 @@ public final class SteamCommand implements Callable<Integer> {
         Integer maxParallel;
 
         @Option(names = {"--max-rounds"},
-                defaultValue = "10",
-                description = "交叉审查/PR 返工最大轮次（默认 ${DEFAULT-VALUE}）")
-        int maxRounds = 10;
+                description = "交叉审查/PR 返工最大轮次（本地默认 2；--issue PR 模式默认 10）")
+        Integer maxRounds;
 
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
@@ -314,6 +313,11 @@ public final class SteamCommand implements Callable<Integer> {
             );
         }
 
+        int resolvedMaxRounds() {
+            return OrchestratorEngine.OrchestrationOptions.resolveMaxReviewRounds(
+                    maxRounds, localMerge, issueNumber);
+        }
+
         OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
             TeamConfig team = normalizedTeam(registry);
             return new OrchestratorEngine.OrchestrationOptions(
@@ -323,7 +327,7 @@ public final class SteamCommand implements Callable<Integer> {
                     !noWorktree,
                     direct,
                     Math.max(1, team.maxParallelWorkers()),
-                    Math.max(1, maxRounds),
+                    resolvedMaxRounds(),
                     Math.max(2, raceTop),
                     applyWinner,
                     Duration.ofSeconds(Math.max(5L, timeoutSeconds)),
@@ -381,7 +385,7 @@ public final class SteamCommand implements Callable<Integer> {
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
                     common.normalizedTeam(registry),
-                    Math.max(1, common.maxRounds),
+                    common.resolvedMaxRounds(),
                     common.localMerge,
                     common.issueNumber
             );
@@ -746,7 +750,7 @@ public final class SteamCommand implements Callable<Integer> {
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
                     common.normalizedTeam(registry),
-                    Math.max(1, common.maxRounds),
+                    common.resolvedMaxRounds(),
                     common.localMerge,
                     common.issueNumber
             );

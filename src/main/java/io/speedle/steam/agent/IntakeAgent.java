@@ -333,11 +333,15 @@ public final class IntakeAgent {
         String action = actionNode.textValue().strip().toUpperCase(Locale.ROOT);
         JsonNode goal = output.path("planGoal");
         boolean goalAbsent = goal.isMissingNode() || goal.isNull() || (goal.isTextual() && goal.textValue().isBlank());
+        String safeReply = TerminalText.sanitize(reply.textValue());
         if ("PLAN".equals(action) && goal.isTextual() && !goal.textValue().isBlank()) {
-            return new CoordinatorTurn(Action.PLAN, reply.textValue(), goal.textValue().strip(), AGENT_ID, true);
+            if (TerminalText.containsUnsafe(goal.textValue())) {
+                return null;
+            }
+            return new CoordinatorTurn(Action.PLAN, safeReply, goal.textValue().strip(), AGENT_ID, true);
         }
         if ("CHAT".equals(action) && goalAbsent) {
-            return new CoordinatorTurn(Action.CHAT, reply.textValue(), null, AGENT_ID, true);
+            return new CoordinatorTurn(Action.CHAT, safeReply, null, AGENT_ID, true);
         }
         return null;
     }

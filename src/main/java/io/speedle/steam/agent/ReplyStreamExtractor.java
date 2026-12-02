@@ -215,7 +215,7 @@ final class ReplyStreamExtractor {
         if (Character.isHighSurrogate(c)) {
             pendingHigh = c;
         } else if (!Character.isLowSurrogate(c)) {
-            out.append(c);
+            out.append(TerminalText.render(c));
         }
     }
 }

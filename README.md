@@ -80,6 +80,12 @@ source <(steam completion)
 
 可在 `~/.config/steam/agents.json` 或项目 `.steam/agents.json` 注册本地 CLI，或覆盖内置参数。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。
 
+## Pull request 审查
+
+ReviewBot 自动审查来自本仓库的非草稿 PR；Codex 已配置为在每次推送时自动审查所有 PR。支持的触发方式和审查边界见[自动审查配置与命令](.github/REVIEWBOT.md)。
+
+GitHub issue 与 PR 沟通统一使用英语。
+
 ## License
 
 [Apache License, Version 2.0](LICENSE).

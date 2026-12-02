@@ -185,6 +185,91 @@ class ConsoleUiTest {
         assertThat(output()).isEqualTo(closed);
     }
 
+    @Test
+    void narrowingTheTerminalErasesRowsThatNowWrap() {
+        var cols = new java.util.concurrent.atomic.AtomicInteger(80);
+        ConsoleUi ui = new ConsoleUi(err, false, false, false, 60_000L, cols::get, () -> 40, 1);
+        try (var a = ui.startProgress("a".repeat(200), "one");
+             var b = ui.startProgress("b".repeat(200), "two")) {
+            int before = output().length();
+            cols.set(40);
+            a.update("working");
+            String added = output().substring(before);
+            // Each 79-column row now wraps onto two physical lines: 4 lines, cursor on the last.
+            assertThat(added).startsWith("\u001B[3A\r\u001B[J");
+            // Rows are repainted to the new width.
+            for (String row : lastBlock()) {
+                assertThat(new AttributedString(row).columnLength()).isLessThanOrEqualTo(39);
+            }
+            before = output().length();
+            b.update("again");
+            // Repainted rows now fit one line each.
+            assertThat(output().substring(before)).startsWith("\u001B[1A\r\u001B[J");
+        }
+    }
+
+    @Test
+    void wideningTheTerminalDoesNotOverErase() {
+        var cols = new java.util.concurrent.atomic.AtomicInteger(40);
+        ConsoleUi ui = new ConsoleUi(err, false, false, false, 60_000L, cols::get, () -> 40, 1);
+        try (var a = ui.startProgress("a", "one"); var b = ui.startProgress("b", "two")) {
+            cols.set(120);
+            int before = output().length();
+            a.update("working");
+            assertThat(output().substring(before)).startsWith("\u001B[1A\r\u001B[J");
+        }
+    }
+
+    @Test
+    void shrinkingTheHeightBoundsErasureToTheScreenAndRepagesWorkers() {
+        var rows = new java.util.concurrent.atomic.AtomicInteger(40);
+        ConsoleUi ui = new ConsoleUi(err, false, false, false, 60_000L, () -> 80, rows::get, 1);
+        var handles = new ConsoleUi.ProgressHandle[12];
+        try {
+            for (int i = 0; i < handles.length; i++) handles[i] = ui.startProgress("w" + i, "job");
+            assertThat(lastBlock()).hasSize(12);
+            rows.set(6);
+            int before = output().length();
+            handles[0].update("working");
+            String added = output().substring(before);
+            // 12 painted rows cannot be reached past the 6-row screen: move up at most 5 lines.
+            assertThat(added).startsWith("\u001B[5A\r\u001B[J");
+            assertThat(lastBlock()).hasSize(5);
+            before = output().length();
+            handles[0].update("more");
+            // The repainted block (4 workers + summary) is erased exactly.
+            assertThat(output().substring(before)).startsWith("\u001B[4A\r\u001B[J");
+        } finally {
+            for (var h : handles) if (h != null) h.close();
+        }
+    }
+
+    @Test
+    void terminalSizeRefreshIsThrottledAndKeepsLastKnownSizeOnFailure() {
+        var now = new java.util.concurrent.atomic.AtomicLong(0);
+        var queries = new java.util.concurrent.atomic.AtomicInteger();
+        var answer = new java.util.concurrent.atomic.AtomicReference<int[]>(new int[] {30, 100});
+        var size = new ConsoleUi.TerminalSize(120, 50, () -> {
+            queries.incrementAndGet();
+            return answer.get();
+        }, now::get);
+        size.refresh();
+        size.refresh();
+        assertThat(queries).hasValue(0);
+        assertThat(size.columns).isEqualTo(120);
+        now.set(ConsoleUi.TerminalSize.REFRESH_NANOS);
+        size.refresh();
+        size.refresh();
+        assertThat(queries).hasValue(1);
+        assertThat(size.columns).isEqualTo(100);
+        assertThat(size.rows).isEqualTo(30);
+        answer.set(null);
+        now.addAndGet(ConsoleUi.TerminalSize.REFRESH_NANOS);
+        size.refresh();
+        assertThat(queries).hasValue(2);
+        assertThat(size.columns).isEqualTo(100);
+    }
+
     private String output() {
         return bytes.toString(StandardCharsets.UTF_8);
     }

@@ -10,6 +10,8 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.jline.utils.WCWidth;
 
@@ -65,13 +67,15 @@ public final class ConsoleUi {
     private final boolean verbose;
     private final boolean interactive;
     private final long intervalMs;
-    private final IntSupplier columns;
-    private final IntSupplier rows;
+    private final IntSupplier termColumns;
+    private final IntSupplier termRows;
+    private final Runnable refreshSize;
     private final long pageTicks;
     // This UI's monitor protects the handles, timer registration, and all stderr writes.
     private final LinkedHashSet<ActiveProgress> active = new LinkedHashSet<>();
     private ScheduledFuture<?> ticker;
-    private int paintedRows;
+    // Display width of each logical row of the last painted block.
+    private int[] paintedWidths = new int[0];
     private long ticks;
 
     public ConsoleUi(PrintStream err, boolean color, boolean quiet, boolean verbose) {
@@ -91,11 +95,13 @@ public final class ConsoleUi {
         this.intervalMs = interactive ? spinnerIntervalMs : heartbeatIntervalMs;
         if (interactive && err == System.err) {
             TerminalSize size = TerminalSize.SHARED;
-            this.columns = () -> Math.min(MAX_COLUMNS, size.columns - 1);
-            this.rows = () -> size.rows;
+            this.termColumns = () -> size.columns;
+            this.termRows = () -> size.rows;
+            this.refreshSize = size::refresh;
         } else {
-            this.columns = () -> MAX_COLUMNS;
-            this.rows = () -> Integer.MAX_VALUE;
+            this.termColumns = () -> MAX_COLUMNS + 1;
+            this.termRows = () -> Integer.MAX_VALUE;
+            this.refreshSize = () -> {};
         }
         this.pageTicks = Math.max(1L, PAGE_MILLIS / this.intervalMs);
     }
@@ -103,15 +109,26 @@ public final class ConsoleUi {
     /** Test hook with fixed terminal dimensions and a custom number of ticks per overflow page. */
     ConsoleUi(PrintStream err, boolean color, boolean quiet, boolean verbose, long spinnerIntervalMs,
               int columns, int rows, long pageTicks) {
+        this(err, color, quiet, verbose, spinnerIntervalMs, () -> columns + 1, () -> rows, pageTicks);
+    }
+
+    /** Test hook whose terminal size is read live, so tests can simulate resizes. */
+    ConsoleUi(PrintStream err, boolean color, boolean quiet, boolean verbose, long spinnerIntervalMs,
+              IntSupplier termColumns, IntSupplier termRows, long pageTicks) {
         this.err = err;
         this.color = color;
         this.quiet = quiet;
         this.verbose = verbose;
         this.interactive = true;
         this.intervalMs = spinnerIntervalMs;
-        this.columns = () -> columns;
-        this.rows = () -> rows;
+        this.termColumns = termColumns;
+        this.termRows = termRows;
+        this.refreshSize = () -> {};
         this.pageTicks = Math.max(1L, pageTicks);
+    }
+
+    private int paintColumns() {
+        return Math.min(MAX_COLUMNS, Math.max(1, termColumns.getAsInt() - 1));
     }
 
     public static ConsoleUi defaults(boolean quiet, boolean verbose) {
@@ -195,6 +212,7 @@ public final class ConsoleUi {
     private synchronized void tick() {
         if (active.isEmpty()) return;
         if (interactive) {
+            refreshSize.run();
             for (ActiveProgress p : active) p.frame = (p.frame + 1) % FRAMES.length();
             ticks++;
             repaint();
@@ -202,7 +220,7 @@ public final class ConsoleUi {
             long now = System.nanoTime();
             StringBuilder out = new StringBuilder();
             for (ActiveProgress p : active) {
-                out.append(fit("… 仍在执行中 " + describe(p, now), columns.getAsInt())).append(System.lineSeparator());
+                out.append(fit("… 仍在执行中 " + describe(p, now), paintColumns())).append(System.lineSeparator());
             }
             err.print(out);
             err.flush();
@@ -216,21 +234,27 @@ public final class ConsoleUi {
 
     /** Returns the sequence that blanks the painted rows and leaves the cursor at the block's top. */
     private String eraseBlock() {
-        int rows = paintedRows;
-        paintedRows = 0;
-        if (rows == 0) return "";
-        if (rows == 1) return CLEAR;
-        return "\u001B[" + (rows - 1) + "A" + CLEAR_BELOW;
+        int[] widths = paintedWidths;
+        paintedWidths = new int[0];
+        if (widths.length == 0) return "";
+        // Rows painted before a narrowing resize reflow onto several physical lines.
+        int cols = Math.max(1, termColumns.getAsInt());
+        long physical = 0;
+        for (int w : widths) physical += Math.max(1, (w + cols - 1) / cols);
+        // After a height shrink the block may exceed the screen; never move above the top row.
+        int up = (int) Math.min(physical - 1, Math.max(0, termRows.getAsInt() - 1L));
+        if (up == 0) return physical > 1 ? CLEAR_BELOW : CLEAR;
+        return "\u001B[" + up + "A" + CLEAR_BELOW;
     }
 
     /** Draws one row per active handle without a trailing newline so the cursor rests on the last row. */
     private String renderBlock() {
         if (active.isEmpty()) return "";
         long now = System.nanoTime();
-        int cols = columns.getAsInt();
+        int cols = paintColumns();
         int total = active.size();
         // Keep the block shorter than the screen so cursor-up erasing never reaches scrollback.
-        int limit = Math.max(1, rows.getAsInt() - 1);
+        int limit = Math.max(1, termRows.getAsInt() - 1);
         int start = 0;
         int end = total;
         boolean summary = false;
@@ -242,21 +266,33 @@ public final class ConsoleUi {
             end = Math.min(total, start + perPage);
         }
         StringBuilder out = new StringBuilder();
-        int row = 0;
+        java.util.ArrayList<Integer> widths = new java.util.ArrayList<>();
         int index = 0;
         for (ActiveProgress p : active) {
             if (index >= end) break;
             if (index++ < start) continue;
-            if (row > 0) out.append('\n');
-            out.append(formatRow(FRAMES.charAt(p.frame), p.badge, p.message, p.elapsed(now), p.preview, cols));
-            row++;
+            if (!widths.isEmpty()) out.append('\n');
+            String row = formatRow(FRAMES.charAt(p.frame), p.badge, p.message, p.elapsed(now), p.preview, cols);
+            out.append(row);
+            widths.add(displayWidth(row));
         }
         if (summary) {
-            out.append('\n').append(fit("… 显示 " + (start + 1) + "-" + end + " / 共 " + total + " 项执行中", cols));
-            row++;
+            String row = fit("… 显示 " + (start + 1) + "-" + end + " / 共 " + total + " 项执行中", cols);
+            out.append('\n').append(row);
+            widths.add(displayWidth(row));
         }
-        paintedRows = row;
+        paintedWidths = widths.stream().mapToInt(Integer::intValue).toArray();
         return out.toString();
+    }
+
+    private static int displayWidth(String text) {
+        int width = 0;
+        for (int i = 0; i < text.length();) {
+            int cp = text.codePointAt(i);
+            width += Math.max(0, WCWidth.wcwidth(cp));
+            i += Character.charCount(cp);
+        }
+        return width;
     }
 
     private static String describe(ActiveProgress p, long now) {
@@ -330,17 +366,41 @@ public final class ConsoleUi {
     }
 
     /**
-     * Terminal dimensions cached for the process. The size comes from COLUMNS/LINES hints, then
-     * at most one bounded {@code stty size} query. It never owns the terminal or installs signal
-     * handlers, so painting never queries anything.
+     * Terminal dimensions shared by the process. The initial size comes from COLUMNS/LINES hints,
+     * then at most one bounded {@code stty size} query. {@link #refresh()} re-queries at most once
+     * per {@link #REFRESH_NANOS} so resizes are noticed without spawning a process per frame. It
+     * never owns the terminal or installs signal handlers.
      */
-    private static final class TerminalSize {
+    static final class TerminalSize {
+        static final long REFRESH_NANOS = TimeUnit.SECONDS.toNanos(1);
         private static final TerminalSize SHARED = detect();
+        private final Supplier<int[]> source;
+        private final LongSupplier nanos;
+        private long lastQuery;
         volatile int columns = MAX_COLUMNS + 1;
         volatile int rows = DEFAULT_ROWS;
 
+        TerminalSize(int columns, int rows, Supplier<int[]> source, LongSupplier nanos) {
+            this.source = source;
+            this.nanos = nanos;
+            if (columns > 0) this.columns = columns;
+            if (rows > 0) this.rows = rows;
+            this.lastQuery = nanos.getAsLong();
+        }
+
+        /** Re-reads {rows, cols} from the source unless queried within the refresh interval. */
+        synchronized void refresh() {
+            long now = nanos.getAsLong();
+            if (now - lastQuery < REFRESH_NANOS) return;
+            lastQuery = now;
+            int[] size = source.get();
+            if (size != null && size.length == 2 && size[0] > 1 && size[1] > 1) {
+                rows = size[0];
+                columns = size[1];
+            }
+        }
+
         private static TerminalSize detect() {
-            TerminalSize size = new TerminalSize();
             int cols = parseSize(System.getenv("COLUMNS"));
             int lines = parseSize(System.getenv("LINES"));
             if (cols <= 0 || lines <= 0) {
@@ -350,9 +410,7 @@ public final class ConsoleUi {
                     if (lines <= 0) lines = queried[0];
                 }
             }
-            if (cols > 0) size.columns = cols;
-            if (lines > 0) size.rows = lines;
-            return size;
+            return new TerminalSize(cols, lines, ConsoleUi::querySttySize, System::nanoTime);
         }
     }
 

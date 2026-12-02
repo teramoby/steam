@@ -9,6 +9,7 @@ The canonical website is https://steam.speedle.io/. The alias https://team.speed
 - [English overview](https://steam.speedle.io/): What Steam does, how agents collaborate, current features and source-build instructions.
 - [中文介绍](https://steam.speedle.io/zh/): Speedle Steam 是开源的多 coding agent 协同编排工具，将本机已有的编码智能体组织成虚拟团队。当前为 Beta。
 - [Source and README](https://github.com/teramoby/steam): CLI commands, configuration, prerequisites and implementation details.
+- [English README](https://github.com/teramoby/steam/blob/main/README.en.md): The complete English project guide and command examples.
 - [Contribution and custom CLI guide](https://github.com/teramoby/steam/blob/main/CONTRIBUTING.md): How to build Steam and register a coding-agent CLI.
 - [Apache License 2.0](https://github.com/teramoby/steam/blob/main/LICENSE): The project's source-code license.
 

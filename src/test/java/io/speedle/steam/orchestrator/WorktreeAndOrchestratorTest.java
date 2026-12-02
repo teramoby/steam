@@ -1,0 +1,299 @@
+package io.speedle.steam.orchestrator;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.speedle.steam.agent.AgentRegistry;
+import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.RaceOutcome;
+import io.speedle.steam.model.TaskPhase;
+import io.speedle.steam.util.ConsoleUi;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class WorktreeAndOrchestratorTest {
+
+    private static final Set<PosixFilePermission> EXECUTABLE =
+            PosixFilePermissions.fromString("rwxr-xr-x");
+
+    private static final String ORCHESTRATOR_CLI = """
+            #!/bin/sh
+            prompt=$(/bin/cat)
+            if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+              printf '%s\\n' '{"mode":"EXECUTE","summary":"Split into two disjoint modules","directResponse":null,"tasks":[{"id":"t1","title":"Write module A","description":"Create module_a.txt in the worktree.","acceptance":"module_a.txt exists with the requested body.","dependsOn":[],"targetFiles":["module_a.txt"],"preferredSpecialty":"modules"},{"id":"t2","title":"Write module B","description":"Create module_b.txt in the worktree.","acceptance":"module_b.txt exists with the requested body.","dependsOn":[],"targetFiles":["module_b.txt"],"preferredSpecialty":"modules"}]}'
+              exit 0
+            fi
+            if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+              if printf '%s' "$prompt" | /usr/bin/grep -q "module_a.txt"; then
+                if printf '%s' "$prompt" | /usr/bin/grep -q "HEADER"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                else
+                  printf '%s\\n' '{"decision":"REVISE","summary":"Add header","issues":["Missing header"]}'
+                fi
+              else
+                printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+              fi
+              exit 0
+            fi
+            if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+              if printf '%s' "$prompt" | /usr/bin/grep -q "module_a.txt"; then
+                if printf '%s' "$prompt" | /usr/bin/grep -q "Missing header"; then
+                  printf '%s\\n' 'HEADER' 'module-a' > module_a.txt
+                else
+                  printf '%s\\n' 'module-a' > module_a.txt
+                fi
+              fi
+              if printf '%s' "$prompt" | /usr/bin/grep -q "module_b.txt"; then
+                printf '%s\\n' 'module-b' > module_b.txt
+              fi
+              printf '%s\\n' 'implemented'
+              exit 0
+            fi
+            printf '%s\\n' 'ok'
+            exit 0
+            """;
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void runsDisjointTasksThroughReviseLoopAndMergesCleanly() throws Exception {
+        Path repo = tempDir.resolve("repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-cli"), ORCHESTRATOR_CLI);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-cli"), ORCHESTRATOR_CLI);
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96,
+                TaskPhase.CODE, 92,
+                TaskPhase.REVIEW, 80,
+                TaskPhase.JUDGE, 40
+        ));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 90,
+                TaskPhase.CODE, 88,
+                TaskPhase.REVIEW, 80,
+                TaskPhase.JUDGE, 40
+        ));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("run-cooldowns.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run(
+                "Implement disjoint module files",
+                List.of(),
+                options(2)
+        );
+
+        assertThat(outcome.mode()).isEqualTo("EXECUTE");
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(outcome.taskRecords()).hasSize(2);
+
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        OrchestratorEngine.TaskExecutionRecord t2 = record(outcome, "t2");
+        assertThat(t1.authorAgentId()).isEqualTo("alpha");
+        assertThat(t1.reviewerAgentId()).isEqualTo("beta");
+        assertThat(t1.approved()).isTrue();
+        assertThat(t1.merged()).isTrue();
+        assertThat(t1.reviewRounds()).isEqualTo(2);
+        assertThat(t1.summary()).isEqualTo("Looks great");
+
+        assertThat(t2.authorAgentId()).isEqualTo("beta");
+        assertThat(t2.reviewerAgentId()).isEqualTo("alpha");
+        assertThat(t2.approved()).isTrue();
+        assertThat(t2.merged()).isTrue();
+        assertThat(t2.reviewRounds()).isEqualTo(1);
+        assertThat(List.of(t2.authorAgentId(), t2.reviewerAgentId())).doesNotHaveDuplicates();
+
+        assertThat(repo.resolve("module_a.txt")).content(StandardCharsets.UTF_8).isEqualTo("HEADER\nmodule-a\n");
+        assertThat(repo.resolve("module_b.txt")).content(StandardCharsets.UTF_8).isEqualTo("module-b\n");
+        assertThat(git(repo, "ls-files")).contains("module_a.txt", "module_b.txt");
+        assertCleanRepo(repo);
+    }
+
+    @Test
+    void raceMergesJudgeSelectedWinnerAndLeavesCleanStatus() throws Exception {
+        Path repo = tempDir.resolve("race-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-cli"), raceScript("alpha"));
+        Path betaBin = writeExecutable(tempDir.resolve("beta-cli"), raceScript("beta"));
+        Path judgeBin = writeExecutable(tempDir.resolve("judge-cli"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                printf '%s\\n' '{"winner":"beta","rationale":"Cleaner implementation","scores":{"alpha":82,"beta":95}}'
+                exit 0
+                """);
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.CODE, 96,
+                TaskPhase.JUDGE, 40
+        ));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.CODE, 90,
+                TaskPhase.JUDGE, 40
+        ));
+        AgentSpec judge = agent("judge", "vendor-c", judgeBin, Map.of(
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 95
+        ));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("race-cooldowns.json"), alpha, beta, judge);
+        RaceOutcome outcome = engine.race("Implement a racing solution", options(2));
+
+        assertThat(outcome.winnerAgentId()).isEqualTo("beta");
+        assertThat(outcome.judgeAgentId()).isEqualTo("judge");
+        assertThat(outcome.rationale()).isEqualTo("Cleaner implementation");
+        assertThat(outcome.scores()).containsEntry("alpha", 82).containsEntry("beta", 95);
+        assertThat(outcome.appliedToWorkspace()).isTrue();
+        assertThat(outcome.candidates())
+                .extracting(RaceOutcome.CandidateResult::agentId)
+                .containsExactly("alpha", "beta");
+        assertThat(outcome.candidates()).allMatch(RaceOutcome.CandidateResult::succeeded);
+        assertThat(repo.resolve("solution.txt")).content(StandardCharsets.UTF_8).isEqualTo("beta-solution\n");
+        assertCleanRepo(repo);
+    }
+
+    private static String raceScript(String id) {
+        return """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "impartial Judge"; then
+                  printf '%s\\n' '{"winner":"beta","rationale":"Cleaner implementation","scores":{"alpha":82,"beta":95}}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'ID-solution' > solution.txt
+                  printf '%s\\n' 'coded'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("ID-solution", id + "-solution");
+    }
+
+    private static OrchestratorEngine engine(Path repo, Path cooldownFile, AgentSpec... specs) {
+        CooldownStore store = new CooldownStore(cooldownFile);
+        AgentRegistry registry = new AgentRegistry(store, List.of(specs), List.of(repo.getParent()));
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        return new OrchestratorEngine(repo, registry, store, ui);
+    }
+
+    private static OrchestratorEngine.OrchestrationOptions options(int raceCompetitors) {
+        return new OrchestratorEngine.OrchestrationOptions(
+                Set.of(),
+                null,
+                true,
+                true,
+                false,
+                3,
+                2,
+                raceCompetitors,
+                true,
+                Duration.ofSeconds(30)
+        );
+    }
+
+    private static AgentSpec agent(String id, String vendor, Path executable, Map<TaskPhase, Integer> strengths) {
+        return new AgentSpec(
+                id,
+                id,
+                vendor,
+                executable.toAbsolutePath().toString(),
+                List.of(),
+                List.of(),
+                List.of("--version"),
+                null,
+                null,
+                strengths,
+                List.of("modules"),
+                true
+        );
+    }
+
+    private static OrchestratorEngine.TaskExecutionRecord record(OrchestratorEngine.RunOutcome outcome, String id) {
+        return outcome.taskRecords().stream()
+                .filter(r -> id.equals(r.taskId()))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static void initRepo(Path repo) throws Exception {
+        git(repo, "init", "-b", "main");
+        git(repo, "config", "user.email", "steam@localhost");
+        git(repo, "config", "user.name", "steam");
+        git(repo, "config", "commit.gpgsign", "false");
+        git(repo, "config", "core.autocrlf", "false");
+        Path noHooks = repo.resolve("no-hooks");
+        Files.createDirectories(noHooks);
+        git(repo, "config", "core.hooksPath", noHooks.toAbsolutePath().toString());
+        Files.writeString(repo.resolve("README.md"), "init\n");
+        git(repo, "add", "README.md");
+        git(repo, "commit", "-m", "init");
+    }
+
+    private static void assertCleanRepo(Path repo) throws Exception {
+        assertThat(git(repo, "status", "--porcelain")).isBlank();
+        long worktrees = git(repo, "worktree", "list", "--porcelain").lines()
+                .filter(line -> line.startsWith("worktree "))
+                .count();
+        assertThat(worktrees).isEqualTo(1);
+        assertThat(git(repo, "branch", "--list", "steam/*")).isBlank();
+        Path leftovers = repo.resolve(".git/steam-worktrees");
+        if (Files.exists(leftovers)) {
+            try (var children = Files.list(leftovers)) {
+                assertThat(children.toList()).isEmpty();
+            }
+        }
+    }
+
+    private static Path writeExecutable(Path path, String script) throws Exception {
+        String body = script.stripIndent();
+        if (!body.endsWith("\n")) {
+            body = body + "\n";
+        }
+        Files.writeString(path, body);
+        Files.setPosixFilePermissions(path, EXECUTABLE);
+        return path;
+    }
+
+    private static String git(Path cwd, String... args) throws Exception {
+        List<String> command = new ArrayList<>();
+        command.add("git");
+        command.addAll(List.of(args));
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(cwd.toFile());
+        pb.environment().put("GIT_CONFIG_GLOBAL", "/dev/null");
+        pb.environment().put("GIT_CONFIG_SYSTEM", "/dev/null");
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        Process process = pb.start();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<String> outF = pool.submit(() -> new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            Future<String> errF = pool.submit(() -> new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+            if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                throw new IllegalStateException("git timed out: " + command);
+            }
+            String out = outF.get(5, TimeUnit.SECONDS);
+            String err = errF.get(5, TimeUnit.SECONDS);
+            if (process.exitValue() != 0) {
+                throw new IllegalStateException("git " + List.of(args) + " failed (" + process.exitValue() + "): " + err + out);
+            }
+            return out;
+        }
+    }
+}

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinks so `~/.local/bin/steam` finds `/Users/wcai/steam/target/steam.jar`
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+ROOT_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+JAR="$ROOT_DIR/target/steam.jar"
+
+find_java() {
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+    echo "${JAVA_HOME}/bin/java"
+    return
+  fi
+  for candidate in \
+    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin/java" \
+    "/opt/homebrew/opt/openjdk@21/bin/java" \
+    "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home/bin/java" \
+    "/opt/homebrew/opt/openjdk/bin/java" \
+    "/usr/local/opt/openjdk@21/bin/java" \
+    "/usr/local/opt/openjdk/bin/java"; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return
+    fi
+  done
+  if /usr/libexec/java_home >/dev/null 2>&1; then
+    echo "$(/usr/libexec/java_home)/bin/java"
+    return
+  fi
+  command -v java
+}
+
+JAVA_BIN="$(find_java)"
+if [ ! -f "$JAR" ]; then
+  echo "steam: jar not found at $JAR; building with Maven..." >&2
+  JAVA_HOME="$(cd -P "$(dirname "$JAVA_BIN")/.." && pwd)" /opt/homebrew/bin/mvn -q -f "$ROOT_DIR/pom.xml" -DskipTests package
+fi
+
+exec "$JAVA_BIN" --enable-native-access=ALL-UNNAMED -jar "$JAR" "$@"

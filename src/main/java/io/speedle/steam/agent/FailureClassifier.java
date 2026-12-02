@@ -1,0 +1,138 @@
+package io.speedle.steam.agent;
+
+import io.speedle.steam.model.FailureKind;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Classifies CLI subprocess outcomes into actionable failover / circuit-breaker categories,
+ * including parsing provider-reported quota reset windows (e.g. "Resets in 1h36m25s").
+ */
+public final class FailureClassifier {
+    private static final Pattern RESET_HMS_PATTERN = Pattern.compile(
+            "(?i)(?:resets?\\s+in|retry\\s+(?:after|in)|try\\s+again\\s+in)\\s*"
+                    + "(?:(\\d+)\\s*h(?:ours?)?)?\\s*"
+                    + "(?:(\\d+)\\s*m(?:in(?:ute)?s?)?)?\\s*"
+                    + "(?:(\\d+)\\s*s(?:ec(?:ond)?s?)?)?"
+    );
+    private static final Pattern STATUS_429_PATTERN = Pattern.compile(
+            "(?i)(?:\\b(?:http(?:/[0-9.]+)?|status|error[_\\s]*code|code)\\s*[:=]?\\s*429\\b"
+                    + "|\\b429\\s+too\\s+many\\s+requests\\b|resource_exhausted)"
+    );
+    private static final Pattern QUOTA_PATTERN = Pattern.compile(
+            "(?i)(?:individual\\s+quota\\s+reached|quota\\s+exceeded|quota\\s+exhausted"
+                    + "|insufficient[\\s_]+(?:balance|credits?|quota)|out\\s+of\\s+credits"
+                    + "|payment\\s+required|\\bstatus\\s*[:=]?\\s*402\\b|usage\\s+limit\\s+reached"
+                    + "|credit\\s+balance\\s+is\\s+too\\s+low)"
+    );
+    private static final Pattern AUTH_PATTERN = Pattern.compile(
+            "(?i)(?:\\b401\\s+unauthorized\\b|\\b403\\s+forbidden\\b|not\\s+logged\\s+in"
+                    + "|login\\s+required|please\\s+run\\s+.*login|authentication\\s+(?:failed|required)"
+                    + "|invalid[\\s_]+api[\\s_]+key|missing[\\s_]+api[\\s_]+key|session\\s+expired"
+                    + "|unable\\s+to\\s+authenticate|cursor_api_key)"
+    );
+    private static final Pattern MODEL_PATTERN = Pattern.compile(
+            "(?i)(?:model[\\s_]+not[\\s_]+found|invalidmodelerror|invalid\\s+model"
+                    + "|unknown\\s+model|model\\s+.*\\s+is\\s+not\\s+available|unsupported\\s+model)"
+    );
+
+    private FailureClassifier() {}
+
+    public record Classification(FailureKind kind, long cooldownSeconds, String reason) {}
+
+    public static Classification classify(int exitCode, String stdout, String stderr, boolean timedOut) {
+        if (timedOut || exitCode == 124) {
+            return new Classification(FailureKind.TIMEOUT, 0L, "subprocess timed out");
+        }
+        if (exitCode == 126 || exitCode == 127) {
+            return new Classification(FailureKind.UNAVAILABLE,
+                    FailureKind.UNAVAILABLE.defaultCooldownSeconds(),
+                    "executable unavailable (exit " + exitCode + ")");
+        }
+
+        String out = stdout == null ? "" : stdout;
+        String err = stderr == null ? "" : stderr;
+        String combined = (out + "\n" + err).trim();
+
+        // Even if a CLI exits 0, treat empty output + explicit error banner or top-level API error as failure
+        boolean suspiciousZeroExit = exitCode == 0
+                && (out.isBlank() || out.trim().startsWith("AGY_ERROR:") || out.trim().startsWith("Error:"));
+
+        if (exitCode != 0 || suspiciousZeroExit) {
+            long parsedReset = parseResetSeconds(combined);
+
+            if (QUOTA_PATTERN.matcher(combined).find()) {
+                long ttl = parsedReset > 0 ? parsedReset : FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds();
+                return new Classification(FailureKind.QUOTA_EXHAUSTED, ttl, summarize(combined, "quota exhausted"));
+            }
+            if (STATUS_429_PATTERN.matcher(combined).find()
+                    || combined.toLowerCase(Locale.ROOT).contains("rate limit")
+                    || combined.toLowerCase(Locale.ROOT).contains("too many requests")) {
+                FailureKind kind = parsedReset >= 600 ? FailureKind.QUOTA_EXHAUSTED : FailureKind.RATE_LIMITED;
+                long ttl = parsedReset > 0 ? parsedReset : kind.defaultCooldownSeconds();
+                return new Classification(kind, ttl, summarize(combined, "rate limited (429)"));
+            }
+            if (AUTH_PATTERN.matcher(combined).find()) {
+                return new Classification(FailureKind.AUTH_REQUIRED,
+                        FailureKind.AUTH_REQUIRED.defaultCooldownSeconds(),
+                        summarize(combined, "authentication required"));
+            }
+            if (MODEL_PATTERN.matcher(combined).find()) {
+                return new Classification(FailureKind.MODEL_UNAVAILABLE,
+                        FailureKind.MODEL_UNAVAILABLE.defaultCooldownSeconds(),
+                        summarize(combined, "model unavailable"));
+            }
+            if (exitCode != 0) {
+                return new Classification(FailureKind.EXECUTION_ERROR, 0L,
+                        summarize(combined, "process exited with code " + exitCode));
+            }
+            // Exit 0 with an explicit error banner is still a failure. Blank stdout is not:
+            // some CLIs succeed while only writing files.
+            String trimmedOut = out.trim();
+            if (trimmedOut.startsWith("AGY_ERROR:") || trimmedOut.startsWith("Error:")) {
+                return new Classification(FailureKind.EXECUTION_ERROR, 0L,
+                        summarize(combined, "process reported an error despite exit 0"));
+            }
+        }
+
+        return new Classification(FailureKind.NONE, 0L, "");
+    }
+
+    public static long parseResetSeconds(String text) {
+        if (text == null || text.isBlank()) {
+            return 0L;
+        }
+        Matcher m = RESET_HMS_PATTERN.matcher(text);
+        while (m.find()) {
+            String h = m.group(1);
+            String min = m.group(2);
+            String sec = m.group(3);
+            if (h == null && min == null && sec == null) {
+                continue;
+            }
+            long total = 0L;
+            if (h != null) total += Long.parseLong(h) * 3600L;
+            if (min != null) total += Long.parseLong(min) * 60L;
+            if (sec != null) total += Long.parseLong(sec);
+            if (total > 0L) {
+                return Math.clamp(total, 15L, 14400L);
+            }
+        }
+        return 0L;
+    }
+
+    private static String summarize(String text, String fallback) {
+        if (text == null || text.isBlank()) {
+            return fallback;
+        }
+        for (String line : text.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("[sandbox]") || trimmed.startsWith("[tool]")) {
+                continue;
+            }
+            return trimmed.length() > 160 ? trimmed.substring(0, 157) + "..." : trimmed;
+        }
+        return fallback;
+    }
+}

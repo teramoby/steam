@@ -1,0 +1,266 @@
+package io.speedle.steam.agent;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.speedle.steam.model.AgentHealth;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.CooldownEntry;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Discovers installed LLM CLIs across PATH and standard user/Homebrew locations,
+ * merges optional user agent configs, and probes versions concurrently via Virtual Threads.
+ */
+public final class AgentRegistry {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private final Map<String, AgentSpec> specsById;
+    private final CooldownStore cooldownStore;
+    private final List<Path> searchDirs;
+
+    public AgentRegistry(CooldownStore cooldownStore, Path workspaceDir) {
+        this(cooldownStore, loadMergedSpecs(workspaceDir), defaultSearchDirs());
+    }
+
+    public AgentRegistry(
+            CooldownStore cooldownStore,
+            List<AgentSpec> specs,
+            List<Path> searchDirs
+    ) {
+        this.cooldownStore = cooldownStore;
+        this.specsById = new LinkedHashMap<>();
+        for (AgentSpec spec : specs) {
+            this.specsById.put(spec.id(), spec);
+        }
+        this.searchDirs = List.copyOf(searchDirs);
+    }
+
+    public List<AgentSpec> allSpecs() {
+        return List.copyOf(specsById.values());
+    }
+
+    public Optional<AgentSpec> findSpec(String idOrAlias) {
+        if (idOrAlias == null || idOrAlias.isBlank()) {
+            return Optional.empty();
+        }
+        String normalized = idOrAlias.trim().toLowerCase();
+        if ("kiro-cli".equals(normalized)) {
+            normalized = "kiro";
+        } else if ("claude-code".equals(normalized)) {
+            normalized = "claude";
+        } else if ("cursor-cli".equals(normalized) || "cursor-agent".equals(normalized)) {
+            normalized = "cursor";
+        }
+        return Optional.ofNullable(specsById.get(normalized));
+    }
+
+    public Optional<Path> resolveExecutable(AgentSpec spec) {
+        String exe = spec.executable();
+        if (exe == null || exe.isBlank()) {
+            return Optional.empty();
+        }
+        Path candidate = Path.of(exe);
+        if (candidate.isAbsolute()) {
+            return isRunnable(candidate) ? Optional.of(candidate) : Optional.empty();
+        }
+        for (Path dir : searchDirs) {
+            Path resolved = dir.resolve(exe);
+            if (isRunnable(resolved)) {
+                return Optional.of(resolved);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Fast snapshot without invoking `--version` subprocesses (used during hot routing).
+     */
+    public List<AgentHealth> inspectFast() {
+        long now = Instant.now().getEpochSecond();
+        List<AgentHealth> out = new ArrayList<>();
+        for (AgentSpec spec : specsById.values()) {
+            Optional<Path> path = resolveExecutable(spec);
+            CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
+            out.add(new AgentHealth(
+                    spec,
+                    path.map(Path::toString).orElse(null),
+                    "",
+                    path.isPresent(),
+                    cd
+            ));
+        }
+        return out;
+    }
+
+    /**
+     * Full diagnostic snapshot probing `--version` concurrently across Virtual Threads.
+     */
+    public List<AgentHealth> inspectWithVersions() {
+        long now = Instant.now().getEpochSecond();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Callable<AgentHealth>> tasks = new ArrayList<>();
+            for (AgentSpec spec : specsById.values()) {
+                tasks.add(() -> {
+                    Optional<Path> path = resolveExecutable(spec);
+                    CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
+                    String version = path.map(p -> probeVersion(p, spec.versionArgs())).orElse("");
+                    return new AgentHealth(
+                            spec,
+                            path.map(Path::toString).orElse(null),
+                            version,
+                            path.isPresent(),
+                            cd
+                    );
+                });
+            }
+            List<Future<AgentHealth>> futures = executor.invokeAll(tasks);
+            List<AgentHealth> result = new ArrayList<>(futures.size());
+            for (Future<AgentHealth> f : futures) {
+                result.add(f.get());
+            }
+            return result;
+        } catch (Exception e) {
+            return inspectFast();
+        }
+    }
+
+    private static String probeVersion(Path binary, List<String> versionArgs) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(binary.toString());
+        cmd.addAll(versionArgs.isEmpty() ? List.of("--version") : versionArgs);
+        Process p = null;
+        ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            p = pb.start();
+            p.getOutputStream().close();
+            Process proc = p;
+            Future<String> outF = io.submit(() -> readFully(proc.getInputStream()));
+            boolean finished = proc.waitFor(4, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                proc.waitFor(1, TimeUnit.SECONDS);
+                return "installed (version probe timed out)";
+            }
+            String out = awaitQuiet(outF).trim();
+            for (String line : out.split("\\R")) {
+                String clean = line.trim();
+                if (!clean.isEmpty() && !clean.startsWith("WARNING:")) {
+                    return clean.length() > 80 ? clean.substring(0, 77) + "..." : clean;
+                }
+            }
+            return "installed";
+        } catch (Exception e) {
+            return "installed";
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
+            io.shutdownNow();
+            try {
+                io.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static String readFully(InputStream in) {
+        try {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    private static String awaitQuiet(Future<String> future) {
+        try {
+            String value = future.get(2, TimeUnit.SECONDS);
+            return value == null ? "" : value;
+        } catch (Exception e) {
+            future.cancel(true);
+            return "";
+        }
+    }
+
+    private static boolean isRunnable(Path p) {
+        return Files.isRegularFile(p) && Files.isExecutable(p);
+    }
+
+    public static List<Path> defaultSearchDirs() {
+        Set<Path> dirs = new LinkedHashSet<>();
+        String home = System.getProperty("user.home", "");
+        if (!home.isBlank()) {
+            dirs.add(Path.of(home, ".local", "bin"));
+            dirs.add(Path.of(home, "bin"));
+        }
+        dirs.add(Path.of("/opt/homebrew/bin"));
+        dirs.add(Path.of("/usr/local/bin"));
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            for (String entry : pathEnv.split(File.pathSeparator)) {
+                if (!entry.isBlank()) {
+                    dirs.add(Path.of(entry.trim()));
+                }
+            }
+        }
+        dirs.add(Path.of("/usr/bin"));
+        dirs.add(Path.of("/bin"));
+        // Fallback location for the Cursor desktop app's bundled CLI (after PATH entries).
+        dirs.add(Path.of("/Applications/Cursor.app/Contents/Resources/app/bin"));
+        return List.copyOf(dirs);
+    }
+
+    private static List<AgentSpec> loadMergedSpecs(Path workspaceDir) {
+        Map<String, AgentSpec> merged = new LinkedHashMap<>();
+        for (AgentSpec spec : BuiltInAgents.defaults()) {
+            merged.put(spec.id(), spec);
+        }
+        String xdg = System.getenv("XDG_CONFIG_HOME");
+        Path userCfg = (xdg != null && !xdg.isBlank()
+                ? Path.of(xdg)
+                : Path.of(System.getProperty("user.home"), ".config"))
+                .resolve("steam").resolve("agents.json");
+        mergeFromFile(merged, userCfg);
+        if (workspaceDir != null) {
+            mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"));
+        }
+        return List.copyOf(merged.values());
+    }
+
+    private static void mergeFromFile(Map<String, AgentSpec> target, Path file) {
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        try {
+            List<AgentSpec> custom = MAPPER.readValue(file.toFile(), new TypeReference<List<AgentSpec>>() {});
+            if (custom != null) {
+                for (AgentSpec spec : custom) {
+                    if (spec != null && spec.id() != null && !spec.id().isBlank()) {
+                        target.put(spec.id().trim().toLowerCase(), spec);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+    }
+}

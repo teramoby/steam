@@ -1,0 +1,836 @@
+package io.speedle.steam.cli;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import io.speedle.steam.agent.AgentRegistry;
+import io.speedle.steam.agent.CliRunner;
+import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.TeamConfigStore;
+import io.speedle.steam.model.AgentHealth;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.CooldownEntry;
+import io.speedle.steam.model.TeamConfig;
+import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.RaceOutcome;
+import io.speedle.steam.model.ReviewVerdict;
+import io.speedle.steam.model.TaskPhase;
+import io.speedle.steam.model.TaskPlan;
+import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.repl.SteamRepl;
+import io.speedle.steam.util.ConsoleUi;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import picocli.AutoComplete;
+import picocli.CommandLine;
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
+import picocli.CommandLine.Model.CommandSpec;
+import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
+import picocli.CommandLine.Spec;
+
+/**
+ * Root Picocli command and subcommands for `steam`.
+ */
+@Command(
+        name = "steam",
+        mixinStandardHelpOptions = true,
+        version = "steam 0.1.0",
+        description = "Multi-LLM CLI Orchestrator — Coordinator 规划/审查，Worker 在隔离 Worktree 编码，429 自动故障转移。",
+        subcommands = {
+                SteamCommand.AgentsSubcommand.class,
+                SteamCommand.RunSubcommand.class,
+                SteamCommand.AskSubcommand.class,
+                SteamCommand.PlanSubcommand.class,
+                SteamCommand.ReviewSubcommand.class,
+                SteamCommand.RaceSubcommand.class,
+                SteamCommand.TeamSubcommand.class,
+                SteamCommand.CooldownsSubcommand.class,
+                SteamCommand.ReplSubcommand.class,
+                SteamCommand.CompletionSubcommand.class,
+                CommandLine.HelpCommand.class
+        }
+)
+public final class SteamCommand implements Callable<Integer> {
+    static final ObjectMapper JSON = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
+
+    public static final class CommonOptions {
+        @Option(names = {"-C", "--cwd"}, description = "目标工作目录（默认当前目录）")
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+
+        @Option(names = {"-a", "--agents"}, split = ",", description = "限定参与协作的 CLI 列表（如 claude,kiro,codex）")
+        List<String> agents = new ArrayList<>();
+
+        @Option(names = {"-p", "--prefer"}, description = "优先使用的 CLI ID（遇限流/异常仍会自动切换备用 CLI）")
+        String prefer;
+
+        @Option(names = {"-c", "--coordinator"},
+                description = "指定 Coordinator CLI（规划/探查/审查/裁判，如 claude、agy、kiro、codex 或 auto）")
+        String coordinator;
+
+        @Option(names = {"-w", "--workers"}, split = ",",
+                description = "Worker CLI 池（逗号分隔，如 kiro,codex,cursor）。留空表示所有健康 CLI")
+        List<String> workers = new ArrayList<>();
+
+        @Option(names = {"--no-review"}, description = "跳过异构交叉 Code Review")
+        boolean noReview;
+
+        @Option(names = {"--no-worktree"}, description = "不在隔离 Git Worktree 中运行，直接在当前目录执行")
+        boolean noWorktree;
+
+        @Option(names = {"--direct"}, description = "单任务直跑模式（跳过前期任务拆解，直接进入隔离编码与审查）")
+        boolean direct;
+
+        @Option(names = {"-j", "--max-parallel"},
+                description = "DAG 无冲突任务最大并发 Worker 数（默认 3，或团队配置中的 maxParallelWorkers）")
+        Integer maxParallel;
+
+        @Option(names = {"--max-rounds"}, defaultValue = "2", description = "交叉审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
+        int maxRounds = 2;
+
+        @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
+        long timeoutSeconds = 300;
+
+        @Option(names = {"-v", "--verbose"}, description = "实时打印子 CLI 流式输出明细")
+        boolean verbose;
+
+        @Option(names = {"-q", "--quiet"}, description = "静默编排过程日志，仅输出最终结果")
+        boolean quiet;
+
+        @Option(names = {"--json"}, description = "以结构化 JSON 格式输出最终结果")
+        boolean json;
+
+        Path resolvedWorkspace() {
+            return (cwd == null ? Path.of("") : cwd).toAbsolutePath().normalize();
+        }
+
+        Set<String> normalizedAllowedAgents(AgentRegistry registry) {
+            if (agents == null || agents.isEmpty()) {
+                return Set.of();
+            }
+            Set<String> set = new LinkedHashSet<>();
+            for (String raw : agents) {
+                if (raw == null || raw.isBlank()) continue;
+                String clean = registry.findSpec(raw)
+                        .map(s -> s.id())
+                        .orElse(raw.trim().toLowerCase(Locale.ROOT));
+                set.add(clean);
+            }
+            return Set.copyOf(set);
+        }
+
+        TeamConfig loadTeam() {
+            return new TeamConfigStore().loadEffective(
+                    resolvedWorkspace(),
+                    coordinator,
+                    (workers == null || workers.isEmpty()) ? null : workers,
+                    maxParallel
+            );
+        }
+
+        TeamConfig normalizedTeam(AgentRegistry registry) {
+            TeamConfig raw = loadTeam();
+            return new TeamConfig(
+                    normalizeAgentId(registry, raw.coordinator()),
+                    normalizeAgentIdList(registry, raw.backupCoordinators()),
+                    normalizeAgentIdList(registry, raw.workers()),
+                    raw.maxParallelWorkers()
+            );
+        }
+
+        OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
+            TeamConfig team = normalizedTeam(registry);
+            return new OrchestratorEngine.OrchestrationOptions(
+                    normalizedAllowedAgents(registry),
+                    prefer,
+                    !noReview,
+                    !noWorktree,
+                    direct,
+                    Math.max(1, team.maxParallelWorkers()),
+                    Math.max(1, maxRounds),
+                    Math.max(2, raceTop),
+                    applyWinner,
+                    Duration.ofSeconds(Math.max(5L, timeoutSeconds)),
+                    team.coordinator(),
+                    new LinkedHashSet<>(team.workers()),
+                    team.backupCoordinators()
+            );
+        }
+
+        static String normalizeAgentId(AgentRegistry registry, String raw) {
+            if (raw == null || raw.isBlank() || "auto".equalsIgnoreCase(raw.trim())) {
+                return null;
+            }
+            return registry.findSpec(raw).map(AgentSpec::id).orElse(raw.trim().toLowerCase(Locale.ROOT));
+        }
+
+        static List<String> normalizeAgentIdList(AgentRegistry registry, List<String> raw) {
+            if (raw == null || raw.isEmpty()) {
+                return List.of();
+            }
+            List<String> out = new ArrayList<>();
+            for (String id : raw) {
+                String normalized = normalizeAgentId(registry, id);
+                if (normalized != null && !out.contains(normalized)) {
+                    out.add(normalized);
+                }
+            }
+            return List.copyOf(out);
+        }
+    }
+
+    @Mixin
+    CommonOptions common = new CommonOptions();
+
+    @Parameters(arity = "0..*", description = "直接输入自然语言任务（留空则进入交互式 REPL 会话）")
+    List<String> promptWords;
+
+    @Override
+    public Integer call() throws Exception {
+        Path ws = common.resolvedWorkspace();
+        CooldownStore cooldowns = new CooldownStore();
+        AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+        ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
+        OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+
+        if (promptWords == null || promptWords.isEmpty()) {
+            SteamRepl repl = new SteamRepl(
+                    ws, registry, cooldowns, engine, ui,
+                    common.normalizedAllowedAgents(registry),
+                    common.prefer,
+                    !common.noReview,
+                    Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
+                    common.normalizedTeam(registry)
+            );
+            return repl.runLoop();
+        }
+
+        String goal = String.join(" ", promptWords).trim();
+        OrchestratorEngine.RunOutcome outcome = engine.run(
+                goal, List.of(), common.toEngineOptions(registry, 2, true));
+        if (common.json) {
+            System.out.println(JSON.writeValueAsString(outcome));
+        } else {
+            System.out.println(outcome.finalAnswer());
+        }
+        return outcome.allSucceeded() ? 0 : 1;
+    }
+
+    @Command(name = "agents", aliases = {"doctor"}, mixinStandardHelpOptions = true,
+            description = "发现并体检本机可用的 LLM CLI 工具、特长评分与熔断状态")
+    public static final class AgentsSubcommand implements Callable<Integer> {
+        @Option(names = {"-C", "--cwd"}, description = "目标工作目录")
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+
+        @Option(names = {"--probe"}, description = "对每个已安装且未冷却的 CLI 并发发起真实连通性探针测试")
+        boolean probe;
+
+        @Option(names = {"--json"}, description = "输出 JSON 结构")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = cwd.toAbsolutePath().normalize();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            List<AgentHealth> healthList = registry.inspectWithVersions();
+            long now = Instant.now().getEpochSecond();
+
+            Map<String, String> liveProbe = new LinkedHashMap<>();
+            if (probe) {
+                CliRunner runner = new CliRunner(registry);
+                try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                    List<Callable<Map.Entry<String, String>>> probes = new ArrayList<>();
+                    for (AgentHealth h : healthList) {
+                        if (!h.isHealthy(now)) continue;
+                        probes.add(() -> {
+                            ExecutionResult res = runner.execute(
+                                    h.spec(),
+                                    TaskPhase.EXPLORE,
+                                    "Connectivity check. Do not use tools. Reply with the single word PONG.",
+                                    ws,
+                                    false,
+                                    null,
+                                    Duration.ofSeconds(45),
+                                    null
+                            );
+                            if (res.isSuccess()) {
+                                return Map.entry(h.spec().id(), "OK (" + res.durationMs() + "ms)");
+                            }
+                            if (res.failureKind().isCooldownEligible()) {
+                                cooldowns.record(h.spec().id(), res.failureKind(),
+                                        res.suggestedCooldownSec(), res.failureKind().name());
+                            }
+                            return Map.entry(h.spec().id(), "FAIL:" + res.failureKind());
+                        });
+                    }
+                    for (Future<Map.Entry<String, String>> f : pool.invokeAll(probes)) {
+                        Map.Entry<String, String> e = f.get();
+                        liveProbe.put(e.getKey(), e.getValue());
+                    }
+                }
+                // Refresh cooldown view after live probe
+                healthList = registry.inspectWithVersions();
+            }
+
+            if (json) {
+                List<Map<String, Object>> rows = new ArrayList<>();
+                for (AgentHealth h : healthList) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", h.spec().id());
+                    m.put("displayName", h.spec().displayName());
+                    m.put("vendor", h.spec().vendor());
+                    m.put("installed", h.installed());
+                    m.put("healthy", h.isHealthy(now));
+                    m.put("path", h.resolvedPath());
+                    m.put("version", h.version());
+                    m.put("strengths", h.spec().strengths());
+                    m.put("specialties", h.spec().specialties());
+                    m.put("cooldown", h.cooldown());
+                    if (liveProbe.containsKey(h.spec().id())) {
+                        m.put("probe", liveProbe.get(h.spec().id()));
+                    }
+                    rows.add(m);
+                }
+                System.out.println(JSON.writeValueAsString(rows));
+                return 0;
+            }
+
+            System.out.printf("%-9s %-18s %-10s %-20s %-26s %s%n",
+                    "ID", "TOOL", "STATUS", "STRENGTH(P/C/R/E)", "VERSION", "BINARY");
+            System.out.println("-".repeat(108));
+            for (AgentHealth h : healthList) {
+                String status;
+                if (!h.installed()) {
+                    status = "MISSING";
+                } else if (h.cooldown() != null && h.cooldown().isActive(now)) {
+                    status = "COOL(" + (h.cooldown().remainingSeconds(now) / 60 + 1) + "m)";
+                } else {
+                    status = "READY";
+                }
+                if (liveProbe.containsKey(h.spec().id())) {
+                    status = liveProbe.get(h.spec().id());
+                }
+                String scores = String.format("%d/%d/%d/%d",
+                        h.spec().strengthFor(TaskPhase.PLAN),
+                        h.spec().strengthFor(TaskPhase.CODE),
+                        h.spec().strengthFor(TaskPhase.REVIEW),
+                        h.spec().strengthFor(TaskPhase.EXPLORE));
+                String ver = h.version() == null || h.version().isBlank() ? "-" : h.version();
+                if (ver.length() > 24) ver = ver.substring(0, 21) + "...";
+                System.out.printf("%-9s %-18s %-10s %-20s %-26s %s%n",
+                        h.spec().id(),
+                        h.spec().displayName(),
+                        status,
+                        scores,
+                        ver,
+                        h.resolvedPath() == null ? "-" : h.resolvedPath());
+            }
+            return 0;
+        }
+    }
+
+    @Command(name = "run", mixinStandardHelpOptions = true,
+            description = "执行完整协同编排（规划 -> 隔离 Git Worktree 并发实现 -> 异构交叉审查 -> 自动合入）")
+    public static final class RunSubcommand implements Callable<Integer> {
+        @Mixin
+        CommonOptions common = new CommonOptions();
+
+        @Parameters(arity = "1..*", description = "任务目标描述")
+        List<String> words;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = common.resolvedWorkspace();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            String goal = String.join(" ", words).trim();
+            OrchestratorEngine.RunOutcome out = engine.run(
+                    goal, List.of(), common.toEngineOptions(registry, 2, true));
+            if (common.json) {
+                System.out.println(JSON.writeValueAsString(out));
+            } else {
+                System.out.println(out.finalAnswer());
+            }
+            return out.allSucceeded() ? 0 : 1;
+        }
+    }
+
+    @Command(name = "ask", mixinStandardHelpOptions = true,
+            description = "只读快速提问与代码库探查（支持 429 自动故障转移）")
+    public static final class AskSubcommand implements Callable<Integer> {
+        @Mixin
+        CommonOptions common = new CommonOptions();
+
+        @Parameters(arity = "1..*", description = "提问内容")
+        List<String> words;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = common.resolvedWorkspace();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            ExecutionResult res = engine.ask(
+                    String.join(" ", words).trim(),
+                    List.of(),
+                    common.toEngineOptions(registry, 2, false)
+            );
+            if (common.json) {
+                System.out.println(JSON.writeValueAsString(res));
+            } else {
+                System.out.println(res.stdout().trim());
+            }
+            return res.isSuccess() ? 0 : 1;
+        }
+    }
+
+    @Command(name = "plan", mixinStandardHelpOptions = true,
+            description = "使用擅长架构拆解的 CLI 生成结构化 DAG 子任务计划（不修改任何文件）")
+    public static final class PlanSubcommand implements Callable<Integer> {
+        @Mixin
+        CommonOptions common = new CommonOptions();
+
+        @Parameters(arity = "1..*", description = "待规划的目标")
+        List<String> words;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = common.resolvedWorkspace();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            TaskPlan plan = engine.plan(
+                    String.join(" ", words).trim(),
+                    List.of(),
+                    common.toEngineOptions(registry, 2, false)
+            );
+            if (common.json) {
+                System.out.println(JSON.writeValueAsString(plan));
+            } else {
+                System.out.println("模式: " + plan.mode() + " — " + plan.summary());
+                if (plan.directResponse() != null && !plan.directResponse().isBlank()) {
+                    System.out.println(plan.directResponse());
+                }
+                for (var t : plan.tasks()) {
+                    System.out.printf("  - [%s] %s%n    目标文件: %s | 依赖: %s%n    验收标准: %s%n",
+                            t.id(), t.title(), t.targetFiles(), t.dependsOn(), t.acceptance());
+                }
+            }
+            return 0;
+        }
+    }
+
+    @Command(name = "review", mixinStandardHelpOptions = true,
+            description = "调用独立 CLI 对当前工作区或指定基准分支的代码变更执行严格审查")
+    public static final class ReviewSubcommand implements Callable<Integer> {
+        @Mixin
+        CommonOptions common = new CommonOptions();
+
+        @Option(names = {"--base"}, description = "对比的 Git 基准引用（如 main 或 HEAD~1，默认检查未提交变更或最近一次提交）")
+        String baseRef;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = common.resolvedWorkspace();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            ReviewVerdict verdict = engine.reviewCurrentChanges(
+                    baseRef, common.toEngineOptions(registry, 2, false));
+            if (common.json) {
+                System.out.println(JSON.writeValueAsString(verdict));
+            } else {
+                System.out.printf("[%s] 审查工具: %s%n结论: %s%n",
+                        verdict.decision(), verdict.reviewerAgentId(), verdict.summary());
+                for (String issue : verdict.issues()) {
+                    System.out.println("  - " + issue);
+                }
+            }
+            return verdict.isApproved() ? 0 : 1;
+        }
+    }
+
+    @Command(name = "race", mixinStandardHelpOptions = true,
+            description = "多 CLI 并行竞速（在各自隔离 Git Worktree 中同时解题，由独立裁判评分择优合入）")
+    public static final class RaceSubcommand implements Callable<Integer> {
+        @Mixin
+        CommonOptions common = new CommonOptions();
+
+        @Option(names = {"-n", "--top"}, defaultValue = "2", description = "并行参赛的 CLI 数量（默认 ${DEFAULT-VALUE}）")
+        int top = 2;
+
+        @Option(names = {"--no-apply"}, description = "仅评出胜者与对比理由，不自动合入当前分支")
+        boolean noApply;
+
+        @Parameters(arity = "1..*", description = "竞速任务目标")
+        List<String> words;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = common.resolvedWorkspace();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            RaceOutcome out = engine.race(
+                    String.join(" ", words).trim(),
+                    common.toEngineOptions(registry, top, !noApply)
+            );
+            if (common.json) {
+                System.out.println(JSON.writeValueAsString(out));
+            } else {
+                System.out.printf("🏆 胜出 CLI: %s (独立裁判: %s, 已合入工作区: %s)%n理由: %s%n",
+                        out.winnerAgentId().isEmpty() ? "(无)" : out.winnerAgentId(),
+                        out.judgeAgentId(),
+                        out.appliedToWorkspace(),
+                        out.rationale());
+                for (var c : out.candidates()) {
+                    System.out.printf("  - [%s] %s (%dms)%s%n",
+                            c.agentId(),
+                            c.succeeded() ? "SUCCESS" : "FAILED: " + c.failureReason(),
+                            c.durationMs(),
+                            out.scores().containsKey(c.agentId()) ? " score=" + out.scores().get(c.agentId()) : "");
+                }
+            }
+            return out.winnerAgentId().isEmpty() ? 1 : 0;
+        }
+    }
+
+    @Command(name = "cooldowns", mixinStandardHelpOptions = true,
+            description = "查看或重置因 429 限流 / 配额耗尽处于熔断冷却中的 CLI")
+    public static final class CooldownsSubcommand implements Callable<Integer> {
+        @Option(names = {"--clear"}, description = "清空所有 CLI 的熔断冷却记录")
+        boolean clearAll;
+
+        @Option(names = {"--clear-agent"}, description = "解除指定 CLI 的熔断冷却（如 agy）")
+        String clearAgent;
+
+        @Option(names = {"--json"}, description = "输出 JSON 结构")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            CooldownStore store = new CooldownStore();
+            if (clearAll) {
+                store.clearAll();
+                if (!json) System.out.println("已清空所有熔断冷却记录。");
+            } else if (clearAgent != null && !clearAgent.isBlank()) {
+                store.clear(clearAgent.trim().toLowerCase(Locale.ROOT));
+                if (!json) System.out.println("已解除 [" + clearAgent + "] 的熔断冷却。");
+            }
+
+            long now = Instant.now().getEpochSecond();
+            List<CooldownEntry> active = store.listActive(now);
+            if (json) {
+                System.out.println(JSON.writeValueAsString(active));
+                return 0;
+            }
+            if (active.isEmpty()) {
+                System.out.println("当前没有处于熔断冷却中的 CLI。");
+            } else {
+                for (CooldownEntry e : active) {
+                    System.out.printf("- %-8s %-18s 剩余 %4ds  原因: %s%n",
+                            e.agentId(), e.kind(), e.remainingSeconds(now), e.reason());
+                }
+            }
+            return 0;
+        }
+    }
+
+    @Command(name = "repl", aliases = {"chat"}, mixinStandardHelpOptions = true,
+            description = "进入多轮交互式协同编排终端")
+    public static final class ReplSubcommand implements Callable<Integer> {
+        @Mixin
+        CommonOptions common = new CommonOptions();
+
+        @Override
+        public Integer call() {
+            Path ws = common.resolvedWorkspace();
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            ConsoleUi ui = ConsoleUi.defaults(common.quiet, common.verbose);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            SteamRepl repl = new SteamRepl(
+                    ws, registry, cooldowns, engine, ui,
+                    common.normalizedAllowedAgents(registry),
+                    common.prefer,
+                    !common.noReview,
+                    Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
+                    common.normalizedTeam(registry)
+            );
+            return repl.runLoop();
+        }
+    }
+
+    @Command(name = "team", mixinStandardHelpOptions = true,
+            description = "查看或配置 Coordinator-Worker 团队：Coordinator 负责规划/审查，Workers 在隔离 Git Worktree 中编码")
+    public static final class TeamSubcommand implements Callable<Integer> {
+        @Option(names = {"-C", "--cwd"}, description = "目标工作目录（默认当前目录）")
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+
+        @Option(names = {"-c", "--coordinator"}, description = "临时覆盖 Coordinator（本次显示，不落盘）")
+        String coordinator;
+
+        @Option(names = {"-w", "--workers"}, split = ",", description = "临时覆盖 Worker 池（本次显示，不落盘）")
+        List<String> workers = new ArrayList<>();
+
+        @Option(names = {"--set-coordinator"}, description = "保存 Coordinator CLI id（claude、agy、kiro、codex、cursor 或 auto）")
+        String setCoordinator;
+
+        @Option(names = {"--set-workers"}, split = ",",
+                description = "保存 Worker CLI 列表（逗号分隔）。传 auto 表示所有健康 CLI")
+        List<String> setWorkers = new ArrayList<>();
+
+        @Option(names = {"--set-backups"}, split = ",",
+                description = "保存备用 Coordinator 故障转移链（逗号分隔，按顺序接管 429/配额耗尽）")
+        List<String> setBackups = new ArrayList<>();
+
+        @Option(names = {"--max-parallel"}, description = "保存最大并行 Worker 数")
+        Integer setMaxParallel;
+
+        @Option(names = {"--global"}, description = "读写用户级配置（$XDG_CONFIG_HOME/steam/team.json 或 ~/.config/steam/team.json）")
+        boolean global;
+
+        @Option(names = {"--reset"}, description = "清除已保存的团队配置并恢复为 auto")
+        boolean reset;
+
+        @Option(names = {"--json"}, description = "以 JSON 输出当前团队")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = (cwd == null ? Path.of("") : cwd).toAbsolutePath().normalize();
+            TeamConfigStore store = new TeamConfigStore();
+            if (reset) {
+                if (global) {
+                    store.clearGlobal();
+                } else {
+                    store.clearProject(ws);
+                }
+                if (!json) {
+                    System.out.println(global
+                            ? "已重置用户级团队配置，Coordinator / Workers 恢复为 auto。"
+                            : "已重置项目团队配置（.steam/team.json），Coordinator / Workers 恢复为 auto。");
+                }
+            } else if (setCoordinator != null || !setWorkers.isEmpty() || !setBackups.isEmpty() || setMaxParallel != null) {
+                TeamConfig existing = (global ? store.loadGlobal() : store.loadProject(ws)).orElse(TeamConfig.autoDefaults());
+                List<String> nextWorkers = existing.workers();
+                if (!setWorkers.isEmpty()) {
+                    boolean autoWorkers = setWorkers.stream()
+                            .filter(id -> id != null && !id.isBlank())
+                            .anyMatch(id -> "auto".equalsIgnoreCase(id.trim()));
+                    nextWorkers = autoWorkers ? List.of() : setWorkers;
+                }
+                List<String> nextBackups = !setBackups.isEmpty()
+                        ? (setBackups.stream().anyMatch(id -> id != null && "auto".equalsIgnoreCase(id.trim()))
+                        ? List.of() : setBackups)
+                        : existing.backupCoordinators();
+                TeamConfig updated = new TeamConfig(
+                        setCoordinator != null ? setCoordinator : existing.coordinator(),
+                        nextBackups,
+                        nextWorkers,
+                        setMaxParallel != null ? setMaxParallel : existing.maxParallelWorkers()
+                );
+                if (global) {
+                    store.saveGlobal(updated);
+                } else {
+                    store.saveProject(ws, updated);
+                }
+                if (!json) {
+                    System.out.println(global
+                            ? "已保存用户级团队配置: " + store.globalFile()
+                            : "已保存项目团队配置: " + store.projectFile(ws));
+                    System.out.println("Coordinator: " + (updated.isAutoCoordinator() ? "auto" : updated.coordinator()));
+                    System.out.println("Failover: " + (updated.backupCoordinators().isEmpty()
+                            ? "(auto)" : String.join(" -> ", updated.backupCoordinators())));
+                    System.out.println("Workers: " + (updated.workers().isEmpty()
+                            ? "all healthy CLIs" : String.join(", ", updated.workers())));
+                    System.out.println("maxParallelWorkers: " + updated.maxParallelWorkers());
+                }
+            }
+
+            CooldownStore cooldowns = new CooldownStore();
+            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            boolean cliOverride = (coordinator != null && !coordinator.isBlank())
+                    || (workers != null && !workers.isEmpty());
+            TeamConfig effective = store.loadEffective(
+                    ws,
+                    coordinator,
+                    (workers == null || workers.isEmpty()) ? null : workers,
+                    null
+            );
+            TeamConfig team = new TeamConfig(
+                    CommonOptions.normalizeAgentId(registry, effective.coordinator()),
+                    CommonOptions.normalizeAgentIdList(registry, effective.backupCoordinators()),
+                    CommonOptions.normalizeAgentIdList(registry, effective.workers()),
+                    effective.maxParallelWorkers()
+            );
+            Map<String, Object> payload = teamPayload(registry, store, ws, team, cliOverride);
+            if (json) {
+                System.out.println(JSON.writeValueAsString(payload));
+            } else if (!reset && setCoordinator == null && setWorkers.isEmpty() && setBackups.isEmpty() && setMaxParallel == null) {
+                printTeam(payload);
+            } else if (!json) {
+                System.out.println();
+                printTeam(payload);
+            }
+            return 0;
+        }
+
+        private Map<String, Object> teamPayload(
+                AgentRegistry registry,
+                TeamConfigStore store,
+                Path ws,
+                TeamConfig team,
+                boolean cliOverride
+        ) {
+            long now = Instant.now().getEpochSecond();
+            List<AgentHealth> health = registry.inspectFast();
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("source", store.describeSource(ws, cliOverride));
+            payload.put("coordinator", team.isAutoCoordinator() ? "auto" : team.coordinator());
+            payload.put("backupCoordinators", team.backupCoordinators());
+            payload.put("failoverChain", failoverChain(team));
+            payload.put("activeCoordinator", activeCoordinator(team, health, now));
+            payload.put("maxParallelWorkers", team.maxParallelWorkers());
+            payload.put("workers", workerRows(team, health, now));
+            return payload;
+        }
+
+        private static List<String> failoverChain(TeamConfig team) {
+            if (team.isAutoCoordinator()) {
+                return List.of("auto");
+            }
+            List<String> chain = new ArrayList<>();
+            chain.add(team.coordinator());
+            chain.addAll(team.backupCoordinators());
+            if (team.backupCoordinators().isEmpty()) {
+                chain.add("(any healthy CLI)");
+            }
+            return chain;
+        }
+
+        private static String activeCoordinator(TeamConfig team, List<AgentHealth> health, long now) {
+            if (!team.isAutoCoordinator()) {
+                boolean healthy = health.stream().anyMatch(h -> h.spec().id().equals(team.coordinator()) && h.isHealthy(now));
+                if (healthy) {
+                    return team.coordinator();
+                }
+                for (String backup : team.backupCoordinators()) {
+                    boolean backupHealthy = health.stream().anyMatch(h -> h.spec().id().equals(backup) && h.isHealthy(now));
+                    if (backupHealthy) {
+                        return backup;
+                    }
+                }
+            }
+            return health.stream()
+                    .filter(h -> h.isHealthy(now))
+                    .max(Comparator.comparingInt(h -> h.spec().strengthFor(TaskPhase.PLAN)))
+                    .map(h -> h.spec().id())
+                    .orElse(team.isAutoCoordinator() ? "auto" : team.coordinator());
+        }
+
+        private static List<Map<String, Object>> workerRows(TeamConfig team, List<AgentHealth> health, long now) {
+            List<AgentHealth> selected = new ArrayList<>();
+            if (team.workers().isEmpty()) {
+                selected.addAll(health);
+            } else {
+                for (String id : team.workers()) {
+                    Optional<AgentHealth> match = health.stream().filter(h -> h.spec().id().equals(id)).findFirst();
+                    match.ifPresent(selected::add);
+                }
+            }
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (AgentHealth h : selected) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", h.spec().id());
+                row.put("displayName", h.spec().displayName());
+                row.put("vendor", h.spec().vendor());
+                row.put("installed", h.installed());
+                row.put("healthy", h.isHealthy(now));
+                row.put("codeStrength", h.spec().strengthFor(TaskPhase.CODE));
+                row.put("planStrength", h.spec().strengthFor(TaskPhase.PLAN));
+                row.put("reviewStrength", h.spec().strengthFor(TaskPhase.REVIEW));
+                row.put("specialties", h.spec().specialties());
+                rows.add(row);
+            }
+            return rows;
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void printTeam(Map<String, Object> payload) {
+            System.out.println("Team source: " + payload.get("source"));
+            System.out.println("Coordinator: " + payload.get("coordinator")
+                    + "  (active: " + payload.get("activeCoordinator") + ")");
+            Object chain = payload.get("failoverChain");
+            System.out.println("Failover chain: " + (chain instanceof List<?> list
+                    ? String.join(" -> ", list.stream().map(String::valueOf).toList())
+                    : chain));
+            System.out.println("maxParallelWorkers: " + payload.get("maxParallelWorkers"));
+            System.out.println("Workers:");
+            Object workers = payload.get("workers");
+            if (!(workers instanceof List<?> rows) || rows.isEmpty()) {
+                System.out.println("  (none)");
+                return;
+            }
+            for (Object rowObj : rows) {
+                if (!(rowObj instanceof Map<?, ?> row)) {
+                    continue;
+                }
+                String state = Boolean.TRUE.equals(row.get("healthy")) ? "READY"
+                        : (Boolean.TRUE.equals(row.get("installed")) ? "COOLDOWN" : "MISSING");
+                System.out.printf("  %-12s %-18s %-10s CODE=%-3s PLAN=%-3s REVIEW=%-3s %s%n",
+                        row.get("id"),
+                        row.get("displayName"),
+                        state,
+                        row.get("codeStrength"),
+                        row.get("planStrength"),
+                        row.get("reviewStrength"),
+                        row.get("specialties"));
+            }
+        }
+    }
+
+    @Command(
+            name = "completion",
+            aliases = {"generate-completion"},
+            mixinStandardHelpOptions = true,
+            helpCommand = true,
+            hidden = true,
+            description = {
+                    "Generate bash/zsh completion script for steam.",
+                    "Run: source <(steam completion)"
+            }
+    )
+    public static final class CompletionSubcommand extends AutoComplete.GenerateCompletion {
+        @Spec
+        CommandSpec spec;
+
+        @Override
+        public void run() {
+            String script = AutoComplete.bash(spec.root().name(), spec.root().commandLine());
+            spec.commandLine().getOut().print(script);
+            spec.commandLine().getOut().print('\n');
+            spec.commandLine().getOut().flush();
+        }
+    }
+}

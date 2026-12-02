@@ -1,0 +1,165 @@
+package io.speedle.steam.agent;
+
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.TaskPhase;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Curated built-in definitions for popular local LLM CLI tools, tuned with verified
+ * non-interactive flags and capability strength profiles.
+ */
+public final class BuiltInAgents {
+    private BuiltInAgents() {}
+
+    public static List<AgentSpec> defaults() {
+        return List.of(
+                new AgentSpec(
+                        "claude",
+                        "Claude Code",
+                        "anthropic",
+                        "claude",
+                        List.of("--permission-mode", "plan", "-p"),
+                        List.of("--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"),
+                        List.of("--version"),
+                        "--model",
+                        null,
+                        Map.of(
+                                TaskPhase.PLAN, 95,
+                                TaskPhase.CODE, 95,
+                                TaskPhase.REVIEW, 93,
+                                TaskPhase.EXPLORE, 88,
+                                TaskPhase.JUDGE, 95
+                        ),
+                        List.of("architecture", "refactor", "java", "review", "complex-design"),
+                        true
+                ),
+                new AgentSpec(
+                        "codex",
+                        "OpenAI Codex CLI",
+                        "openai",
+                        "codex",
+                        List.of("exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"),
+                        List.of("exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"),
+                        List.of("--version"),
+                        "-m",
+                        null,
+                        Map.of(
+                                TaskPhase.CODE, 96,
+                                TaskPhase.REVIEW, 95,
+                                TaskPhase.PLAN, 91,
+                                TaskPhase.EXPLORE, 86,
+                                TaskPhase.JUDGE, 94
+                        ),
+                        List.of("algorithms", "debugging", "review", "tests", "backend"),
+                        true
+                ),
+                new AgentSpec(
+                        "kiro",
+                        "Kiro CLI",
+                        "aws-kiro",
+                        "kiro-cli",
+                        List.of("chat", "--v2", "--no-interactive", "--wrap", "never",
+                                "--trust-tools=fs_read,grep,glob,code,introspect"),
+                        List.of("chat", "--v2", "--no-interactive", "--wrap", "never",
+                                "--trust-all-tools"),
+                        List.of("--version"),
+                        "--model",
+                        null,
+                        Map.of(
+                                TaskPhase.EXPLORE, 94,
+                                TaskPhase.CODE, 92,
+                                TaskPhase.REVIEW, 90,
+                                TaskPhase.PLAN, 89,
+                                TaskPhase.JUDGE, 89
+                        ),
+                        List.of("fast-iteration", "explore", "code", "git", "shell"),
+                        true
+                ),
+                new AgentSpec(
+                        "agy",
+                        "Antigravity CLI",
+                        "google-agy",
+                        "agy",
+                        List.of("--sandbox", "--print", "{prompt}"),
+                        List.of("--sandbox", "--mode", "accept-edits", "--print", "{prompt}"),
+                        List.of("--version"),
+                        "--model",
+                        null,
+                        Map.of(
+                                TaskPhase.PLAN, 94,
+                                TaskPhase.EXPLORE, 93,
+                                TaskPhase.CODE, 91,
+                                TaskPhase.REVIEW, 90,
+                                TaskPhase.JUDGE, 92
+                        ),
+                        List.of("planning", "architecture", "fullstack", "explore"),
+                        true
+                ),
+                new AgentSpec(
+                        "gemini",
+                        "Gemini CLI",
+                        "google-gemini",
+                        "gemini",
+                        List.of("--skip-trust", "--approval-mode", "plan", "-p",
+                                "Follow the instructions provided on stdin."),
+                        List.of("--skip-trust", "--approval-mode", "yolo", "-p",
+                                "Follow the instructions provided on stdin."),
+                        List.of("--version"),
+                        "-m",
+                        null,
+                        Map.of(
+                                TaskPhase.EXPLORE, 95,
+                                TaskPhase.PLAN, 91,
+                                TaskPhase.REVIEW, 89,
+                                TaskPhase.CODE, 88,
+                                TaskPhase.JUDGE, 90
+                        ),
+                        List.of("large-context", "explore", "docs", "planning"),
+                        true
+                ),
+                new AgentSpec(
+                        "dsh",
+                        "DeepSeek Harness",
+                        "deepseek",
+                        "dsh",
+                        List.of("--profile", "headless", "--permission-mode", "plan",
+                                "--approval-policy", "never", "-"),
+                        List.of("--profile", "headless", "--permission-mode", "danger-full-access",
+                                "--approval-policy", "never", "-"),
+                        List.of("--version"),
+                        "--model",
+                        null,
+                        Map.of(
+                                TaskPhase.CODE, 90,
+                                TaskPhase.PLAN, 89,
+                                TaskPhase.REVIEW, 88,
+                                TaskPhase.EXPLORE, 87,
+                                TaskPhase.JUDGE, 88
+                        ),
+                        List.of("reasoning", "math", "chinese", "code"),
+                        true
+                ),
+                new AgentSpec(
+                        "cursor",
+                        "Cursor CLI",
+                        "cursor",
+                        "cursor-agent",
+                        List.of("--trust", "--print", "--output-format", "text", "--mode", "plan", "{prompt}"),
+                        List.of("--trust", "--force", "--print", "--output-format", "text", "{prompt}"),
+                        List.of("--version"),
+                        "--model",
+                        null,
+                        Map.of(
+                                TaskPhase.PLAN, 92,
+                                TaskPhase.CODE, 95,
+                                TaskPhase.REVIEW, 92,
+                                TaskPhase.EXPLORE, 90,
+                                TaskPhase.JUDGE, 92
+                        ),
+                        List.of("code", "refactor", "fullstack", "tests", "ide-edit"),
+                        true
+                )
+        );
+    }
+}

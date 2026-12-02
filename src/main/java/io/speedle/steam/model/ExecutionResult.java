@@ -34,4 +34,12 @@ public record ExecutionResult(
                 durationMs, failureKind, suggestedCooldownSec, trail
         );
     }
+
+    public String formattedFailureDetail() {
+        String detail = (stderr == null || stderr.isBlank()) ? (stdout == null ? "" : stdout.strip()) : stderr.strip();
+        if (detail.isBlank()) {
+            detail = failureKind == null ? "unknown failure" : failureKind.name();
+        }
+        return agentId + " failed (" + failureKind + "): " + detail;
+    }
 }

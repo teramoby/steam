@@ -42,6 +42,77 @@ public final class WorktreeManager {
 
     public record MergeResult(boolean merged, String message) {}
 
+    public record RemoteInfo(String name, String url) {}
+
+    public record PushResult(boolean pushed, String headSha, String message) {}
+
+    public record SyncResult(boolean synced, String headSha, String message) {}
+
+    public Optional<RemoteInfo> detectRemote(Path repoRoot) {
+        CmdOut list = runGit(repoRoot, List.of("remote"));
+        if (list.exitCode != 0 || list.stdout.isBlank()) {
+            return Optional.empty();
+        }
+        List<String> names = list.stdout.lines().map(String::trim).filter(n -> !n.isEmpty()).toList();
+        if (names.isEmpty()) {
+            return Optional.empty();
+        }
+        String name = names.contains("origin") ? "origin" : names.getFirst();
+        CmdOut url = runGit(repoRoot, List.of("remote", "get-url", name));
+        if (url.exitCode != 0 || url.stdout.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(new RemoteInfo(name, url.stdout.trim()));
+    }
+
+    public PushResult pushBranch(Path worktree, String remoteName, String branchName) {
+        synchronized (gitMutationLock) {
+            String head = currentHeadSha(worktree);
+            CmdOut push = runGit(worktree, List.of(
+                    "push", "-u", remoteName, "HEAD:refs/heads/" + branchName));
+            if (push.exitCode == 0) {
+                return new PushResult(true, head, "pushed " + branchName + " to " + remoteName);
+            }
+            return new PushResult(false, head, push.stderr.trim());
+        }
+    }
+
+    public boolean isCleanWorkingTree(Path repoRoot) {
+        CmdOut status = runGit(repoRoot, List.of("status", "--porcelain"));
+        return status.exitCode == 0 && status.stdout.isBlank();
+    }
+
+    public SyncResult syncBranchFromRemote(Path repoRoot, String remoteName, String branchName) {
+        synchronized (gitMutationLock) {
+            if (branchName == null || branchName.isBlank()) {
+                return new SyncResult(false, currentHeadSha(repoRoot), "no branch name given");
+            }
+            CmdOut fetch = runGit(repoRoot, List.of("fetch", remoteName, branchName));
+            if (fetch.exitCode != 0) {
+                return new SyncResult(false, currentHeadSha(repoRoot), "git fetch failed: " + fetch.stderr.trim());
+            }
+            if ("HEAD".equals(branchName)) {
+                return new SyncResult(false, currentHeadSha(repoRoot), "detached HEAD; local branch not updated");
+            }
+            CmdOut current = runGit(repoRoot, List.of("symbolic-ref", "--quiet", "--short", "HEAD"));
+            if (current.exitCode != 0 || !current.stdout.trim().equals(branchName)) {
+                return new SyncResult(false, currentHeadSha(repoRoot),
+                        "current branch is not " + branchName + "; local branch not updated");
+            }
+            if (!isCleanWorkingTree(repoRoot)) {
+                return new SyncResult(false, currentHeadSha(repoRoot),
+                        "working tree has local changes; skipped fast-forward");
+            }
+            CmdOut merge = runGit(repoRoot, List.of("merge", "--ff-only", remoteName + "/" + branchName));
+            String head = currentHeadSha(repoRoot);
+            if (merge.exitCode == 0) {
+                return new SyncResult(true, head, "fast-forwarded " + branchName + " from " + remoteName);
+            }
+            return new SyncResult(false, head, "fast-forward failed: " + merge.stderr.trim());
+        }
+    }
+
+
     public Optional<GitContext> detectContext(Path workspace) {
         if (workspace == null || !Files.isDirectory(workspace)) {
             return Optional.empty();

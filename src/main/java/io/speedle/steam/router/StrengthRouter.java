@@ -29,7 +29,8 @@ public final class StrengthRouter {
             String preferredAgentId,
             String excludeAuthorAgentId,
             String excludeAuthorVendor,
-            List<String> preferenceChain
+            List<String> preferenceChain,
+            boolean strictExcludeAuthor
     ) {
         public RoutingCriteria {
             if (allowedAgentIds == null) {
@@ -46,7 +47,27 @@ public final class StrengthRouter {
                 String excludeAuthorAgentId,
                 String excludeAuthorVendor
         ) {
-            this(phase, taskHint, allowedAgentIds, preferredAgentId, excludeAuthorAgentId, excludeAuthorVendor, List.of());
+            this(phase, taskHint, allowedAgentIds, preferredAgentId, excludeAuthorAgentId, excludeAuthorVendor,
+                    List.of(), false);
+        }
+
+        public RoutingCriteria(
+                TaskPhase phase,
+                String taskHint,
+                Set<String> allowedAgentIds,
+                String preferredAgentId,
+                String excludeAuthorAgentId,
+                String excludeAuthorVendor,
+                List<String> preferenceChain
+        ) {
+            this(phase, taskHint, allowedAgentIds, preferredAgentId, excludeAuthorAgentId, excludeAuthorVendor,
+                    preferenceChain, false);
+        }
+
+        /** Returns a copy that never selects the author agent (no self-review, even on failover). */
+        public RoutingCriteria withStrictExcludeAuthor() {
+            return new RoutingCriteria(phase, taskHint, allowedAgentIds, preferredAgentId, excludeAuthorAgentId,
+                    excludeAuthorVendor, preferenceChain, true);
         }
 
         public static RoutingCriteria simple(TaskPhase phase, String hint) {
@@ -62,6 +83,7 @@ public final class StrengthRouter {
         String hintLower = criteria.taskHint() == null ? "" : criteria.taskHint().toLowerCase(Locale.ROOT);
         String normalizedPref = normalizeId(criteria.preferredAgentId());
         Set<String> allowed = criteria.allowedAgentIds() == null ? Set.of() : criteria.allowedAgentIds();
+        String strictExcluded = criteria.strictExcludeAuthor() ? normalizeId(criteria.excludeAuthorAgentId()) : null;
 
         List<ScoredAgent> healthy = new ArrayList<>();
         for (AgentHealth health : snapshot) {
@@ -70,6 +92,9 @@ public final class StrengthRouter {
             }
             AgentSpec spec = health.spec();
             if (!allowed.isEmpty() && !allowed.contains(spec.id())) {
+                continue;
+            }
+            if (strictExcluded != null && strictExcluded.equalsIgnoreCase(spec.id())) {
                 continue;
             }
 

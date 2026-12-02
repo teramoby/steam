@@ -84,6 +84,9 @@ public final class SteamRepl {
     private final LinkedHashSet<String> workerAgents;
     private final Map<String, ModelOptions> coordinatorOptions;
     private final Map<String, ModelOptions> workerOptions;
+    private final int maxReviewRounds;
+    private final boolean allowLocalMerge;
+    private final Integer issueNumber;
 
     public SteamRepl(
             Path workspace,
@@ -113,7 +116,29 @@ public final class SteamRepl {
             TeamConfig team
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
-                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace));
+                initialPreferredAgent, crossReviewEnabled, timeout, team,
+                OrchestratorEngine.DEFAULT_MAX_REVIEW_ROUNDS, false, null);
+    }
+
+    public SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            int maxReviewRounds,
+            boolean allowLocalMerge,
+            Integer issueNumber
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace),
+                (goal, history, opts) -> engine.run(goal, history, opts),
+                maxReviewRounds, allowLocalMerge, issueNumber);
     }
 
     /** A null intake keeps the original behavior without a DeepSeek key: every turn goes to the engine. */
@@ -132,7 +157,8 @@ public final class SteamRepl {
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
                 initialPreferredAgent, crossReviewEnabled, timeout, team, intake,
-                (goal, history, opts) -> engine.run(goal, history, opts));
+                (goal, history, opts) -> engine.run(goal, history, opts),
+                OrchestratorEngine.DEFAULT_MAX_REVIEW_ROUNDS, false, null);
     }
 
     SteamRepl(
@@ -148,6 +174,28 @@ public final class SteamRepl {
             TeamConfig team,
             IntakeAgent intake,
             RunStep runStep
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
+                OrchestratorEngine.DEFAULT_MAX_REVIEW_ROUNDS, false, null);
+    }
+
+    SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake,
+            RunStep runStep,
+            int maxReviewRounds,
+            boolean allowLocalMerge,
+            Integer issueNumber
     ) {
         this.intake = intake;
         this.runStep = runStep;
@@ -167,6 +215,9 @@ public final class SteamRepl {
         this.maxParallelWorkers = Math.max(1, effective.maxParallelWorkers());
         this.coordinatorOptions = effective.coordinatorOptions();
         this.workerOptions = effective.workerOptions();
+        this.maxReviewRounds = Math.max(1, maxReviewRounds);
+        this.allowLocalMerge = allowLocalMerge;
+        this.issueNumber = issueNumber;
     }
 
     public int runLoop() {
@@ -551,7 +602,7 @@ public final class SteamRepl {
                 true,
                 direct,
                 maxParallelWorkers,
-                2,
+                maxReviewRounds,
                 2,
                 true,
                 timeout,
@@ -559,7 +610,9 @@ public final class SteamRepl {
                 new LinkedHashSet<>(workerAgents),
                 List.copyOf(backupCoordinators),
                 coordinatorOptions,
-                workerOptions
+                workerOptions,
+                allowLocalMerge,
+                issueNumber
         );
     }
 

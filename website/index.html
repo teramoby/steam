@@ -31,9 +31,9 @@
     />
     <meta property="og:url" content="https://steam.speedle.io/" />
     <meta name="theme-color" content="#11161e" />
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/assets/site.css" />
-    <link rel="stylesheet" href="/assets/navigation.css" />
+    <link rel="icon" href="/favicon.svg?v=20261202-2" type="image/svg+xml" />
+    <link rel="stylesheet" href="/assets/site.css?v=20261202-2" />
+    <link rel="stylesheet" href="/assets/navigation.css?v=20261202-2" />
     <script src="/assets/site.js" defer></script>
   </head>
   <body data-locale="en" data-copy="Copy" data-copied="Copied">
@@ -42,7 +42,7 @@
       <div class="wrap nav">
         <a class="brand" href="/" aria-label="Speedle Steam Beta"
           ><img
-            src="/assets/Speedle_logo_home_bold.svg"
+            src="/assets/Speedle_logo_home_bold.svg?v=20261202-2"
             width="304"
             height="104"
             alt="Speedle"
@@ -132,7 +132,7 @@
               ><a class="product-row" href="/" aria-current="page"
                 ><img
                   class="product-mark"
-                  src="/assets/speedle-mark-engine.svg"
+                  src="/assets/speedle-mark-steam.svg"
                   width="20"
                   height="20"
                   alt=""
@@ -229,88 +229,50 @@
               >
             </div>
           </div>
-          <div
-            class="team-diagram virtual-team"
-            role="img"
-            aria-label="Example virtual team: Claude Code coordinates Codex, Cursor, Antigravity and Kiro around one shared project table. Agents and roles are configurable."
-          >
-            <div class="diagram-label">Example virtual team</div>
-            <div class="shared-workspace">
-              <div class="worktable">
-                <span class="table-brand">steam</span
-                ><strong>One shared project</strong
-                ><span>Plan · Code · Review</span>
-              </div>
-              <span class="laptop laptop-one" aria-hidden="true"></span
-              ><span class="laptop laptop-two" aria-hidden="true"></span
-              ><span class="laptop laptop-three" aria-hidden="true"></span
-              ><span class="laptop laptop-four" aria-hidden="true"></span
-              ><span class="laptop laptop-five" aria-hidden="true"></span>
-              <div class="participant participant-claude">
-                <div class="participant-avatar">
-                  <img
-                    class="agent-logo icon-claude"
-                    src="/assets/agents/claude-code.png"
-                    width="48"
-                    height="48"
-                    alt=""
-                  />
-                </div>
-                <strong>Claude Code</strong><span>Coordinator</span>
-              </div>
-              <div class="participant participant-codex">
-                <div class="participant-avatar">
-                  <img
-                    class="agent-logo icon-codex"
-                    src="/assets/agents/codex.png"
-                    width="48"
-                    height="48"
-                    alt=""
-                  />
-                </div>
-                <strong>Codex</strong><span>Worker</span>
-              </div>
-              <div class="participant participant-cursor">
-                <div class="participant-avatar">
-                  <img
-                    class="agent-logo icon-cursor"
-                    src="/assets/agents/cursor.svg"
-                    width="48"
-                    height="48"
-                    alt=""
-                  />
-                </div>
-                <strong>Cursor</strong><span>Worker</span>
-              </div>
-              <div class="participant participant-antigravity">
-                <div class="participant-avatar">
-                  <img
-                    class="agent-logo icon-antigravity"
-                    src="/assets/agents/antigravity.svg"
-                    width="48"
-                    height="48"
-                    alt=""
-                  />
-                </div>
-                <strong>Antigravity</strong><span>Worker</span>
-              </div>
-              <div class="participant participant-kiro">
-                <div class="participant-avatar">
-                  <img
-                    class="agent-logo icon-kiro"
-                    src="/assets/agents/kiro.svg"
-                    width="48"
-                    height="48"
-                    alt=""
-                  />
-                </div>
-                <strong>Kiro</strong><span>Worker</span>
-              </div>
+          <figure class="team-studio">
+            <div
+              class="studio-scene"
+              role="img"
+              aria-label="Five coding agents share a worktable. This example shows Claude Code, Codex, Cursor, Antigravity and Kiro."
+            >
+              <img
+                class="studio-furniture"
+                src="/assets/team-studio.svg"
+                width="540"
+                height="370"
+                alt=""
+              />
+              <img
+                class="studio-agent studio-claude"
+                src="/assets/agents/claude-code.png"
+                alt=""
+              />
+              <img
+                class="studio-agent studio-codex"
+                src="/assets/agents/codex.png"
+                alt=""
+              />
+              <img
+                class="studio-agent studio-cursor"
+                src="/assets/agents/cursor.svg"
+                alt=""
+              />
+              <img
+                class="studio-agent studio-antigravity"
+                src="/assets/agents/antigravity.svg"
+                alt=""
+              />
+              <img
+                class="studio-agent studio-kiro"
+                src="/assets/agents/kiro.svg"
+                alt=""
+              />
             </div>
-            <p class="team-caption">
-              Choose the coordinator and workers for your project
-            </p>
-          </div>
+            <figcaption>
+              <strong>Example virtual team</strong>
+              <span>Choose the coordinator and workers for each project.</span>
+            </figcaption>
+          </figure>
         </div>
       </section>
       <section class="section" id="how-it-works">
@@ -559,7 +521,7 @@ java -jar /path/to/steam/target/steam.jar</code></pre>
         <div class="footer-brand">
           <a class="footer-lockup" href="/" aria-label="Speedle Steam Beta"
             ><img
-              src="/assets/Speedle_logo_home_bold.svg"
+              src="/assets/Speedle_logo_home_bold.svg?v=20261202-2"
               width="304"
               height="104"
               alt="Speedle"
@@ -643,6 +605,26 @@ java -jar /path/to/steam/target/steam.jar</code></pre>
               >
             </li>
           </ul>
+          <div class="footer-tools">
+            <span class="footer-tools-label">From our toolbox</span>
+            <a class="footer-tool" href="/">
+              <img
+                src="/assets/speedle-mark-steam.svg"
+                width="24"
+                height="24"
+                alt=""
+              />
+              <span class="footer-tool-copy"
+                ><span class="footer-tool-name"
+                  >Speedle Steam
+                  <small class="footer-tool-beta">Beta</small></span
+                ><span class="footer-tool-description"
+                  >A virtual team of coding agents</span
+                ></span
+              >
+              <span class="footer-tool-arrow" aria-hidden="true">↗</span>
+            </a>
+          </div>
         </nav>
       </div>
       <div class="wrap footer-bar">

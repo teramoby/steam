@@ -18,7 +18,8 @@ public record PullRequestFeedback(
         PullRequestInfo pr,
         List<PrFeedbackItem> items,
         Map<String, FindingDisposition> dispositions,
-        String fingerprint
+        String fingerprint,
+        List<ReviewCompletion> completions
 ) {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -26,17 +27,34 @@ public record PullRequestFeedback(
         Objects.requireNonNull(pr, "pr");
         items = items == null ? List.of() : List.copyOf(items);
         dispositions = dispositions == null ? Map.of() : Map.copyOf(dispositions);
+        completions = completions == null ? List.of() : List.copyOf(completions);
         if (fingerprint == null || fingerprint.isBlank()) {
-            fingerprint = computeFingerprint(pr, items, dispositions);
+            fingerprint = computeFingerprint(pr, items, dispositions, completions);
         }
+    }
+
+    /** Feedback without verified official-review completion evidence, so it can never satisfy that gate. */
+    public PullRequestFeedback(PullRequestInfo pr, List<PrFeedbackItem> items,
+                               Map<String, FindingDisposition> dispositions, String fingerprint) {
+        this(pr, items, dispositions, fingerprint, List.of());
     }
 
     public static String computeFingerprint(
             PullRequestInfo pr, List<PrFeedbackItem> items, Map<String, FindingDisposition> dispositions
     ) {
+        return computeFingerprint(pr, items, dispositions, List.of());
+    }
+
+    public static String computeFingerprint(
+            PullRequestInfo pr, List<PrFeedbackItem> items, Map<String, FindingDisposition> dispositions,
+            List<ReviewCompletion> completions
+    ) {
         // A JSON array provides unambiguous boundaries. Sorting makes paging and arrival order immaterial.
         List<String> sortedItems = items.stream().map(PullRequestFeedback::encode).sorted().toList();
-        String snapshot = encode(new Object[] {pr.headSha(), sortedItems, new TreeMap<>(dispositions)});
+        List<String> sortedCompletions = completions.stream().map(PullRequestFeedback::encode).sorted().toList();
+        String snapshot = sortedCompletions.isEmpty()
+                ? encode(new Object[] {pr.headSha(), sortedItems, new TreeMap<>(dispositions)})
+                : encode(new Object[] {pr.headSha(), sortedItems, new TreeMap<>(dispositions), sortedCompletions});
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(snapshot.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest);

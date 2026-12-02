@@ -645,19 +645,9 @@ class PrWorkflowOrchestratorTest {
             PullRequestInfo info = pr.info();
             List<PrFeedbackItem> items = new ArrayList<>(pr.items);
             Map<String, FindingDisposition> dispositions = new HashMap<>(pr.dispositions);
-            String botId = "official-bot-" + info.headSha();
-            boolean hasBot = items.stream().anyMatch(item ->
-                    (item.sourceType() == SourceType.CODEX || item.sourceType() == SourceType.GITHUB_REVIEWER)
-                            && info.headSha().equalsIgnoreCase(item.commitSha()));
-            if (!hasBot) {
-                items.add(new PrFeedbackItem(botId, SourceType.CODEX, "chatgpt-codex-connector[bot]",
-                        "Official Codex review for " + info.headSha(), null, null, null, true,
-                        FindingPriority.P3, info.headSha(), null));
-                dispositions.putIfAbsent(botId, new FindingDisposition(botId, FindingDisposition.Status.FIXED,
-                        FindingPriority.P3, "Official bot review present for the current head.",
-                        info.headSha(), "chatgpt-codex-connector[bot]", null));
-            }
-            return new PullRequestFeedback(info, items, dispositions, null);
+            var completion = new io.speedle.steam.model.ReviewCompletion(io.speedle.steam.model.ReviewCompletion.Source.CODEX,
+                    info.headSha(), "chatgpt-codex-connector[bot]", "official-bot-" + info.headSha(), null);
+            return new PullRequestFeedback(info, items, dispositions, null, List.of(completion));
         }
 
         @Override

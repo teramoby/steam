@@ -12,6 +12,7 @@ import io.speedle.steam.model.PrFeedbackItem;
 import io.speedle.steam.model.PrFeedbackItem.SourceType;
 import io.speedle.steam.model.PullRequestFeedback;
 import io.speedle.steam.model.PullRequestInfo;
+import io.speedle.steam.model.ReviewCompletion;
 import io.speedle.steam.pr.PrReadinessEvaluator.ReadinessInput;
 import io.speedle.steam.pr.PrReadinessEvaluator.ReadinessResult;
 import java.util.List;
@@ -40,19 +41,11 @@ class PrReadinessEvaluatorTest {
 
     private static PullRequestFeedback feedback(String sha, List<PrFeedbackItem> items,
                                                 Map<String, FindingDisposition> dispositions) {
-        java.util.ArrayList<PrFeedbackItem> all = new java.util.ArrayList<>(items);
-        java.util.HashMap<String, FindingDisposition> disp = new java.util.HashMap<>(dispositions);
-        boolean hasBot = all.stream().anyMatch(item ->
-                (item.sourceType() == SourceType.CODEX || item.sourceType() == SourceType.GITHUB_REVIEWER)
-                        && sha.equalsIgnoreCase(item.commitSha()));
-        if (!hasBot) {
-            String botId = "bot-" + sha;
-            all.add(new PrFeedbackItem(botId, SourceType.CODEX, "chatgpt-codex-connector[bot]",
-                    "Official Codex review", null, null, null, true, FindingPriority.P3, sha, null));
-            disp.putIfAbsent(botId, new FindingDisposition(botId, Status.FIXED, FindingPriority.P3,
-                    "Official bot review present for the current head.", sha, "bot", null));
-        }
-        return new PullRequestFeedback(pr(sha), all, disp, null);
+        return new PullRequestFeedback(pr(sha), items, dispositions, null, List.of(completion(sha)));
+    }
+
+    private static ReviewCompletion completion(String sha) {
+        return new ReviewCompletion(ReviewCompletion.Source.CODEX, sha, "chatgpt-codex-connector[bot]", "bot-" + sha, null);
     }
 
     private static CoordinatorPrReview approved() {
@@ -245,5 +238,45 @@ class PrReadinessEvaluatorTest {
         ReadinessResult r = eval(fb, approved());
         assertThat(r.ready()).isFalse();
         assertThat(r.blockingReasons()).anyMatch(s -> s.contains("ReviewBot") || s.contains("Codex"));
+    }
+
+    @Test
+    void botCommentWithoutCompletionEvidenceDoesNotSatisfyReview() {
+        var botComment = new PrFeedbackItem("c", SourceType.CODEX, "chatgpt-codex-connector[bot]", "looks fine", null, null,
+                null, false, FindingPriority.P3, SHA, null);
+        var disp = Map.of("c", disp("c", Status.FIXED, "ok"));
+        ReadinessResult r = eval(new PullRequestFeedback(pr(SHA), List.of(botComment), disp, null), approved());
+        assertThat(r.ready()).isFalse();
+        assertThat(r.blockingReasons()).anyMatch(s -> s.contains("ReviewBot or Codex"));
+    }
+
+    @Test
+    void completionForAnotherHeadDoesNotSatisfyReview() {
+        PullRequestFeedback fb = new PullRequestFeedback(pr(SHA), List.of(), Map.of(), null, List.of(completion("def456")));
+        assertThat(eval(fb, approved()).ready()).isFalse();
+    }
+
+    @Test
+    void fixedDispositionWithoutCommitIsNotResolved() {
+        var noCommit = new FindingDisposition("f1", Status.FIXED, FindingPriority.P3, "done", null, "steam", "c1");
+        ReadinessResult r = eval(feedback(SHA, List.of(item("f1", FindingPriority.P3, true)), Map.of("f1", noCommit)),
+                approved());
+        assertThat(r.ready()).isFalse();
+        assertThat(r.unresolvedFindings()).hasSize(1);
+    }
+
+    @Test
+    void closedPullRequestIsNotReady() {
+        var closed = new PullRequestInfo(7, "u", "feat", "main", SHA, "MERGED", true, "ok");
+        var fb = new PullRequestFeedback(closed, List.of(), Map.of(), null, List.of(completion(SHA)));
+        assertThat(eval(fb, approved()).ready()).isFalse();
+    }
+
+    @Test
+    void newCompletionAfterReviewRequiresReassessment() {
+        var reviewed = new PullRequestFeedback(pr(SHA), List.of(), Map.of(), null);
+        var latest = feedback(SHA, List.of(), Map.of());
+        var result = evaluator.evaluate(new ReadinessInput("claude", "codex", true, SHA, approved(), SHA, reviewed, latest));
+        assertThat(result.needsReassessment()).isTrue();
     }
 }

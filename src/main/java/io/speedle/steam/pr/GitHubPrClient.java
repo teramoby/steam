@@ -33,6 +33,7 @@ public interface GitHubPrClient {
 
     PullRequestInfo createPullRequest(Path repoRoot, CreatePrRequest request);
 
+    /** Returns the complete diff. Throws when it exceeds {@code maxChars}; it never returns a clipped diff. */
     String getPullRequestDiff(Path repoRoot, int prNumber, int maxChars);
 
     PullRequestFeedback getPullRequestFeedback(Path repoRoot, int prNumber);

@@ -64,6 +64,9 @@ public final class PrReadinessEvaluator {
                 || !Objects.equals(head, input.coordinatorReviewedHeadSha())) {
             reasons.add("Coordinator approval is required for the reviewed PR head.");
         }
+        if (reviewed != null && !"OPEN".equalsIgnoreCase(reviewed.pr().state())) {
+            reasons.add("The pull request must be open to merge.");
+        }
         if (reviewed != null && !Boolean.TRUE.equals(reviewed.pr().checksPassed())) {
             reasons.add("CI checks must pass for the reviewed PR head before merge.");
         }
@@ -110,7 +113,7 @@ public final class PrReadinessEvaluator {
 
     private static boolean isResolved(String id, FindingDisposition disposition, Map<String, String> rejected) {
         return disposition != null && id.equals(disposition.findingId()) && !rejected.containsKey(id)
-                && (disposition.status() == FindingDisposition.Status.FIXED
+                && (disposition.status() == FindingDisposition.Status.FIXED && !isBlank(disposition.commitSha())
                 || (disposition.status() == FindingDisposition.Status.INAPPLICABLE && !isBlank(disposition.reason())));
     }
 
@@ -119,24 +122,18 @@ public final class PrReadinessEvaluator {
                 || !Objects.equals(reviewed.pr().headSha(), latest.pr().headSha())
                 || !reviewed.fingerprint().equals(latest.fingerprint())
                 || !reviewed.dispositions().equals(latest.dispositions())
+                || !new HashSet<>(reviewed.completions()).equals(new HashSet<>(latest.completions()))
                 || reviewed.items().size() != latest.items().size()
                 || !new HashSet<>(reviewed.items()).equals(new HashSet<>(latest.items()));
     }
 
+    /** Only verified structured completion records for the exact current head count. */
     private static boolean hasOfficialBotReview(PullRequestFeedback feedback, String head) {
         if (isBlank(head)) {
             return false;
         }
-        for (PrFeedbackItem item : feedback.items()) {
-            if (item.sourceType() != PrFeedbackItem.SourceType.CODEX
-                    && item.sourceType() != PrFeedbackItem.SourceType.GITHUB_REVIEWER) {
-                continue;
-            }
-            if (head.equalsIgnoreCase(item.commitSha())) {
-                return true;
-            }
-        }
-        return false;
+        return feedback.completions().stream().anyMatch(completion -> completion.source() != null
+                && head.equalsIgnoreCase(completion.commitSha()));
     }
 
     private static boolean isBlank(String value) {

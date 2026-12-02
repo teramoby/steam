@@ -11,6 +11,8 @@ import io.speedle.steam.model.PrFeedbackItem;
 import io.speedle.steam.model.PrFeedbackItem.SourceType;
 import io.speedle.steam.model.PullRequestFeedback;
 import io.speedle.steam.model.PullRequestInfo;
+import io.speedle.steam.model.ReviewCompletion;
+import io.speedle.steam.model.ReviewCompletion.Source;
 
 import io.speedle.steam.util.ChildEnvironment;
 import java.io.IOException;
@@ -19,6 +21,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -59,6 +63,16 @@ public final class GhCliPrClient implements GitHubPrClient {
     private static final Pattern SELF_REVIEW_ERROR = Pattern.compile(
             "(?:cannot|can not|can't)\\s+(?:approve|request changes on)\\s+your own pull request",
             Pattern.CASE_INSENSITIVE);
+    // Identity and markers published by .github/codex/reviewbot_github.js (publishReview).
+    private static final String REVIEWBOT_LOGIN = "github-actions[bot]";
+    private static final Pattern REVIEWBOT_MARKER = Pattern.compile("^<!-- steam-reviewbot:([0-9a-fA-F]{40}) -->\\n");
+    private static final String REVIEWBOT_CLEAN = "<!-- reviewbot-verdict:no-actionable-findings -->";
+    private static final String REVIEWBOT_ACTIONABLE = "<!-- reviewbot-verdict:actionable-findings -->";
+    private static final Pattern REVIEWBOT_FINDING_HEADING = Pattern.compile("(?m)^#{2,6}\\s*\\[P[0-3]\\]");
+    // The official Codex GitHub connector summary comment.
+    private static final String CODEX_LOGIN = "chatgpt-codex-connector[bot]";
+    private static final Pattern CODEX_STATE = Pattern.compile("<!--\\s*codex-review-state:v1\\s+(\\{.*?\\})\\s*-->", Pattern.DOTALL);
+    private static final Pattern FULL_SHA = Pattern.compile("[0-9a-fA-F]{40}");
     private static final String COMMENT_FIELDS = "id body createdAt state line originalLine commit { oid } author { login __typename }";
     // gh paginates the first pageInfo it sees. Alias the nested one and page those replies separately.
     private static final String THREADS_QUERY = """
@@ -142,7 +156,7 @@ public final class GhCliPrClient implements GitHubPrClient {
         if (!array.isArray() || array.isEmpty()) {
             return java.util.Optional.empty();
         }
-        return java.util.Optional.of(toPullRequestInfo(array.get(0)));
+        return java.util.Optional.of(toPullRequestInfo(array.get(0), null));
     }
 
     @Override
@@ -169,28 +183,56 @@ public final class GhCliPrClient implements GitHubPrClient {
             throw new IllegalArgumentException("maxChars must be nonnegative");
         }
         String diff = run(repoRoot, "read pull request diff", "gh", "pr", "diff", Integer.toString(prNumber));
-        if (diff.length() <= maxChars) {
-            return diff;
+        if (diff.length() > maxChars) {
+            // A clipped diff must never be reviewed as if it were complete.
+            throw new IllegalStateException("Pull request diff has " + diff.length() + " characters, which exceeds the "
+                    + maxChars + " character limit. Refusing to return a truncated diff.");
         }
-        int end = maxChars;
-        if (end > 0 && Character.isSurrogatePair(diff.charAt(end - 1), diff.charAt(end))) {
-            end--;
-        }
-        return diff.substring(0, end);
+        return diff;
     }
 
     @Override
     public PullRequestFeedback getPullRequestFeedback(Path repoRoot, int prNumber) {
         PullRequestInfo pr = viewPullRequest(repoRoot, Integer.toString(prNumber));
+        String viewer = authenticatedLogin(repoRoot);
         List<PrFeedbackItem> comments = new ArrayList<>();
+        Set<String> receiptIds = new HashSet<>();
+        List<ReviewCompletion> completions = new ArrayList<>();
+        List<CodexReceipt> codexReceipts = new ArrayList<>();
         for (JsonNode review : restPages(repoRoot, "read pull request reviews", REPO + "pulls/" + prNumber + "/reviews")) {
-            if (!"PENDING".equals(field(review, "state"))) {
-                comments.add(restComment(review, SourceType.REVIEW_SUMMARY, "submitted_at"));
+            if ("PENDING".equals(field(review, "state"))) {
+                continue;
+            }
+            PrFeedbackItem item = restComment(review, SourceType.REVIEW_SUMMARY, "submitted_at");
+            comments.add(item);
+            ReviewBotReceipt receipt = reviewBotReceipt(review);
+            if (receipt != null) {
+                if (receipt.clean()) {
+                    receiptIds.add(item.id());
+                }
+                if (receipt.commit().equalsIgnoreCase(pr.headSha())) {
+                    completions.add(new ReviewCompletion(Source.REVIEWBOT, receipt.commit(), REVIEWBOT_LOGIN,
+                            item.id(), item.createdAt()));
+                }
             }
         }
         for (JsonNode comment : restPages(repoRoot, "read pull request comments", REPO + "issues/" + prNumber + "/comments")) {
-            comments.add(restComment(comment, SourceType.ISSUE_COMMENT, "created_at"));
+            PrFeedbackItem item = restComment(comment, SourceType.ISSUE_COMMENT, "created_at");
+            comments.add(item);
+            CodexReceipt receipt = codexReceipt(comment, item);
+            if (receipt != null) {
+                codexReceipts.add(receipt);
+                if (!receipt.unresolved()) {
+                    receiptIds.add(item.id());
+                }
+            }
         }
+        // Only the newest official Codex state counts, so a later running or failing state revokes earlier completion.
+        codexReceipts.stream().max(Comparator.comparing((CodexReceipt r) -> r.item().createdAt(),
+                        Comparator.nullsFirst(Comparator.naturalOrder())).thenComparing(r -> r.item().id()))
+                .filter(r -> r.completedFor(pr.headSha()))
+                .ifPresent(r -> completions.add(new ReviewCompletion(Source.CODEX, r.item().commitSha(), CODEX_LOGIN,
+                        r.item().id(), r.item().createdAt())));
         addInlineComments(repoRoot, prNumber, comments);
         comments.sort(Comparator.comparing(PrFeedbackItem::createdAt, Comparator.nullsFirst(Comparator.naturalOrder()))
                 .thenComparing(PrFeedbackItem::id));
@@ -198,24 +240,124 @@ public final class GhCliPrClient implements GitHubPrClient {
         List<PrFeedbackItem> findings = new ArrayList<>();
         Map<String, FindingDisposition> dispositions = new HashMap<>();
         for (PrFeedbackItem comment : comments) {
-            List<FindingDisposition> markers = FindingDisposition.parseMarkers(comment.body());
+            // Steam records dispositions through the authenticated account. A marker posted by anyone else is
+            // ordinary feedback, so it can neither resolve a finding nor hide itself.
+            boolean trusted = isAuthenticatedAuthor(comment, viewer);
+            List<FindingDisposition> markers = trusted ? FindingDisposition.parseMarkers(comment.body()) : List.of();
             for (FindingDisposition marker : markers) {
-                String recordedBy = isBlank(marker.recordedBy()) ? comment.author() : marker.recordedBy();
                 dispositions.put(marker.findingId(), new FindingDisposition(marker.findingId(), marker.status(),
-                        marker.priority(), marker.reason(), marker.commitSha(), recordedBy, comment.id()));
+                        marker.priority(), marker.reason(), marker.commitSha(), comment.author(), comment.id()));
             }
             List<PrFeedbackItem> structured = structuredFindings(comment);
             if (!structured.isEmpty()) {
                 findings.addAll(structured);
-            } else if (markers.isEmpty() && !comment.body().isBlank() && !isSteamReviewSummary(comment)) {
+            } else if (markers.isEmpty() && !comment.body().isBlank() && !receiptIds.contains(comment.id())
+                    && !isSteamReviewSummary(comment, viewer)) {
                 findings.add(comment);
             }
         }
         // Include original comment bodies and disposition replies. The gate's own
         // final approval adds no findings, and may arrive as COMMENT for the PR owner.
+        List<ReviewCompletion> verified = List.copyOf(completions);
         String fingerprint = PullRequestFeedback.computeFingerprint(pr, comments.stream()
-                .filter(comment -> !isFinalApproval(comment)).toList(), dispositions);
-        return new PullRequestFeedback(pr, findings, dispositions, fingerprint);
+                .filter(comment -> !isFinalApproval(comment, viewer)).toList(), dispositions, verified);
+        return new PullRequestFeedback(pr, findings, dispositions, fingerprint, verified);
+    }
+
+    private String authenticatedLogin(Path repoRoot) {
+        CommandResult result = execute(repoRoot, List.of("gh", "api", "user"));
+        if (result.exitCode() != 0) {
+            return null;
+        }
+        try {
+            String login = field(parseJson(result.stdout()), "login");
+            return isBlank(login) ? null : login;
+        } catch (IllegalStateException e) {
+            return null;
+        }
+    }
+
+    private static boolean isAuthenticatedAuthor(PrFeedbackItem comment, String viewer) {
+        return !isBlank(viewer) && viewer.equalsIgnoreCase(comment.author());
+    }
+
+    private record ReviewBotReceipt(String commit, boolean clean) {}
+
+    /** Recognizes a ReviewBot formal review exactly as the trusted publisher writes it, else null. */
+    private static ReviewBotReceipt reviewBotReceipt(JsonNode review) {
+        JsonNode actor = review.path("user");
+        String body = review.path("body").asText("");
+        var marker = REVIEWBOT_MARKER.matcher(body);
+        if (!REVIEWBOT_LOGIN.equals(field(actor, "login")) || !"Bot".equals(field(actor, "type"))
+                || !"COMMENTED".equals(field(review, "state")) || !marker.find()) {
+            return null;
+        }
+        String commit = marker.group(1);
+        if (!commit.equalsIgnoreCase(field(review, "commit_id"))
+                || !body.contains("_Reviewed commit: `" + commit + "`_")) {
+            return null;
+        }
+        int clean = occurrences(body, REVIEWBOT_CLEAN);
+        int actionable = occurrences(body, REVIEWBOT_ACTIONABLE);
+        if (clean + actionable != 1) {
+            return null;
+        }
+        return new ReviewBotReceipt(commit, clean == 1 && !REVIEWBOT_FINDING_HEADING.matcher(body).find());
+    }
+
+    private static int occurrences(String text, String needle) {
+        int count = 0;
+        for (int at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length())) {
+            count++;
+        }
+        return count;
+    }
+
+    private record CodexReceipt(PrFeedbackItem item, JsonNode state) {
+        boolean unresolved() {
+            return state.path("code_review").path("has_unresolved_findings").asBoolean(false)
+                    || state.path("security_review").path("has_unresolved_findings").asBoolean(false);
+        }
+
+        boolean completedFor(String head) {
+            return !isBlank(head) && FULL_SHA.matcher(head).matches() && reviewDone(state.path("code_review"), head)
+                    && (state.path("security_review").isMissingNode() || state.path("security_review").isNull()
+                    || reviewDone(state.path("security_review"), head));
+        }
+
+        private static boolean reviewDone(JsonNode review, String head) {
+            String sha = field(review, "commit_sha");
+            return "completed".equals(field(review, "status")) && sha != null && FULL_SHA.matcher(sha).matches()
+                    && sha.equalsIgnoreCase(head) && review.path("has_unresolved_findings").isBoolean()
+                    && !review.path("has_unresolved_findings").asBoolean();
+        }
+    }
+
+    /** Parses the connector's state record, accepted only from the official bot actor. */
+    private static CodexReceipt codexReceipt(JsonNode comment, PrFeedbackItem item) {
+        JsonNode actor = comment.path("user");
+        if (!CODEX_LOGIN.equals(field(actor, "login")) || !"Bot".equals(field(actor, "type"))) {
+            return null;
+        }
+        var matcher = CODEX_STATE.matcher(item.body());
+        if (!matcher.find()) {
+            return null;
+        }
+        String json = matcher.group(1);
+        if (matcher.find()) {
+            return null;
+        }
+        try {
+            JsonNode state = JSON.readTree(json);
+            if (!state.path("code_review").isObject()) {
+                return null;
+            }
+            String sha = field(state.path("code_review"), "commit_sha");
+            return new CodexReceipt(new PrFeedbackItem(item.id(), item.sourceType(), item.author(), item.body(), null, null,
+                    null, false, item.priority(), sha, item.createdAt()), state);
+        } catch (JsonProcessingException e) {
+            return null;
+        }
     }
 
     @Override
@@ -300,10 +442,38 @@ public final class GhCliPrClient implements GitHubPrClient {
 
     private PullRequestInfo viewPullRequest(Path repoRoot, String ref) {
         JsonNode metadata = parseJson(run(repoRoot, "read pull request metadata", "gh", "pr", "view", ref, "--json", PR_FIELDS));
-        return toPullRequestInfo(metadata);
+        Set<String> required = null;
+        for (JsonNode check : metadata.path("statusCheckRollup")) {
+            if ("SKIPPED".equals(outcome(check))) {
+                required = requiredChecks(repoRoot, ref);
+                break;
+            }
+        }
+        return toPullRequestInfo(metadata, required);
     }
 
-    private static PullRequestInfo toPullRequestInfo(JsonNode metadata) {
+    /** Names of required checks, or null when branch protection could not be determined. */
+    private Set<String> requiredChecks(Path repoRoot, String ref) {
+        CommandResult result = execute(repoRoot, List.of("gh", "pr", "checks", ref, "--required", "--json", "name"));
+        if (result.exitCode() != 0) {
+            return result.message().toLowerCase(Locale.ROOT).contains("no required checks") ? Set.of() : null;
+        }
+        try {
+            Set<String> names = new HashSet<>();
+            requireArray(parseJson(result.stdout().isBlank() ? "[]" : result.stdout()))
+                    .forEach(check -> names.add(check.path("name").asText("")));
+            return names;
+        } catch (IllegalStateException e) {
+            return null;
+        }
+    }
+
+    private static String outcome(JsonNode check) {
+        String outcome = check.path("conclusion").asText("");
+        return outcome.isBlank() ? check.path("state").asText("") : outcome;
+    }
+
+    private static PullRequestInfo toPullRequestInfo(JsonNode metadata, Set<String> requiredChecks) {
         int number = metadata.path("number").asInt();
         if (number <= 0) {
             throw new IllegalStateException("GitHub response is missing the pull request number");
@@ -311,22 +481,29 @@ public final class GhCliPrClient implements GitHubPrClient {
         int passed = 0;
         int failed = 0;
         int pending = 0;
+        int skipped = 0;
         for (JsonNode check : metadata.path("statusCheckRollup")) {
-            String outcome = check.path("conclusion").asText("");
-            if (outcome.isBlank()) {
-                outcome = check.path("state").asText("");
-            }
-            switch (outcome) {
-                case "SUCCESS", "NEUTRAL", "SKIPPED" -> passed++;
-                case "", "PENDING", "EXPECTED" -> pending++;
+            String name = check.path("name").asText(check.path("context").asText(""));
+            switch (outcome(check)) {
+                case "SUCCESS" -> passed++;
+                // A skipped or neutral run is not evidence unless the check is known not to be required.
+                case "NEUTRAL", "SKIPPED" -> {
+                    if (requiredChecks != null && !requiredChecks.contains(name)) {
+                        skipped++;
+                    } else {
+                        failed++;
+                    }
+                }
+                case "", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED" -> pending++;
                 default -> failed++;
             }
         }
-        boolean hasChecks = passed + failed + pending > 0;
+        boolean hasChecks = passed + failed + pending + skipped > 0;
         return new PullRequestInfo(number, requiredText(metadata, "url"), field(metadata, "headRefName"),
                 field(metadata, "baseRefName"), requiredText(metadata, "headRefOid"), requiredText(metadata, "state"),
-                hasChecks ? failed == 0 && pending == 0 : null,
-                hasChecks ? "%d passed, %d failed, %d pending".formatted(passed, failed, pending) : "No checks reported");
+                hasChecks ? failed == 0 && pending == 0 && passed > 0 : null,
+                hasChecks ? "%d passed, %d failed, %d pending, %d skipped".formatted(passed, failed, pending, skipped)
+                        : "No checks reported");
     }
 
     private List<JsonNode> restPages(Path repoRoot, String operation, String endpoint) {
@@ -393,16 +570,17 @@ public final class GhCliPrClient implements GitHubPrClient {
         if (body.contains(CROSS_REVIEWER)) {
             return SourceType.CROSS_REVIEWER;
         }
+        // Authoritative actor type and exact login only. A human account named "codex" is not the connector.
         String login = author == null ? "" : author.toLowerCase(Locale.ROOT);
-        if (login.replace("[bot]", "").matches("codex|chatgpt-codex-connector")) {
+        if (!"Bot".equals(actorType)) {
+            return type;
+        }
+        if (login.replace("[bot]", "").equals("chatgpt-codex-connector")) {
             return SourceType.CODEX;
         }
-        if ("Bot".equals(actorType) || login.endsWith("[bot]") || login.equals("copilot")
-                || login.equals("github") || login.equals("github-reviewer")) {
-            return SourceType.GITHUB_REVIEWER;
-        }
-        return type;
+        return SourceType.GITHUB_REVIEWER;
     }
+
 
     private static List<PrFeedbackItem> structuredFindings(PrFeedbackItem comment) {
         List<PrFeedbackItem> findings = new ArrayList<>();
@@ -440,16 +618,16 @@ public final class GhCliPrClient implements GitHubPrClient {
         return text == null ? "" : text.replace("<!--", "&lt;!--");
     }
 
-    private static boolean isFinalApproval(PrFeedbackItem comment) {
-        return isSteamReviewSummary(comment) && comment.sourceType() == SourceType.COORDINATOR
+    private static boolean isFinalApproval(PrFeedbackItem comment, String viewer) {
+        return isSteamReviewSummary(comment, viewer) && comment.sourceType() == SourceType.COORDINATOR
                 && comment.body().startsWith(COORDINATOR + "\n" + REVIEW_SUMMARY + "\n\n"
                         + COORDINATOR + "\n" + FINAL_APPROVAL_MARKER + "\n")
                 && !FINDING_MARKER.matcher(comment.body()).find()
                 && FindingDisposition.parseMarkers(comment.body()).isEmpty();
     }
 
-    private static boolean isSteamReviewSummary(PrFeedbackItem comment) {
-        return comment.threadId() == null && !isBlank(comment.commitSha())
+    private static boolean isSteamReviewSummary(PrFeedbackItem comment, String viewer) {
+        return isAuthenticatedAuthor(comment, viewer) && comment.threadId() == null && !isBlank(comment.commitSha())
                 && (comment.body().startsWith(COORDINATOR + "\n" + REVIEW_SUMMARY + "\n")
                 || comment.body().startsWith(CROSS_REVIEWER + "\n" + REVIEW_SUMMARY + "\n"));
     }

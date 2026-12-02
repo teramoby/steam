@@ -16,6 +16,7 @@ import io.speedle.steam.model.ReviewCompletion.Source;
 
 import io.speedle.steam.util.ChildEnvironment;
 import java.io.IOException;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -156,7 +157,8 @@ public final class GhCliPrClient implements GitHubPrClient {
         if (!array.isArray() || array.isEmpty()) {
             return java.util.Optional.empty();
         }
-        return java.util.Optional.of(toPullRequestInfo(array.get(0), null));
+        return java.util.Optional.of(toPullRequestInfo(array.get(0),
+                requiredChecks(repoRoot, field(array.get(0), "baseRefName"))));
     }
 
     @Override
@@ -222,7 +224,7 @@ public final class GhCliPrClient implements GitHubPrClient {
             CodexReceipt receipt = codexReceipt(comment, item);
             if (receipt != null) {
                 codexReceipts.add(receipt);
-                if (!receipt.unresolved()) {
+                if (!receipt.unresolved() && FindingPriority.parseFromText(item.body()).isEmpty()) {
                     receiptIds.add(item.id());
                 }
             }
@@ -442,30 +444,56 @@ public final class GhCliPrClient implements GitHubPrClient {
 
     private PullRequestInfo viewPullRequest(Path repoRoot, String ref) {
         JsonNode metadata = parseJson(run(repoRoot, "read pull request metadata", "gh", "pr", "view", ref, "--json", PR_FIELDS));
-        Set<String> required = null;
-        for (JsonNode check : metadata.path("statusCheckRollup")) {
-            if ("SKIPPED".equals(outcome(check))) {
-                required = requiredChecks(repoRoot, ref);
-                break;
-            }
-        }
-        return toPullRequestInfo(metadata, required);
+        return toPullRequestInfo(metadata, requiredChecks(repoRoot, field(metadata, "baseRefName")));
     }
 
-    /** Names of required checks, or null when branch protection could not be determined. */
-    private Set<String> requiredChecks(Path repoRoot, String ref) {
-        CommandResult result = execute(repoRoot, List.of("gh", "pr", "checks", ref, "--required", "--json", "name"));
-        if (result.exitCode() != 0) {
-            return result.message().toLowerCase(Locale.ROOT).contains("no required checks") ? Set.of() : null;
+    /**
+     * Names of the status checks the base branch requires, from classic branch protection plus active rulesets.
+     * Returns an empty set only when GitHub verifiably reports no requirement (including an unprotected branch),
+     * and null when it could not be determined, so an API error is never read as "nothing required".
+     */
+    private Set<String> requiredChecks(Path repoRoot, String baseBranch) {
+        if (isBlank(baseBranch)) {
+            return null;
         }
+        String branch = URLEncoder.encode(baseBranch, StandardCharsets.UTF_8).replace("+", "%20");
+        Set<String> names = new HashSet<>();
         try {
-            Set<String> names = new HashSet<>();
-            requireArray(parseJson(result.stdout().isBlank() ? "[]" : result.stdout()))
-                    .forEach(check -> names.add(check.path("name").asText("")));
-            return names;
+            CommandResult branchResult = execute(repoRoot, List.of("gh", "api", REPO + "branches/" + branch));
+            if (branchResult.exitCode() != 0) {
+                return null;
+            }
+            JsonNode info = parseJson(branchResult.stdout());
+            if (!info.path("protected").isBoolean()) {
+                return null;
+            }
+            if (info.path("protected").asBoolean()) {
+                JsonNode protection = info.path("protection");
+                if (!protection.isObject()) {
+                    return null;
+                }
+                JsonNode classic = protection.path("required_status_checks");
+                classic.path("contexts").forEach(c -> names.add(c.asText("")));
+                classic.path("checks").forEach(c -> names.add(c.path("context").asText("")));
+            }
+            CommandResult rulesResult = execute(repoRoot,
+                    List.of("gh", "api", "--paginate", "--slurp", REPO + "rules/branches/" + branch));
+            if (rulesResult.exitCode() != 0) {
+                return null;
+            }
+            for (JsonNode page : requireArray(parseJson(rulesResult.stdout()))) {
+                for (JsonNode rule : requireArray(page)) {
+                    if ("required_status_checks".equals(field(rule, "type"))) {
+                        rule.path("parameters").path("required_status_checks")
+                                .forEach(c -> names.add(c.path("context").asText("")));
+                    }
+                }
+            }
         } catch (IllegalStateException e) {
             return null;
         }
+        names.removeIf(String::isBlank);
+        return names;
     }
 
     private static String outcome(JsonNode check) {
@@ -473,6 +501,7 @@ public final class GhCliPrClient implements GitHubPrClient {
         return outcome.isBlank() ? check.path("state").asText("") : outcome;
     }
 
+    /** requiredChecks is null when the required set is unknown, which blocks the head. */
     private static PullRequestInfo toPullRequestInfo(JsonNode metadata, Set<String> requiredChecks) {
         int number = metadata.path("number").asInt();
         if (number <= 0) {
@@ -482,11 +511,17 @@ public final class GhCliPrClient implements GitHubPrClient {
         int failed = 0;
         int pending = 0;
         int skipped = 0;
+        Set<String> reported = new HashSet<>();
+        Set<String> succeeded = new HashSet<>();
         for (JsonNode check : metadata.path("statusCheckRollup")) {
             String name = check.path("name").asText(check.path("context").asText(""));
+            reported.add(name);
             switch (outcome(check)) {
-                case "SUCCESS" -> passed++;
-                // A skipped or neutral run is not evidence unless the check is known not to be required.
+                case "SUCCESS" -> {
+                    passed++;
+                    succeeded.add(name);
+                }
+                // A skipped or neutral run is not evidence unless the check is verifiably not required.
                 case "NEUTRAL", "SKIPPED" -> {
                     if (requiredChecks != null && !requiredChecks.contains(name)) {
                         skipped++;
@@ -498,12 +533,24 @@ public final class GhCliPrClient implements GitHubPrClient {
                 default -> failed++;
             }
         }
+        // Every required name must have reported success. A required check that has not reported yet is pending.
+        List<String> missing = requiredChecks == null ? List.of() : requiredChecks.stream()
+                .filter(name -> !reported.contains(name)).sorted().toList();
+        pending += missing.size();
         boolean hasChecks = passed + failed + pending + skipped > 0;
+        boolean ok = requiredChecks != null && failed == 0 && pending == 0 && passed > 0
+                && succeeded.containsAll(requiredChecks);
+        String summary = hasChecks ? "%d passed, %d failed, %d pending, %d skipped".formatted(passed, failed, pending, skipped)
+                : "No checks reported";
+        if (!missing.isEmpty()) {
+            summary += " (required checks not reported: " + String.join(", ", missing) + ")";
+        }
+        if (requiredChecks == null) {
+            summary += " (required checks could not be determined)";
+        }
         return new PullRequestInfo(number, requiredText(metadata, "url"), field(metadata, "headRefName"),
                 field(metadata, "baseRefName"), requiredText(metadata, "headRefOid"), requiredText(metadata, "state"),
-                hasChecks ? failed == 0 && pending == 0 && passed > 0 : null,
-                hasChecks ? "%d passed, %d failed, %d pending, %d skipped".formatted(passed, failed, pending, skipped)
-                        : "No checks reported");
+                hasChecks || requiredChecks == null || !requiredChecks.isEmpty() ? ok : null, summary);
     }
 
     private List<JsonNode> restPages(Path repoRoot, String operation, String endpoint) {

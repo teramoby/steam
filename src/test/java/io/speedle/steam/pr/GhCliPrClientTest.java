@@ -39,6 +39,15 @@ class GhCliPrClientTest {
         return new CommandResult(0, out, "");
     }
 
+    /** Unprotected base branch and no rulesets, as GitHub reports for a legacy repo. */
+    private static CommandResult gate(List<String> cmd) {
+        String joined = String.join(" ", cmd);
+        if (joined.contains("rules/branches/")) {
+            return ok("[[]]");
+        }
+        return joined.contains("/branches/") ? ok("{\"protected\":false}") : null;
+    }
+
     private static final String VIEW = """
             {"number":7,"url":"https://github.com/o/r/pull/7","headRefName":"feat","baseRefName":"main",
              "headRefOid":"abc1230000000000000000000000000000000000","state":"OPEN",
@@ -74,7 +83,7 @@ class GhCliPrClientTest {
     @Test
     void createPullRequestParsesMetadata() {
         GhCliPrClient c = client(cmd -> cmd.get(2).equals("create") ? ok("https://github.com/o/r/pull/7\n")
-                : cmd.contains("checks") ? ok("[]") : ok(VIEW));
+                : gate(cmd) != null ? gate(cmd) : ok(VIEW));
         PullRequestInfo info = c.createPullRequest(ROOT, new CreatePrRequest("feat", "main", "T", "B"));
         assertThat(calls.get(0)).containsSubsequence("gh", "pr", "create", "--head", "feat", "--base", "main",
                 "--title", "T", "--body", "B");
@@ -278,6 +287,9 @@ class GhCliPrClientTest {
             if (cmd.contains("list")) {
                 return ok("[" + VIEW + "]");
             }
+            if (gate(cmd) != null) {
+                return gate(cmd);
+            }
             throw new AssertionError("should reuse existing PR: " + cmd);
         });
         PullRequestInfo info = c.createOrReusePullRequest(ROOT, new CreatePrRequest("feat", "main", "T", "B"));
@@ -333,7 +345,7 @@ class GhCliPrClientTest {
     private PullRequestFeedback feedback(List<String> reviews, List<String> issues, String threads) {
         return client(cmd -> {
             String joined = String.join(" ", cmd);
-            if (cmd.contains("checks")) return ok("[]");
+            if (gate(cmd) != null) return gate(cmd);
             if (cmd.contains("view")) return ok(VIEW);
             if (joined.endsWith("api user")) return ok("{\"login\":\"steam\"}");
             if (joined.contains("graphql")) return ok(threads);
@@ -490,7 +502,7 @@ class GhCliPrClientTest {
     void feedbackFetchesAllPagesOfReviewsAndIssueComments() {
         var c = client(cmd -> {
             String joined = String.join(" ", cmd);
-            if (cmd.contains("checks")) return ok("[]");
+            if (gate(cmd) != null) return gate(cmd);
             if (cmd.contains("view")) return ok(VIEW);
             if (joined.endsWith("api user")) return ok("{\"login\":\"steam\"}");
             if (joined.contains("graphql")) return ok(NO_THREADS);
@@ -503,12 +515,14 @@ class GhCliPrClientTest {
         assertThat(fb.items()).extracting(i -> i.id()).containsExactly("I1");
         assertThat(fb.completions()).extracting(r -> r.source()).containsExactlyInAnyOrder(
                 io.speedle.steam.model.ReviewCompletion.Source.REVIEWBOT, io.speedle.steam.model.ReviewCompletion.Source.CODEX);
-        assertThat(calls).filteredOn(cmd -> cmd.contains("--paginate") && cmd.contains("--slurp")).hasSize(3);
+        assertThat(calls).filteredOn(cmd -> cmd.contains("--paginate") && cmd.contains("--slurp")
+                && cmd.stream().noneMatch(a -> a.contains("rules/branches/"))).hasSize(3);
     }
 
-    private PullRequestInfo viewWith(String rollup, Function<List<String>, CommandResult> checks) {
+    private PullRequestInfo viewWith(String rollup, Function<List<String>, CommandResult> gates) {
         return client(cmd -> {
-            if (cmd.contains("checks")) return checks.apply(cmd);
+            CommandResult g = gates.apply(cmd);
+            if (g != null) return g;
             if (cmd.contains("create")) return ok("https://github.com/o/r/pull/7\n");
             return ok("{\"number\":7,\"url\":\"https://github.com/o/r/pull/7\",\"headRefName\":\"feat\","
                     + "\"baseRefName\":\"main\",\"headRefOid\":\"" + SHA + "\",\"state\":\"OPEN\","
@@ -516,24 +530,116 @@ class GhCliPrClientTest {
         }).createPullRequest(ROOT, new CreatePrRequest("feat", "main", "T", "B"));
     }
 
+    private static Function<List<String>, CommandResult> requiring(String classicContexts, String rulesetContexts) {
+        return cmd -> {
+            String joined = String.join(" ", cmd);
+            if (joined.contains("rules/branches/")) {
+                return ok("[[{\"type\":\"deletion\"},{\"type\":\"required_status_checks\",\"parameters\":"
+                        + "{\"required_status_checks\":" + rulesetContexts + "}}]]");
+            }
+            if (joined.contains("/branches/")) {
+                return ok("{\"protected\":true,\"protection\":{\"enabled\":true,\"required_status_checks\":"
+                        + "{\"contexts\":" + classicContexts + ",\"checks\":[]}}}");
+            }
+            return null;
+        };
+    }
+
+    private static String run(String name, String conclusion) {
+        return "{\"name\":\"" + name + "\",\"conclusion\":\"" + conclusion + "\"}";
+    }
+
     @Test
     void checksMustHaveRealPassesAndNoFailurePendingOrRequiredSkip() {
-        var noRequired = (Function<List<String>, CommandResult>) cmd -> new CommandResult(1, "",
-                "no required checks reported on the 'feat' branch");
-        assertThat(viewWith("[{\"name\":\"a\",\"conclusion\":\"SUCCESS\"}]", noRequired).checksPassed()).isTrue();
-        assertThat(viewWith("[{\"name\":\"a\",\"conclusion\":\"SUCCESS\"},{\"name\":\"b\",\"conclusion\":\"FAILURE\"}]",
-                noRequired).checksPassed()).isFalse();
-        assertThat(viewWith("[{\"name\":\"a\",\"conclusion\":\"SUCCESS\"},{\"name\":\"b\",\"status\":\"IN_PROGRESS\"}]",
-                noRequired).checksPassed()).isFalse();
-        assertThat(viewWith("[{\"name\":\"a\",\"conclusion\":\"CANCELLED\"}]", noRequired).checksPassed()).isFalse();
-        assertThat(viewWith("[]", noRequired).checksPassed()).as("missing checks").isNull();
-        assertThat(viewWith("[{\"name\":\"a\",\"conclusion\":\"SKIPPED\"}]", noRequired).checksPassed())
-                .as("only skipped").isFalse();
-        // Skipped optional job beside a passing check is fine. A skipped required job is not.
-        var rollup = "[{\"name\":\"build\",\"conclusion\":\"SUCCESS\"},{\"name\":\"pages\",\"conclusion\":\"SKIPPED\"}]";
-        assertThat(viewWith(rollup, cmd -> ok("[{\"name\":\"build\"}]")).checksPassed()).isTrue();
-        assertThat(viewWith(rollup, cmd -> ok("[{\"name\":\"build\"},{\"name\":\"pages\"}]")).checksPassed()).isFalse();
-        assertThat(viewWith(rollup, cmd -> new CommandResult(1, "", "HTTP 500")).checksPassed())
-                .as("required checks unknown").isFalse();
+        Function<List<String>, CommandResult> none = cmd -> gate(cmd);
+        assertThat(viewWith("[" + run("a", "SUCCESS") + "]", none).checksPassed()).isTrue();
+        assertThat(viewWith("[" + run("a", "SUCCESS") + "," + run("b", "FAILURE") + "]", none).checksPassed()).isFalse();
+        assertThat(viewWith("[" + run("a", "SUCCESS") + ",{\"name\":\"b\",\"status\":\"IN_PROGRESS\"}]", none).checksPassed())
+                .isFalse();
+        assertThat(viewWith("[" + run("a", "CANCELLED") + "]", none).checksPassed()).isFalse();
+        assertThat(viewWith("[]", none).checksPassed()).as("no checks and none required").isNull();
+        assertThat(viewWith("[" + run("a", "SKIPPED") + "]", none).checksPassed()).as("only skipped").isFalse();
+        assertThat(viewWith("[" + run("a", "NEUTRAL") + "]", none).checksPassed()).as("only neutral").isFalse();
+    }
+
+    @Test
+    void requiredNamesComeFromBaseBranchAndAllMustSucceed() {
+        String onlyA = "[" + run("A", "SUCCESS") + "]";
+        var info = viewWith(onlyA, requiring("[\"A\",\"B\"]", "[]"));
+        assertThat(info.checksPassed()).as("B has not reported").isFalse();
+        assertThat(info.checksSummary()).contains("1 pending").contains("not reported: B");
+        // Same with the requirement coming from a ruleset, and from the union of both sources.
+        assertThat(viewWith(onlyA, requiring("[]", "[{\"context\":\"A\"},{\"context\":\"B\"}]")).checksPassed()).isFalse();
+        assertThat(viewWith(onlyA, requiring("[\"A\"]", "[{\"context\":\"B\"}]")).checksPassed()).isFalse();
+        String both = "[" + run("A", "SUCCESS") + "," + run("B", "SUCCESS") + "]";
+        assertThat(viewWith(both, requiring("[\"A\",\"B\"]", "[]")).checksPassed()).isTrue();
+        assertThat(viewWith("[" + run("A", "SUCCESS") + "," + run("B", "FAILURE") + "]", requiring("[\"A\",\"B\"]", "[]"))
+                .checksPassed()).isFalse();
+        assertThat(viewWith("[]", requiring("[\"A\"]", "[]")).checksPassed()).as("nothing reported yet").isFalse();
+        // Optional skipped or neutral jobs coexist with passing required jobs. A required one does not count.
+        var optional = "[" + run("A", "SUCCESS") + "," + run("pages", "SKIPPED") + "," + run("lint", "NEUTRAL") + "]";
+        assertThat(viewWith(optional, requiring("[\"A\"]", "[]")).checksPassed()).isTrue();
+        assertThat(viewWith(optional, requiring("[\"A\",\"pages\"]", "[]")).checksPassed()).isFalse();
+        assertThat(viewWith(optional, requiring("[\"A\",\"lint\"]", "[]")).checksPassed()).as("required NEUTRAL").isFalse();
+    }
+
+    @Test
+    void protectedBranchWithoutRequiredChecksAndUnprotectedBranchAreVerifiedNone() {
+        var ok = "[" + run("a", "SUCCESS") + "," + run("pages", "SKIPPED") + "]";
+        assertThat(viewWith(ok, cmd -> String.join(" ", cmd).contains("rules/branches/") ? ok("[[]]")
+                : String.join(" ", cmd).contains("/branches/")
+                ? ok("{\"protected\":true,\"protection\":{\"enabled\":true}}") : null).checksPassed()).isTrue();
+        assertThat(viewWith(ok, GhCliPrClientTest::gate).checksPassed()).isTrue();
+    }
+
+    @Test
+    void apiErrorsAreNotTreatedAsNoRequiredChecks() {
+        String passing = "[" + run("a", "SUCCESS") + "]";
+        var failing = new CommandResult(1, "", "HTTP 500");
+        assertThat(viewWith(passing, cmd -> String.join(" ", cmd).contains("/branches/") ? failing : null).checksPassed())
+                .as("branch lookup failed").isFalse();
+        var rulesFail = (Function<List<String>, CommandResult>) cmd -> String.join(" ", cmd).contains("rules/branches/")
+                ? failing : gate(cmd);
+        var info = viewWith(passing, rulesFail);
+        assertThat(info.checksPassed()).as("rules lookup failed").isFalse();
+        assertThat(info.checksSummary()).contains("could not be determined");
+        assertThat(viewWith(passing, cmd -> String.join(" ", cmd).contains("rules/branches/") ? ok("{}") : gate(cmd))
+                .checksPassed()).as("malformed rules").isFalse();
+        assertThat(viewWith("[" + run("a", "SKIPPED") + "]", rulesFail).checksPassed()).isFalse();
+        assertThat(viewWith(passing, cmd -> String.join(" ", cmd).contains("rules/branches/") ? gate(cmd)
+                : String.join(" ", cmd).contains("/branches/") ? ok("{\"protected\":true}") : null).checksPassed()).as("protected without detail").isFalse();
+    }
+
+    @Test
+    void lookupUsesBaseBranchAndNeverWrites() {
+        viewWith("[" + run("A", "SUCCESS") + "]", requiring("[\"A\"]", "[]"));
+        assertThat(calls).anySatisfy(c -> assertThat(String.join(" ", c)).endsWith("repos/{owner}/{repo}/branches/main"));
+        assertThat(calls).anySatisfy(c -> assertThat(String.join(" ", c)).endsWith("repos/{owner}/{repo}/rules/branches/main"));
+        assertThat(calls).noneMatch(c -> c.contains("merge") || c.contains("POST"));
+    }
+
+    @Test
+    void openPrLookupAppliesTheSameGate() {
+        String list = "[" + VIEW.replace("{\"conclusion\":\"SUCCESS\"},{\"conclusion\":\"SKIPPED\"}", run("A", "SUCCESS")) + "]";
+        var pr = client(cmd -> cmd.contains("list") ? ok(list) : requiring("[\"A\",\"B\"]", "[]").apply(cmd))
+                .findOpenPullRequest(ROOT, "feat", "main").orElseThrow();
+        assertThat(pr.checksPassed()).isFalse();
+    }
+
+    @Test
+    void informationalCodexReceiptIsNotAFindingButAmbiguousPriorityIs() {
+        var clean = feedback(List.of(), List.of(issueComment("IC1", CODEX, "Bot",
+                "Codex Review: Didn't find any major issues. Hooray!\n" + codexState(SHA, "completed", false),
+                "2026-01-01T00:00:01Z")));
+        assertThat(clean.items()).isEmpty();
+        assertThat(clean.completions()).hasSize(1);
+        var ambiguous = feedback(List.of(), List.of(issueComment("IC2", CODEX, "Bot",
+                "Codex Review: [P1] Race in worker cleanup.\n" + codexState(SHA, "completed", false),
+                "2026-01-01T00:00:01Z")));
+        assertThat(ambiguous.items()).extracting(i -> i.id()).containsExactly("IC2");
+        // A separate informational comment without priority from the same bot stays ordinary feedback.
+        var stateOnlyThenText = feedback(List.of(), List.of(issueComment("IC3", CODEX, "Bot",
+                codexState(SHA, "completed", false), "2026-01-01T00:00:01Z")));
+        assertThat(stateOnlyThenText.items()).isEmpty();
     }
 }

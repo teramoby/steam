@@ -438,7 +438,7 @@ public final class ConsoleUi {
     private static int[] querySttySize() {
         Process process = null;
         try {
-            process = new ProcessBuilder("stty", "size")
+            process = ChildEnvironment.scrub(new ProcessBuilder("stty", "size"))
                     .redirectInput(ProcessBuilder.Redirect.INHERIT)
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();

@@ -512,7 +512,9 @@ public final class SteamRepl {
             }
             String reply = answer.strip();
             String lower = reply.toLowerCase(Locale.ROOT);
-            if (Set.of("y", "yes", "是", "确认", "好", "执行").contains(lower)) {
+            // Exact whole-line affirmatives only — sentences, negations and free text do not start work.
+            if (Set.of("y", "yes", "是", "是的", "确认", "好", "好的", "执行", "ok", "confirm")
+                    .contains(lower)) {
                 OrchestratorEngine.RunOutcome out = runStep.run(pending, history, opts);
                 System.out.println(out.finalAnswer());
                 recordTurn(history, pending, out.finalAnswer());
@@ -709,11 +711,11 @@ public final class SteamRepl {
     private static void printHelp() {
         System.out.println("""
                 可用交互命令:
-                  直接输入自然语言     智能分流（提问走只读探查；开发指令走规划 + Git Worktree 实现 + 异构交叉审查 + 合入）
+                  直接输入自然语言     每轮先打印「已收到 / Received」。有密钥时走 DeepSeek：CHAT 仅回复；PLAN 经明确确认后再交给 Coordinator。无密钥时回执后仍按原逻辑分流（提问探查 / 开发指令规划执行）
                   /ask <问题>          强制只读快速提问（自动故障转移）
                   /plan <目标>         仅预览 DAG 子任务拆解，不修改文件
                   /direct <修改指令>   跳过拆解，直接单任务在隔离 Worktree 实现 + 异构审查
-                  /run <目标>          跳过对话分流，确认后交给 Coordinator 规划并执行
+                  /run <目标>          不经 DeepSeek，经明确确认后交给 Coordinator 规划并执行
                   /race <难题或需求>   多 CLI 并行在独立 Worktree 竞速实现，由独立裁判择优合入
                   /review [baseRef]    对当前工作区未提交变更或指定基准运行独立代码审查
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态

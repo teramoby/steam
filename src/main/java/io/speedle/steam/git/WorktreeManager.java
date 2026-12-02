@@ -1,5 +1,6 @@
 package io.speedle.steam.git;
 
+import io.speedle.steam.util.ChildEnvironment;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -246,6 +247,7 @@ public final class WorktreeManager {
             if (cwd != null) {
                 pb.directory(cwd.toFile());
             }
+            ChildEnvironment.scrub(pb);
             pb.environment().put("GIT_TERMINAL_PROMPT", "0");
             p = pb.start();
             p.getOutputStream().close();

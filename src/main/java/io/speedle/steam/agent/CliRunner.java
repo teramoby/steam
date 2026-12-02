@@ -1,6 +1,7 @@
 package io.speedle.steam.agent;
 
 import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.util.ChildEnvironment;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
@@ -230,9 +231,10 @@ public final class CliRunner {
         return "provider default";
     }
 
-    private static void prepareEnvironment(Map<String, String> env) {
+    static void prepareEnvironment(Map<String, String> env) {
         env.put("GIT_TERMINAL_PROMPT", "0");
         env.put("NO_COLOR", "1");
+        ChildEnvironment.scrub(env);
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code
         String extraPath = AgentRegistry.defaultSearchDirs().stream()
                 .map(Path::toString)

@@ -188,6 +188,55 @@ class SteamReplIntakeTest {
     }
 
     @Test
+    void commonAffirmativeConfirmationsRunOnce() {
+        List<String> affirmatives = List.of("好的", "是的", "ok", "confirm", "OK", "Confirm");
+        for (int i = 0; i < affirmatives.size(); i++) {
+            contents.add(PLAN);
+        }
+        for (String yes : affirmatives) {
+            runGoals.clear();
+            synchronized (shown) {
+                shown.setLength(0);
+            }
+            synchronized (requestBodies) {
+                requestBodies.clear();
+            }
+            String out = drive(repl(true), new ArrayList<>(), "please add retries\n" + yes + "\n");
+            assertThat(runGoals).as(yes).containsExactly("Add retries to the client");
+            assertThat(out).as(yes).contains("RAN Add retries to the client");
+            synchronized (requestBodies) {
+                // Intake once for PLAN; plain confirmation must not call DeepSeek again.
+                assertThat(requestBodies).as(yes).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void sentencesNegationsAndFreeTextDoNotConfirm() {
+        for (String reply : List.of("ok please", "好的，开始", "not ok", "maybe later")) {
+            runGoals.clear();
+            synchronized (shown) {
+                shown.setLength(0);
+            }
+            String out = drive(repl(false), new ArrayList<>(), "/run ship it\n" + reply + "\nn\n");
+            assertThat(runGoals).as(reply).isEmpty();
+            assertThat(out).as(reply).contains("Reply y to confirm").contains("Cancelled");
+        }
+    }
+
+    @Test
+    void helpDescribesReceiptIntakeConfirmationAndNoKeyRouting() {
+        String out = drive(repl(false), new ArrayList<>(), "/help\n");
+        assertThat(out).contains("已收到 / Received")
+                .contains("CHAT")
+                .contains("PLAN")
+                .contains("明确确认")
+                .contains("/run")
+                .contains("无密钥")
+                .contains("原逻辑");
+    }
+
+    @Test
     void endOfInputAtConfirmationCancels() {
         contents.add(PLAN);
 

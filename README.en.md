@@ -65,7 +65,7 @@ Aliases (`kiro-cli` -> `kiro`, `cursor-agent` / `cursor-cli` -> `cursor`, `claud
 
 ## Conversational Intake (optional DeepSeek)
 
-If `DEEPSEEK_API_KEY` is set, **only natural-language turns in the REPL** are sent to DeepSeek first. One-shot commands such as `steam "<goal>"` are unchanged and do not use intake. The reply is either `CHAT` (shown, then the turn ends) or `PLAN` (after validation, Steam asks for confirmation, then hands a self-contained goal to the Coordinator). Questions, requests for options and ambiguous input stay `CHAT`. `/ask`, `/direct` and `/plan` bypass the immediate intake call; `/run <goal>` also skips DeepSeek and goes straight to the same confirmation and Coordinator handoff. Plain yes/no at that prompt still bypasses DeepSeek. An explicitly asked follow-up question at confirmation (for example after `/run`) is sent to DeepSeek together with the current pending goal as per-call context, so the model can answer or revise without starting work; Workers still run only after an explicit yes. With a key set, the REPL prints and flushes a short receipt immediately, then streams the reply text as it arrives. No plan starts and no Worker runs until the complete response has been validated and (for `PLAN` or `/run`) confirmed.
+If `DEEPSEEK_API_KEY` is set, **only natural-language turns in the REPL** are sent to DeepSeek first. One-shot commands such as `steam "<goal>"` are unchanged and do not use intake. The reply is either `CHAT` (shown, then the turn ends) or `PLAN` (after validation, Steam asks for confirmation, then hands a self-contained goal to the Coordinator). Questions, requests for options and ambiguous input stay `CHAT`. `/ask`, `/direct` and `/plan` bypass the immediate intake call; `/run <goal>` also skips DeepSeek and goes straight to the same confirmation and Coordinator handoff. Plain yes/no at that prompt still bypasses DeepSeek. An explicitly asked follow-up question at confirmation (for example after `/run`) is sent to DeepSeek together with the current pending goal as per-call context, so the model can answer or revise without starting work; Workers still run only after an explicit yes. Every normal natural-language turn prints and flushes a short receipt immediately; only with a key set does the REPL then stream the reply text as it arrives. No plan starts and no Worker runs until the complete response has been validated and (for `PLAN` or `/run`) confirmed.
 
 **Set the key locally, never in a chat or a repository file.** On macOS zsh (and bash), this hides the key and does not write it into shell history (paste your own key; do not use a sample value):
 
@@ -77,6 +77,9 @@ export DEEPSEEK_API_KEY
 steam
 ```
 
+**Child processes do not receive the key.** Steam removes `DEEPSEEK_API_KEY` (and only that variable) from the environment of every process it starts that can run an agent or repository code: coordinator and worker CLIs, agent version probes and Git. Other variables, including provider settings, are passed on unchanged. If an agent CLI itself uses DeepSeek (for example `dsh` with a `deepseek-official/...` model), it needs its own login or provider configuration, such as its own config file or a differently named variable. It will not pick the intake key up from Steam's environment.
+
+
 To keep it across sessions, put the `export` in a startup file that only you can read (for example `chmod 600`), or use your operating system's secret store. Do not paste the key into a conversation with Steam or any assistant, and do not commit it.
 
 **What is sent to DeepSeek** (`https://api.deepseek.com/chat/completions`, over HTTPS):
@@ -86,7 +89,7 @@ To keep it across sessions, put the `export` in a startup file that only you can
 
 Steam does not add a global, cross-workspace persistent user transcript. Source files, other files outside `docs/`, `.steam/` and environment variables are not included. The key itself is sent only as the `Authorization` header. Slash commands bypass the immediate intake call, but they are not a private channel forever: later natural-language turns can include prior recorded session replies (for example from `/ask` or a completed run) as context, and an explicit confirmation follow-up question sends the pending goal plus that question to DeepSeek. Anything you type into an intake turn is sent to DeepSeek; prefer slash commands when you want to skip the immediate call, and avoid confirmation questions that quote secrets.
 
-**Without a key** nothing is sent to DeepSeek, and the REPL behaves as before: input goes straight to the orchestrator, where a pure question is answered by an exploration agent and anything else is planned and executed. A blank key counts as unset. If DeepSeek is unreachable or returns an error, the turn shows a short failure message and is not recorded, and you can retry or use `/run <goal>`.
+**Without a key** nothing is sent to DeepSeek; normal input still prints the receipt first, then follows the previous routing straight to the orchestrator, where a pure question is answered by an exploration agent and anything else is planned and executed. A blank key counts as unset. If DeepSeek is unreachable or returns an error, the turn shows a short failure message and is not recorded, and you can retry or use `/run <goal>`.
 
 Details: [architecture](docs/architecture.md), [agents](docs/agents.md), [router](docs/router.md).
 

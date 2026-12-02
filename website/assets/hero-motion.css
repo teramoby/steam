@@ -1,0 +1,24 @@
+.hero {
+  isolation: isolate;
+}
+.hero-motion {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+.hero-grid {
+  z-index: 1;
+}
+@media (prefers-reduced-motion: reduce), (hover: none), (pointer: coarse) {
+  .hero-motion {
+    display: none;
+  }
+  .hero {
+    background:
+      radial-gradient(ellipse at 65% 42%, rgba(53, 211, 174, 0.045), transparent 65%),
+      var(--page);
+  }
+}

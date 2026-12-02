@@ -63,6 +63,33 @@ Custom `AgentSpec` definitions may declare an optional `effort` object (such as 
 
 Aliases (`kiro-cli` -> `kiro`, `cursor-agent` / `cursor-cli` -> `cursor`, `claude-code` -> `claude`) canonicalize to the same agent ID. Duplicate fields for the same canonical ID within one layer are rejected.
 
+## Conversational Intake (optional DeepSeek)
+
+If `DEEPSEEK_API_KEY` is set, **only natural-language turns in the REPL** are sent to DeepSeek first. One-shot commands such as `steam "<goal>"` are unchanged and do not use intake. The reply is either `CHAT` (shown, then the turn ends) or `PLAN` (after validation, Steam asks for confirmation, then hands a self-contained goal to the Coordinator). Questions, requests for options and ambiguous input stay `CHAT`. `/ask`, `/direct` and `/plan` bypass intake; `/run <goal>` goes straight to the same confirmation and Coordinator handoff. With a key set, the REPL prints and flushes a short receipt immediately, then streams the reply text as it arrives. No plan starts and no Worker runs until the complete response has been validated and (for `PLAN` or `/run`) confirmed.
+
+**Set the key locally, never in a chat or a repository file.** On macOS zsh (and bash), this hides the key and does not write it into shell history (paste your own key; do not use a sample value):
+
+```sh
+printf 'DEEPSEEK_API_KEY (hidden): '
+read -rs DEEPSEEK_API_KEY
+printf '\n'
+export DEEPSEEK_API_KEY
+steam
+```
+
+To keep it across sessions, put the `export` in a startup file that only you can read (for example `chmod 600`), or use your operating system's secret store. Do not paste the key into a conversation with Steam or any assistant, and do not commit it.
+
+**What is sent to DeepSeek** (`https://api.deepseek.com/chat/completions`, over HTTPS):
+
+- the intake system prompt, earlier turns from the current REPL conversation, and your latest message (the latest instruction is kept in full; earlier chat is capped at about 24,000 characters);
+- the contents of the Markdown files (`*.md`) under the workspace's `docs/` directory, up to 32,000 characters in path order.
+
+Steam does not add a global, cross-workspace persistent user transcript. Source files, other files outside `docs/`, `.steam/` and environment variables are not included. The key itself is sent only as the `Authorization` header. Anything you type into an intake turn is sent to DeepSeek, so use `/run`, `/ask`, `/direct` or `/plan` for input you do not want to share with it.
+
+**Without a key** nothing is sent to DeepSeek, and the REPL behaves as before: input goes straight to the orchestrator, where a pure question is answered by an exploration agent and anything else is planned and executed. A blank key counts as unset. If DeepSeek is unreachable or returns an error, the turn shows a short failure message and is not recorded, and you can retry or use `/run <goal>`.
+
+Details: [architecture](docs/architecture.md), [agents](docs/agents.md), [router](docs/router.md).
+
 ## Features
 
 1. **Automatic CLI discovery (`steam agents` / `steam doctor`)**

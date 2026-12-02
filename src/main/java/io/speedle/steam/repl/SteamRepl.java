@@ -2,6 +2,8 @@ package io.speedle.steam.repl;
 
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.DeepSeekClient;
+import io.speedle.steam.agent.IntakeAgent;
 import io.speedle.steam.agent.TeamConfigStore;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -15,8 +17,11 @@ import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
 import io.speedle.steam.model.TeamConfig;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.model.CoordinatorTurn;
 import io.speedle.steam.util.ConsoleUi;
+import io.speedle.steam.util.RagExtractor;
 import java.io.BufferedReader;
+import java.io.PrintStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -43,9 +48,25 @@ public final class SteamRepl {
     private static final List<String> SLASH_COMMANDS = List.of(
             "/help", "/agents", "/team", "/coordinator", "/workers",
             "/cooldowns", "/clear-cooldowns",
-            "/prefer", "/ask", "/plan", "/direct", "/race", "/review", "/clear", "/quit"
+            "/prefer", "/ask", "/plan", "/direct", "/run", "/race", "/review", "/clear", "/quit"
     );
 
+    /** Starts the coordinator-worker run. Kept as a seam so tests can observe the handoff. */
+    @FunctionalInterface
+    interface RunStep {
+        OrchestratorEngine.RunOutcome run(String goal, List<String> history,
+                OrchestratorEngine.OrchestrationOptions opts) throws Exception;
+    }
+
+    /** Reads one confirmation line. Returns null at end of input. */
+    @FunctionalInterface
+    private interface LineSource {
+        String read(String prompt);
+    }
+
+    private final IntakeAgent intake;
+    private final RunStep runStep;
+    private LineSource lines;
     private final Path workspace;
     private final TeamConfigStore teamStore = new TeamConfigStore();
     private final AgentRegistry registry;
@@ -90,6 +111,45 @@ public final class SteamRepl {
             Duration timeout,
             TeamConfig team
     ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace));
+    }
+
+    /** A null intake keeps the original behavior without a DeepSeek key: every turn goes to the engine. */
+    public SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake,
+                (goal, history, opts) -> engine.run(goal, history, opts));
+    }
+
+    SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake,
+            RunStep runStep
+    ) {
+        this.intake = intake;
+        this.runStep = runStep;
         this.workspace = workspace;
         this.registry = registry;
         this.cooldownStore = cooldownStore;
@@ -121,7 +181,15 @@ public final class SteamRepl {
                     .terminal(terminal)
                     .completer(new StringsCompleter(SLASH_COMMANDS))
                     .build();
-
+            lines = prompt -> {
+                try {
+                    return reader.readLine(prompt);
+                } catch (UserInterruptException e) {
+                    return "";
+                } catch (EndOfFileException e) {
+                    return null;
+                }
+            };
             while (true) {
                 String promptLabel = preferredAgent == null ? "steam> " : "steam[" + preferredAgent + "]> ";
                 String line;
@@ -144,6 +212,25 @@ public final class SteamRepl {
 
     private int runNonTtyLoop(List<String> history) {
         try (BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            return runLines(br, history);
+        } catch (Exception e) {
+            ui.error("repl", e.getMessage());
+            return 1;
+        }
+    }
+
+    /** Reads turns line by line. Confirmation prompts read from the same input. */
+    int runLines(BufferedReader br, List<String> history) {
+        lines = prompt -> {
+            System.out.print(prompt);
+            System.out.flush();
+            try {
+                return br.readLine();
+            } catch (java.io.IOException e) {
+                return null;
+            }
+        };
+        try {
             String line;
             while ((line = br.readLine()) != null) {
                 if (!handleTurn(line, history)) {
@@ -174,6 +261,9 @@ public final class SteamRepl {
         }
         if (input.equalsIgnoreCase("/clear")) {
             history.clear();
+            if (intake != null) {
+                intake.clearHistory();
+            }
             System.out.println("已清空当前会话上下文。");
             return true;
         }
@@ -296,6 +386,10 @@ public final class SteamRepl {
                 OrchestratorEngine.RunOutcome out = engine.run(g, history, currentOptions(true));
                 System.out.println(out.finalAnswer());
                 recordTurn(history, g, out.finalAnswer());
+            } else if (input.equals("/run")) {
+                System.out.println("用法 / Usage: /run <目标 / goal>");
+            } else if (input.startsWith("/run ")) {
+                confirmAndRun(input.substring(5).trim(), history, baseOpts);
             } else if (input.startsWith("/race ")) {
                 String g = input.substring(6).trim();
                 RaceOutcome raceOut = engine.race(g, baseOpts);
@@ -310,6 +404,14 @@ public final class SteamRepl {
                     System.out.println("  - " + issue);
                 }
             } else {
+                if (!input.startsWith("/")) {
+                    System.out.println("已收到 / Received");
+                    System.out.flush();
+                    if (intake != null) {
+                        intakeTurn(input, history, baseOpts);
+                        return true;
+                    }
+                }
                 OrchestratorEngine.RunOutcome out = engine.run(input, history, baseOpts);
                 System.out.println(out.finalAnswer());
                 recordTurn(history, input, out.finalAnswer());
@@ -318,6 +420,112 @@ public final class SteamRepl {
             ui.error("steam", e.getMessage());
         }
         return true;
+    }
+
+    private static IntakeAgent createIntake(Path workspace) {
+        String key = System.getenv("DEEPSEEK_API_KEY");
+        if (key == null || key.isBlank()) {
+            return null;
+        }
+        return new IntakeAgent(new DeepSeekClient(key), RagExtractor.extract(workspace));
+    }
+
+    /** Streams the intake reply as it decodes. Failures and a differing final reply are always shown. */
+    private CoordinatorTurn converse(String text, List<String> history) {
+        PrintStream out = System.out;
+        StringBuilder shown = new StringBuilder();
+        CoordinatorTurn turn = intake.converse(text, history, delta -> {
+            shown.append(delta);
+            out.print(delta);
+            out.flush();
+        });
+        String reply = turn.reply() == null ? "" : turn.reply();
+        String streamed = shown.toString();
+        if (turn.succeeded()) {
+            if (streamed.isEmpty()) {
+                out.println(reply);
+            } else if (reply.equals(streamed)) {
+                out.println();
+            } else if (reply.startsWith(streamed)) {
+                out.println(reply.substring(streamed.length()));
+            } else {
+                out.println();
+                out.println(reply);
+            }
+            out.flush();
+        } else {
+            if (!streamed.isEmpty()) {
+                out.println();
+                out.flush();
+            }
+            ui.error("intake", reply);
+        }
+        return turn;
+    }
+
+    private void intakeTurn(String input, List<String> history,
+            OrchestratorEngine.OrchestrationOptions opts) throws Exception {
+        CoordinatorTurn turn = converse(input, history);
+        if (!turn.succeeded()) {
+            return;
+        }
+        if (turn.action() == CoordinatorTurn.Action.PLAN && turn.planGoal() != null) {
+            confirmAndRun(turn.planGoal(), history, opts);
+        } else {
+            recordTurn(history, input, turn.reply());
+        }
+    }
+
+    /** Shows the goal and starts the engine only after an explicit yes. Other input is treated as a question. */
+    private void confirmAndRun(String goal, List<String> history,
+            OrchestratorEngine.OrchestrationOptions opts) throws Exception {
+        if (goal == null || goal.isBlank()) {
+            System.out.println("用法 / Usage: /run <目标 / goal>");
+            return;
+        }
+        String pending = goal.strip();
+        boolean showGoal = true;
+        while (true) {
+            if (showGoal) {
+                System.out.println("交给 Coordinator 规划并由 Workers 执行 / Handing off to coordinator: "
+                        + coordinatorLabel());
+                System.out.println("目标 / Goal: " + pending);
+            }
+            showGoal = false;
+            String answer = lines == null ? null : lines.read("确认执行？Run this plan? [y/N] ");
+            if (answer == null) {
+                System.out.println();
+                System.out.println("输入已结束，已取消，未启动任何 Worker。 / Input ended, cancelled, no workers started.");
+                return;
+            }
+            String reply = answer.strip();
+            String lower = reply.toLowerCase(Locale.ROOT);
+            if (Set.of("y", "yes", "是", "确认", "好", "执行").contains(lower)) {
+                OrchestratorEngine.RunOutcome out = runStep.run(pending, history, opts);
+                System.out.println(out.finalAnswer());
+                recordTurn(history, pending, out.finalAnswer());
+                return;
+            }
+            if (Set.of("", "n", "no", "cancel", "否", "取消").contains(lower)) {
+                System.out.println("已取消，未启动任何 Worker。 / Cancelled, no workers started.");
+                return;
+            }
+            if (intake == null) {
+                System.out.println("请回复 y 确认或 n 取消。 / Reply y to confirm or n to cancel.");
+                continue;
+            }
+            CoordinatorTurn turn = converse(reply, history);
+            if (!turn.succeeded()) {
+                continue;
+            }
+            if (turn.action() == CoordinatorTurn.Action.PLAN && turn.planGoal() != null
+                    && !turn.planGoal().strip().equals(pending)) {
+                pending = turn.planGoal().strip();
+                showGoal = true;
+            } else if (turn.action() == CoordinatorTurn.Action.CHAT) {
+                recordTurn(history, reply, turn.reply());
+            }
+        }
     }
 
     private OrchestratorEngine.OrchestrationOptions currentOptions(boolean direct) {
@@ -492,6 +700,7 @@ public final class SteamRepl {
                   /ask <问题>          强制只读快速提问（自动故障转移）
                   /plan <目标>         仅预览 DAG 子任务拆解，不修改文件
                   /direct <修改指令>   跳过拆解，直接单任务在隔离 Worktree 实现 + 异构审查
+                  /run <目标>          跳过对话分流，确认后交给 Coordinator 规划并执行
                   /race <难题或需求>   多 CLI 并行在独立 Worktree 竞速实现，由独立裁判择优合入
                   /review [baseRef]    对当前工作区未提交变更或指定基准运行独立代码审查
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态

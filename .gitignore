@@ -4,3 +4,6 @@ target/
 .DS_Store
 .steam/worktrees/
 .steam/runs/
+
+__pycache__/
+*.py[cod]

@@ -435,16 +435,23 @@ public final class OrchestratorEngine {
                     : buildExplorePrompt(goal, List.of());
 
             ModelOptions modelOptions = opts.workerOptions().getOrDefault(spec.id(), ModelOptions.EMPTY);
-            ExecutionResult res = runner.executeConfigured(
-                    spec,
-                    codeMode ? TaskPhase.CODE : TaskPhase.EXPLORE,
-                    prompt,
-                    execDir,
-                    codeMode,
-                    modelOptions,
-                    opts.stepTimeout(),
-                    ui.isVerbose() ? ui::detail : null
-            );
+            ExecutionResult res;
+            TaskPhase racePhase = codeMode ? TaskPhase.CODE : TaskPhase.EXPLORE;
+            String raceBadge = ConsoleUi.formatAgentPhase(spec.id(), racePhase);
+            // Started only after the worktree is ready, so setup time is not shown as running work.
+            try (ConsoleUi.ProgressHandle progress = ui.startProgress(raceBadge,
+                    codeMode ? "竞速编码中" : "竞速探查中")) {
+                res = runner.executeConfigured(
+                        spec,
+                        racePhase,
+                        prompt,
+                        execDir,
+                        codeMode,
+                        modelOptions,
+                        opts.stepTimeout(),
+                        ui.liveLineListener(spec.id(), progress)
+                );
+            }
 
             if (!res.isSuccess()) {
                 return new RaceOutcome.CandidateResult(
@@ -467,8 +474,7 @@ public final class OrchestratorEngine {
                 }
                 diff = worktreeManager.diffAgainstBase(handle.worktreePath(), baseSha, 40_000);
             }
-            TaskPhase racePhase = codeMode ? TaskPhase.CODE : TaskPhase.EXPLORE;
-            ui.success(ConsoleUi.formatAgentPhase(spec.id(), racePhase),
+            ui.success(raceBadge,
                     "完成耗时 " + (res.durationMs() / 1000.0) + "s");
             return new RaceOutcome.CandidateResult(
                     spec.id(), spec.vendor(), true, res.durationMs(),

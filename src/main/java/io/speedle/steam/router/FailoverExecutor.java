@@ -72,16 +72,21 @@ public final class FailoverExecutor {
             ui.step(badge, "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
 
             ModelOptions modelOptions = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
-            ExecutionResult res = runner.executeConfigured(
-                    spec,
-                    criteria.phase(),
-                    prompt,
-                    workingDir,
-                    allowWrite,
-                    modelOptions,
-                    timeout,
-                    ui.isVerbose() ? ui::detail : null
-            );
+            String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
+            ExecutionResult res;
+            // The handle exists only while the CLI process runs, so queued or finished work never animates.
+            try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attempt)) {
+                res = runner.executeConfigured(
+                        spec,
+                        criteria.phase(),
+                        prompt,
+                        workingDir,
+                        allowWrite,
+                        modelOptions,
+                        timeout,
+                        ui.liveLineListener(spec.id(), progress)
+                );
+            }
 
             if (res.isSuccess()) {
                 trail.add(spec.id() + ":ok");

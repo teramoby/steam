@@ -272,6 +272,34 @@ class ProviderSelectionTests(unittest.TestCase):
 
 
 class ArkFailoverTests(ReviewBotTestCase):
+    def test_http_error_reports_only_recognized_provider_code(self):
+        self.config["models"] = ["kimi-k3.1-pro"]
+        self.scenarios = [(400, {"error": {
+            "code": "InvalidSubscription", "message": "PRIVATE_ACCOUNT_AND_KEY",
+        }})]
+        retried, errors = self.run_models()
+        self.assertIsNone(retried)
+        self.assertIn("provider_code=InvalidSubscription", errors)
+        self.assertNotIn("PRIVATE_ACCOUNT_AND_KEY", errors)
+        self.assertFalse(self.result.exists())
+
+    def test_http_error_does_not_echo_unrecognized_or_malformed_codes(self):
+        self.config["models"] = ["kimi-k3.1-pro"]
+        for body in (
+            {"error": {"code": "PRIVATE_KEY", "message": "PRIVATE_MESSAGE"}},
+            {"error": {"code": ["PRIVATE_KEY"]}},
+            {"error": {"code": "InvalidSubscription\nPRIVATE_KEY"}},
+            "{not json",
+            {"error": {"code": "InvalidSubscription", "message": "x" * 65536}},
+        ):
+            with self.subTest(body_type=type(body).__name__):
+                self.scenarios = [(400, body)]
+                retried, errors = self.run_models()
+                self.assertIsNone(retried)
+                self.assertNotIn("provider_code=", errors)
+                self.assertNotIn("PRIVATE", errors)
+                self.assertFalse(self.result.exists())
+
     def test_http_error_fails_over_to_first_good_model(self):
         self.scenarios = [
             (500, {}),

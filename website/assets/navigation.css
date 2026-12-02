@@ -1,0 +1,510 @@
+/* Shared homepage navigation, scoped so documentation content keeps its theme. */
+header.site-header,
+body.page-kube > header.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  min-height: 76px;
+  margin: 0;
+  padding: 0;
+  color: #fff;
+  background: rgba(17, 22, 30, .98);
+  backdrop-filter: blur(18px);
+  border: 0;
+  border-bottom: 1px solid rgba(255,255,255,.1);
+  box-shadow: none;
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: auto;
+}
+header.site-header:lang(zh),
+body.page-kube > header.site-header:lang(zh) {
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.site-header, .site-header * {
+  box-sizing: border-box;
+  font-feature-settings: normal;
+  text-size-adjust: 100%;
+}
+.site-header .wrap.nav {
+  width: min(1160px, calc(100% - 40px));
+  height: 76px;
+  min-height: 76px;
+  margin: 0 auto;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.site-header a { text-decoration: none; }
+/* Shared three-site lock-up: Speedle mark + wordmark | product word (#203, header standard v2). */
+.site-header .brand {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 14px;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #fff;
+  line-height: 1;
+}
+.site-header .brand img {
+  display: block;
+  width: 152px;
+  max-width: none;
+  height: auto;
+  aspect-ratio: 304 / 104;
+  margin: 0;
+}
+.site-header .brand-divider {
+  display: block;
+  flex: 0 0 1px;
+  width: 1px;
+  height: 26px;
+  margin: 0;
+  background: currentColor;
+  opacity: .4;
+}
+.site-header .brand-product {
+  display: block;
+  margin: 0;
+  color: #ff9900;
+  font-family: inherit;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1;
+  white-space: nowrap;
+}
+.site-header .nav-links {
+  display: flex;
+  align-items: center;
+  gap: 30px;
+  margin: 0;
+  padding: 0;
+  color: rgba(255,255,255,.82);
+  font-family: inherit;
+  font-size: 15.04px;
+  font-weight: 600;
+  line-height: 1.65;
+}
+.site-header .nav-links a {
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.site-header .nav-links a:hover,
+.site-header .nav-links a:focus-visible,
+.site-header .nav-links a[aria-current="page"] { color: #ff9900; }
+.site-header a:focus-visible,
+.site-header .menu:focus-visible { outline: 2px solid #ff9900; outline-offset: 4px; }
+.site-header .nav-links .nav-github {
+  padding: 10px 18px;
+  border: 1px solid rgba(255,255,255,.28);
+  border-radius: 999px;
+  color: #fff !important;
+}
+.site-header .menu {
+  display: none;
+  width: auto;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 2px 6px;
+  color: #fff;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font: 400 24.8px Arial, sans-serif;
+  line-height: normal;
+  appearance: auto;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+@media (max-width: 1160px) {
+  .site-header .wrap.nav {
+    height: auto;
+    flex-wrap: wrap;
+  }
+  .site-header .nav-links {
+    flex-basis: 100%;
+    padding: 24px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 18px;
+    background: #171e29;
+  }
+  /* Collapse before first paint when scripts are known to run (#247); keep the
+     controller-ready selectors for archived snapshots that do not set the class. */
+  html.navigation-js .site-header .wrap.nav,
+  .site-header.navigation-ready .wrap.nav {
+    height: 76px;
+    flex-wrap: nowrap;
+  }
+  html.navigation-js .site-header .menu,
+  .site-header.navigation-ready .menu { display: block; }
+  html.navigation-js .site-header .nav-links,
+  .site-header.navigation-ready .nav-links {
+    display: none;
+    position: absolute;
+    inset: 76px 0 auto;
+    max-height: calc(100vh - 76px);
+    max-height: calc(100dvh - 76px);
+    overflow-y: auto;
+  }
+  html.navigation-js .site-header .nav-links.open,
+  .site-header.navigation-ready .nav-links.open { display: flex; }
+}
+@media (max-width: 700px) {
+  .site-header .wrap.nav { width: min(100% - 28px, 1160px); }
+  .site-header .brand img { width: 128px; }
+  .site-header .brand-divider { height: 22px; }
+  .site-header .brand-product { font-size: 19px; }
+}
+/* Speedle family cross-links shared by the three sites (header standard v3). */
+.site-header .products { position: relative; }
+.site-header .products-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  appearance: none;
+}
+.site-header .products-button:hover,
+.site-header .products-button:focus-visible,
+.site-header .products-button[aria-expanded="true"] { color: #ff9900; }
+.site-header .products-button:focus-visible { outline: 2px solid #ff9900; outline-offset: 4px; }
+.site-header .products-chevron { display: block; flex: 0 0 10px; transition: transform .2s; }
+.site-header .products-button[aria-expanded="true"] .products-chevron { transform: rotate(180deg); }
+.site-header .products-heading { display: none; }
+.site-header .products-panel {
+  display: none;
+  position: absolute;
+  top: calc(100% + 14px);
+  left: 0;
+  z-index: 30;
+  width: 340px;
+  padding: 10px;
+  background: #171e29;
+  border: 1px solid rgba(255,255,255,.14);
+  border-radius: 14px;
+  box-shadow: 0 20px 60px rgba(0,0,0,.35);
+}
+.site-header .products.open .products-panel { display: block; }
+.site-header .nav-links a.product-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: #fff;
+  white-space: normal;
+}
+.site-header .nav-links a.product-row:hover,
+.site-header .nav-links a.product-row:focus-visible { color: #fff; background: rgba(255,255,255,.08); }
+.site-header .nav-links a.product-row:focus-visible { outline-offset: 0; }
+.site-header .nav-links a.product-row[aria-current="page"] { color: #fff; }
+.site-header .product-mark { display: block; flex: 0 0 20px; width: 20px; height: 20px; margin: 0; }
+.site-header .product-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+.site-header .product-name { font-size: 15px; font-weight: 600; line-height: 1.4; }
+.site-header .product-desc { color: rgba(255,255,255,.72); font-size: 13px; font-weight: 400; line-height: 1.4; }
+.site-header .product-check { display: block; flex: 0 0 16px; color: #ff9900; }
+.site-header .product-badge,
+.site-footer .product-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  color: #ff9900;
+  border: 1px solid rgba(255,153,0,.5);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.site-header .languages { position: relative; }
+.site-header .languages-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  appearance: none;
+}
+.site-header .languages-button:hover,
+.site-header .languages-button:focus-visible,
+.site-header .languages-button[aria-expanded="true"] { color: #ff9900; }
+.site-header .languages-button:focus-visible { outline: 2px solid #ff9900; outline-offset: 4px; }
+.site-header .languages-chevron { display: block; flex: 0 0 10px; transition: transform .2s; }
+.site-header .languages-button[aria-expanded="true"] .languages-chevron { transform: rotate(180deg); }
+.site-header .languages-heading { display: none; }
+.site-header .languages-panel {
+  display: none;
+  position: absolute;
+  top: calc(100% + 14px);
+  right: 0;
+  z-index: 30;
+  min-width: 150px;
+  max-width: calc(100vw - 48px);
+  padding: 8px;
+  background: #171e29;
+  border: 1px solid rgba(255,255,255,.14);
+  border-radius: 12px;
+  box-shadow: 0 20px 60px rgba(0,0,0,.35);
+}
+.site-header .languages.open .languages-panel { display: block; }
+.site-header .nav-links a.language-row {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: #fff;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.site-header .nav-links a.language-row:hover,
+.site-header .nav-links a.language-row:focus-visible { color: #ff9900; background: rgba(255,255,255,.08); }
+.site-header .nav-links a.language-row:focus-visible { outline-offset: 0; }
+.site-header .nav-links a.language-row[aria-current="page"] { color: #ff9900; }
+@media (max-width: 1160px) {
+  .site-header .products { width: 100%; }
+  .site-header .products-button { display: none; }
+  .site-header .products-heading { display: block; color: rgba(255,255,255,.72); }
+  .site-header .products-panel,
+  .site-header .products.open .products-panel {
+    display: block;
+    position: static;
+    width: auto;
+    margin: 8px 0 0 -12px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+  }
+  .site-header .languages { width: 100%; }
+  .site-header .languages-button { display: none; }
+  .site-header .languages-heading { display: block; color: rgba(255,255,255,.72); }
+  .site-header .languages-panel,
+  .site-header .languages.open .languages-panel {
+    display: flex;
+    flex-direction: column;
+    position: static;
+    width: auto;
+    max-width: none;
+    margin: 8px 0 0 -12px;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .site-header .language-row { padding: 6px 12px; }
+}
+/* Shared three-site footer (header standard v16): brand block, three product cards, legal bar.
+   The only source of the footer rules; every page loads this file. The `html body` prefix and
+   the reset below keep the docs theme (master.css, theme.min.css, custom.css) from overriding it. */
+html body footer.site-footer {
+  position: static;
+  inset: auto;
+  float: none;
+  display: block;
+  width: auto;
+  min-height: 0;
+  margin: 104px 0 0;
+  padding: 0;
+  overflow: visible;
+  color: rgba(255,255,255,.7);
+  background: #0b0f15;
+  border: 0;
+  box-shadow: none;
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 16px;
+  font-style: normal;
+  font-weight: 400;
+  line-height: 1.65;
+  letter-spacing: 0;
+  text-align: left;
+  text-transform: none;
+  -webkit-font-smoothing: antialiased;
+}
+html body footer.site-footer:lang(zh) {
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.site-footer, .site-footer * { box-sizing: border-box; }
+html body footer.site-footer :where(div, p, nav, h2, ul, li, a, span, img, svg) {
+  float: none;
+  margin: 0;
+  padding: 0;
+  text-align: left;
+  text-decoration: none;
+}
+html body footer.site-footer :where(ul, li) { list-style: none; }
+html body footer.site-footer :where(a) { color: inherit; }
+/* Footer v16: 12-column grid, 24 px gutters, 8 px rhythm. */
+.site-footer .footer-main {
+  width: min(1160px, calc(100% - 40px));
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 32px 24px;
+  align-items: start;
+  padding: 56px 0 40px;
+}
+.site-footer .footer-brand { grid-column: 1 / 5; min-width: 0; }
+.site-footer .footer-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  height: 45px;
+  color: #fff;
+  line-height: 1;
+  vertical-align: top;
+}
+.site-footer .footer-lockup img { display: block; width: 132px; max-width: none; height: auto; aspect-ratio: 304 / 104; margin: 0; }
+.site-footer .footer-lockup .footer-divider { display: block; flex: none; width: 1px; height: 22px; background: currentColor; opacity: .4; }
+.site-footer .footer-lockup .footer-product { display: block; color: #ff9900; font-size: 19px; font-weight: 600; letter-spacing: 0; line-height: 1; white-space: nowrap; }
+.site-footer .footer-tagline { margin: 12px 0 0; color: rgba(255,255,255,.7); font-size: 15px; line-height: 24px; }
+html .site-footer .social { display: flex; gap: 8px; margin: 24px 0 0; padding: 0; }
+html .site-footer .social a { display: grid; width: 36px; height: 36px; margin: 0; padding: 0; place-items: center; border: 1px solid rgba(255,255,255,.18); border-radius: 10px; transition: border-color .2s; }
+html .site-footer .social a:hover { border-color: #ff9900; }
+html .site-footer .social img { width: 20px; height: 20px; margin: 0; }
+.site-footer .footer-family { grid-column: 6 / 13; min-width: 0; font-size: .88rem; line-height: 1.65; }
+.site-footer .footer-family ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
+.site-footer .footer-family li { display: flex; min-width: 0; margin: 0; padding: 0; }
+html .site-footer .footer-card {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid rgba(255,255,255,.18);
+  border-radius: 12px;
+  color: #fff;
+  background: transparent;
+  font-size: .88rem;
+  line-height: 1.65;
+  text-decoration: none;
+  transition: border-color .2s;
+}
+html .site-footer .footer-card:hover { border-color: #ff9900; }
+.site-footer .footer-card .product-sphere { width: 28px; height: 28px; margin-bottom: 12px; }
+.site-footer .footer-card-name { display: block; color: #fff; font-size: 15px; font-weight: 600; line-height: 24px; white-space: nowrap; }
+.site-footer .footer-card-description { display: block; color: rgba(255,255,255,.7); font-size: 14px; font-weight: 400; line-height: 20px; }
+/* Status sits in the card's top-right corner, centred on the 28 px sphere row. */
+.site-footer .footer-card .product-badge { position: absolute; top: 19px; right: 16px; margin-left: 0; }
+.site-footer .footer-card-check { position: absolute; top: 22px; right: 16px; color: #ff9900; }
+html .site-footer .footer-card[aria-current="page"] { border-color: #ff9900; background: rgba(255,153,0,.12); }
+.site-footer .footer-card[aria-current="page"] .footer-card-name { color: #ff9900; }
+.site-footer .footer-bar {
+  width: min(1160px, calc(100% - 40px));
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 24px;
+  padding: 20px 0;
+  border-top: 1px solid rgba(255,255,255,.18);
+  color: rgba(255,255,255,.7);
+  font-size: 13px;
+  line-height: 20px;
+}
+.site-footer .footer-legal { margin: 0; }
+.site-footer .footer-legal span { display: block; }
+/* The two legal sentences stack; keep their separator in the text and accessibility tree. */
+.site-footer .footer-legal .footer-legal-sep {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+/* Product sphere colours; the v16 cards enlarge the sphere to 28 px. */
+.site-footer .sphere-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.site-footer .product-sphere { display: block; width: 20px; height: 20px; flex: none; }
+.site-footer .product-engine { color: #ff9a45; }
+.site-footer .product-cloud { color: #4da3ff; }
+.site-footer .product-ai { color: #8b5cf6; }
+.site-footer a:focus-visible { outline: 2px solid #ff9900; outline-offset: 4px; }
+@media (max-width: 1024px) {
+  .site-footer .footer-brand, .site-footer .footer-family { grid-column: 1 / -1; }
+}
+@media (max-width: 720px) {
+  .site-footer .footer-main { padding: 48px 0 32px; }
+  .site-footer .footer-family ul { grid-template-columns: 1fr; }
+  .site-footer .footer-bar { flex-direction: column; }
+}
+@media (max-width: 700px) {
+  .site-footer .footer-main, .site-footer .footer-bar { width: min(100% - 28px, 1160px); }
+}
+
+/* The optional language memory control uses the shared menu typography. */
+.site-header .language-preferences {
+  box-sizing: border-box;
+  width: 260px;
+  max-width: 100%;
+  margin-top: 8px;
+  padding: 12px;
+  border-top: 1px solid rgba(255,255,255,.14);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: normal;
+}
+.site-header .language-remember {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  white-space: normal;
+}
+.site-header .language-remember-input {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  accent-color: #ff9900;
+}
+.site-header .language-clear {
+  display: block;
+  margin-top: 8px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.site-header .language-remember-input:focus-visible,
+.site-header .language-clear:focus-visible { outline: 2px solid #ff9900; outline-offset: 3px; }
+.site-header .language-preference-status { display: block; margin-top: 4px; }

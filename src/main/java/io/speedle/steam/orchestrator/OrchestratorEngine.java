@@ -529,8 +529,15 @@ public final class OrchestratorEngine {
                 : new StrengthRouter.RoutingCriteria(
                         TaskPhase.REVIEW, prompt, coordinatorAllowed(opts), coord, null, null, coordinatorChain(opts));
         ExecutionResult res = failover.executeWithFailover(criteria, prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
-        ReviewVerdict parsed = parseReviewVerdict(res.stdout());
-        return parsed.withParticipants(res.agentId(), "workspace");
+        String reviewer = res.agentId() == null ? "" : res.agentId();
+        if (!res.isSuccess()) {
+            throw new IllegalStateException("审查进程失败 (" + res.failureKind() + ")，没有独立审查结论");
+        }
+        try {
+            return ReviewVerdict.parseStrict(res.stdout()).withParticipants(reviewer, "workspace");
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("审查输出无效，没有独立审查结论: " + e.getMessage(), e);
+        }
     }
 
     public RaceOutcome race(String goal, OrchestrationOptions opts) {
@@ -1491,18 +1498,23 @@ public final class OrchestratorEngine {
             ExecutionResult revRes = failover.executeWithFailover(
                     reviewCriteria, reviewPrompt, handle.worktreePath(), false, opts.stepTimeout(), opts.coordinatorOptions());
             combinedTrail.addAll(revRes.failoverTrail());
-            lastReviewer = revRes.agentId();
+            lastReviewer = revRes.agentId() == null ? "" : revRes.agentId();
 
             if (!revRes.isSuccess()) {
-                ui.warn("review", "审查工具异常，保留当前变更通过: " + revRes.failureKind());
-                return new TaskExecutionRecord(
-                        node.id(), node.title(), lastAuthor, lastReviewer,
-                        true, false, round, combinedTrail,
-                        "编码完成（审查通道降级放行）"
-                );
+                return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
+                        "审查进程失败 (" + revRes.failureKind() + ")");
+            }
+            if (lastReviewer.isBlank() || lastReviewer.equalsIgnoreCase(String.valueOf(lastAuthor))) {
+                return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
+                        "审查者与作者相同，不属于独立审查");
             }
 
-            ReviewVerdict verdict = parseReviewVerdict(revRes.stdout());
+            ReviewVerdict verdict;
+            try {
+                verdict = ReviewVerdict.parseStrict(revRes.stdout());
+            } catch (IllegalArgumentException e) {
+                return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, e.getMessage());
+            }
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
             if (verdict.isApproved()) {
                 ui.success(reviewBadge,
@@ -1626,17 +1638,13 @@ public final class OrchestratorEngine {
         );
     }
 
-    private ReviewVerdict parseReviewVerdict(String stdout) {
-        Optional<ReviewVerdict> parsed = JsonExtractor.extractObject(
-                stdout, ReviewVerdict.class, Set.of("decision", "summary", "issues"));
-        if (parsed.isPresent()) {
-            return parsed.get();
-        }
-        String lower = stdout == null ? "" : stdout.toLowerCase(Locale.ROOT);
-        if (lower.contains("\"approve\"") || lower.contains("lgtm") || lower.contains("approved")) {
-            return new ReviewVerdict(ReviewVerdict.Decision.APPROVE, summarizeOutput(stdout, "Approved"), List.of(), "", "");
-        }
-        return new ReviewVerdict(ReviewVerdict.Decision.REVISE, summarizeOutput(stdout, "Needs revision"), List.of(), "", "");
+    private TaskExecutionRecord reviewBlocked(
+            TaskNode node, String author, String reviewer, int round, List<String> trail, String reason
+    ) {
+        String message = "交叉审查未通过，任务未批准、未合入，分支已保留供人工检查: " + reason;
+        ui.warn("review", "任务 [" + node.id() + "] " + message);
+        return new TaskExecutionRecord(
+                node.id(), node.title(), author, reviewer, false, false, round, trail, message);
     }
 
     private String buildExplorePrompt(String question, List<String> history) {

@@ -111,11 +111,12 @@ class StrengthRouterAndFailoverTest {
         AgentSpec second = agent("second", "vendor-b", secondBin, Map.of(TaskPhase.CODE, 40), List.of("docs"));
         CooldownStore store = new CooldownStore(tempDir.resolve("cooldowns.json"));
         AgentRegistry registry = new AgentRegistry(store, List.of(first, second), List.of(tempDir));
+        ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
         FailoverExecutor failover = new FailoverExecutor(
                 new StrengthRouter(registry),
                 new CliRunner(registry),
                 store,
-                new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false)
+                new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8), false, false, false)
         );
 
         ExecutionResult result = failover.executeWithFailover(
@@ -131,6 +132,11 @@ class StrengthRouterAndFailoverTest {
         assertThat(result.agentId()).isEqualTo("second");
         assertThat(result.stdout()).contains("second-ok");
         assertThat(result.failoverTrail()).containsExactly("first:quota_exhausted", "second:ok");
+
+        String uiText = uiOut.toString(StandardCharsets.UTF_8);
+        assertThat(uiText)
+                .contains("▸ [first:code]", "⚡ [first:code]", "▸ [second:code]")
+                .doesNotContain("⚡ [first]", "✖ [first]");
 
         long now = Instant.now().getEpochSecond();
         CooldownEntry cooled = store.activeFor("first", now).orElseThrow();
@@ -203,9 +209,10 @@ class StrengthRouterAndFailoverTest {
 
         String uiText = uiOut.toString(StandardCharsets.UTF_8);
         assertThat(uiText)
-                .contains("first", "model=tiny", "effort=high", "steam team")
+                .contains("▸ [first:code]", "⚡ [first:code]", "▸ [backup:code]", "model=tiny", "effort=high", "steam team")
                 .doesNotContain(rawMarker)
-                .doesNotContain(prompt);
+                .doesNotContain(prompt)
+                .doesNotContain("⚡ [first]");
 
         long now = Instant.now().getEpochSecond();
         assertThat(store.activeFor("first", now)).isEmpty();

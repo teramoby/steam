@@ -1,6 +1,9 @@
 package io.speedle.steam.util;
 
+import io.speedle.steam.model.TaskPhase;
 import java.io.PrintStream;
+import java.util.Locale;
+import java.util.Objects;
 
 /**
  * Clean ANSI console reporter that writes orchestration telemetry to stderr so stdout
@@ -30,6 +33,16 @@ public final class ConsoleUi {
     public static ConsoleUi defaults(boolean quiet, boolean verbose) {
         boolean tty = System.console() != null;
         return new ConsoleUi(System.err, tty, quiet, verbose);
+    }
+
+    /**
+     * Canonical compound badge for a real agent+phase pair: {@code agentId:phase}.
+     * Workflow-only labels ({@code task:…}, {@code git:merge}, {@code race}, …) stay separate.
+     */
+    public static String formatAgentPhase(String agentId, TaskPhase phase) {
+        Objects.requireNonNull(phase, "phase");
+        String id = agentId == null ? "" : agentId;
+        return id + ":" + phase.name().toLowerCase(Locale.ROOT);
     }
 
     public boolean isVerbose() {

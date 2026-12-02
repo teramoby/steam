@@ -68,8 +68,8 @@ public final class FailoverExecutor {
         for (int i = 0; i < ranked.size(); i++) {
             StrengthRouter.ScoredAgent candidate = ranked.get(i);
             AgentSpec spec = candidate.spec();
-            ui.step(spec.id() + ":" + criteria.phase().name().toLowerCase(),
-                    "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
+            String badge = ConsoleUi.formatAgentPhase(spec.id(), criteria.phase());
+            ui.step(badge, "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
 
             ModelOptions modelOptions = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
             ExecutionResult res = runner.executeConfigured(
@@ -106,17 +106,17 @@ public final class FailoverExecutor {
                 String summary = "触发 " + fk;
                 if (i + 1 < ranked.size()) {
                     String nextId = ranked.get(i + 1).spec().id();
-                    ui.warn(spec.id(), summary + "（熔断冷却约 " + mins + "m）→ 自动切换至 [" + nextId + "] 接力执行");
+                    ui.warn(badge, summary + "（熔断冷却约 " + mins + "m）→ 自动切换至 [" + nextId + "] 接力执行");
                 } else {
-                    ui.error(spec.id(), summary + "（熔断冷却约 " + mins + "m），已无更多备用 CLI");
+                    ui.error(badge, summary + "（熔断冷却约 " + mins + "m），已无更多备用 CLI");
                 }
             } else if (fk.isFailoverEligible() && i + 1 < ranked.size()) {
                 String nextId = ranked.get(i + 1).spec().id();
                 String summary = modelDetail != null ? modelDetail : "执行异常 (" + fk + ", exit=" + res.exitCode() + ")";
-                ui.warn(spec.id(), summary + " → 自动切换至 [" + nextId + "] 接力执行");
+                ui.warn(badge, summary + " → 自动切换至 [" + nextId + "] 接力执行");
             } else {
                 String summary = modelDetail != null ? modelDetail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
-                ui.error(spec.id(), summary);
+                ui.error(badge, summary);
             }
         }
 

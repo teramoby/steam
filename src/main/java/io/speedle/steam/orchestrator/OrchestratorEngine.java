@@ -248,7 +248,8 @@ public final class OrchestratorEngine {
             return new RunOutcome("ANSWER", plannerId, reply == null ? "" : reply, List.of(), true);
         }
 
-        ui.success("plan:" + plannerId, "已拆解 " + taskPlan.tasks().size() + " 个协作子任务");
+        ui.success(ConsoleUi.formatAgentPhase(plannerId, TaskPhase.PLAN),
+                "已拆解 " + taskPlan.tasks().size() + " 个协作子任务");
         for (TaskNode t : taskPlan.tasks()) {
             ui.step("task:" + t.id(), t.title() + (t.dependsOn().isEmpty() ? "" : " (dependsOn=" + t.dependsOn() + ")"));
         }
@@ -466,7 +467,9 @@ public final class OrchestratorEngine {
                 }
                 diff = worktreeManager.diffAgainstBase(handle.worktreePath(), baseSha, 40_000);
             }
-            ui.success("race:" + spec.id(), "完成耗时 " + (res.durationMs() / 1000.0) + "s");
+            TaskPhase racePhase = codeMode ? TaskPhase.CODE : TaskPhase.EXPLORE;
+            ui.success(ConsoleUi.formatAgentPhase(spec.id(), racePhase),
+                    "完成耗时 " + (res.durationMs() / 1000.0) + "s");
             return new RaceOutcome.CandidateResult(
                     spec.id(), spec.vendor(), true, res.durationMs(),
                     res.stdout().trim(), diff,
@@ -697,8 +700,9 @@ public final class OrchestratorEngine {
             }
 
             ReviewVerdict verdict = parseReviewVerdict(revRes.stdout());
+            String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
             if (verdict.isApproved()) {
-                ui.success("review:" + lastReviewer,
+                ui.success(reviewBadge,
                         "异构交叉审查通过 [author=" + lastAuthor + " → reviewer=" + lastReviewer + "]: " + verdict.summary());
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, lastReviewer,
@@ -707,7 +711,7 @@ public final class OrchestratorEngine {
                 );
             }
 
-            ui.warn("review:" + lastReviewer,
+            ui.warn(reviewBadge,
                     "第 " + round + " 轮审查要求修订: " + verdict.summary());
             reviewFeedback.clear();
             if (!verdict.summary().isBlank()) {

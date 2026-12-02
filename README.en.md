@@ -75,6 +75,8 @@ Aliases (`kiro-cli` -> `kiro`, `cursor-agent` / `cursor-cli` -> `cursor`, `claud
    - Workers commit in temporary worktrees. The coordinator reviews each diff, using a different agent for cross-review when the reviewer would otherwise be the author. `REVISE` returns the work for changes; `APPROVE` allows integration into the current branch.
 5. **Dependency-aware parallelism and CLI races (`steam race`)**
    - Run independent tasks concurrently with virtual threads, accounting for dependencies and file conflicts. `steam race` lets multiple CLIs implement the same task in separate worktrees, then uses an independent judge to select the result to integrate.
+6. **Consistent stderr badges (`agent:phase`)**
+   - Start, retry, failure, plan completion, review revise/approve and race contestant lines that name a real agent+phase pair share one `agent:phase` formatter (for example `cursor:code`, `claude:review`). Task ids and workflow labels such as `task:t1`, `git:merge`, `race` and `race:winner` stay distinct.
 
 ## Installation
 

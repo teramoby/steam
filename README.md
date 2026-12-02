@@ -75,6 +75,8 @@
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
 5. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
+6. **统一的 stderr 徽章（`agent:phase`）**
+   - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
 
 ## 安装
 

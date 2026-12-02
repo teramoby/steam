@@ -204,9 +204,35 @@ test("prepareCommand accepts an authorized collaborator command", async () => {
   assert.deepEqual(calls.collaborator.map(call => call.username), ["alice"]);
 });
 
+test("prepareCommand accepts GitHub dynamic run names for both comment routers", async (t) => {
+  for (const kind of ["issue", "inline"]) {
+    await t.test(kind, async () => {
+      const fixture = commandFixture(kind);
+      fixture.run.name = fixture.run.display_title;
+      const { github, calls } = githubDouble(fixture);
+      const core = coreDouble();
+      await prepareCommand({ github, context: commandContext(fixture), core });
+      assert.equal(core.outputs.should_run, "true");
+      assert.equal(core.outputs.head_sha, HEAD_SHA);
+      assert.deepEqual(calls.collaborator.map(call => call.username), ["alice"]);
+    });
+  }
+});
+
 test("prepareCommand validates routers, actors, timing and pull request targets", async (t) => {
   const cases = [
     ["an invalid router", (fixture) => { fixture.run.name = "Untrusted Router"; }],
+    ["a mismatched dynamic run name", (fixture) => {
+      fixture.run.name = "ReviewBot comment 78";
+    }],
+    ["a dynamic name from an unexpected workflow", (fixture) => {
+      fixture.run.name = fixture.run.display_title;
+      fixture.run.path = ".github/workflows/other.yml";
+    }],
+    ["a dynamic name for the wrong event", (fixture) => {
+      fixture.run.name = fixture.run.display_title;
+      fixture.run.event = "push";
+    }],
     ["an actor mismatch", (fixture) => { fixture.comment.user.id = 999; }],
     ["a stale comment", (fixture) => { fixture.comment.created_at = "2026-11-04T23:58:00Z"; }],
     ["a cross-repository target", (fixture) => {

@@ -88,10 +88,12 @@ async function prepareCommand({ github, context, core }) {
   const run = context.payload.workflow_run;
   const repository = `${context.repo.owner}/${context.repo.repo}`;
   const issueRouter = run?.event === "issue_comment" &&
-    run.name === "ReviewBot Comment Command" &&
+    (run.name === "ReviewBot Comment Command" ||
+      (run.name === run.display_title && /^ReviewBot comment [1-9][0-9]*$/.test(run.name))) &&
     run.path === ".github/workflows/reviewbot-comment.yml";
   const inlineRouter = run?.event === "pull_request_review_comment" &&
-    run.name === "ReviewBot Inline Command" &&
+    (run.name === "ReviewBot Inline Command" ||
+      (run.name === run.display_title && /^ReviewBot inline comment [1-9][0-9]*$/.test(run.name))) &&
     run.path === ".github/workflows/reviewbot-inline.yml";
   if ((!issueRouter && !inlineRouter) ||
       run.conclusion !== "success" ||

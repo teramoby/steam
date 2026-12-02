@@ -85,6 +85,12 @@ Register a local CLI, or override built-in arguments, in `~/.config/steam/agents
 
 See the [custom CLI registration example](CONTRIBUTING.md#add-a-custom-cli-worker).
 
+## Pull-request review
+
+ReviewBot automatically reviews non-draft pull requests from this repository. Codex automatic reviews are configured for all pull requests on every push. See [automated review configuration and commands](.github/REVIEWBOT.md) for the supported triggers and review boundaries.
+
+Use English for GitHub issue and pull-request communication.
+
 ## License
 
 [Apache License, Version 2.0](LICENSE).

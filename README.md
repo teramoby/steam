@@ -41,6 +41,79 @@
 5. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
 
+## 安装
+
+### Homebrew（默认推荐）
+
+适用于 macOS（Apple Silicon 与 Intel）以及已安装 Homebrew 的 Linux 环境。Homebrew 会自动提供 Java 21；Maven 仅在构建阶段使用。
+
+```sh
+brew tap teramoby/steam https://github.com/teramoby/steam.git
+if brew command trust >/dev/null 2>&1; then brew trust --formula teramoby/steam/steam; fi
+brew install teramoby/steam/steam
+steam --help
+st --version
+```
+
+如果 Homebrew 的 `bin` 目录尚未加入 `PATH`，请按 Homebrew 的 `shellenv` 提示进行配置。
+
+**升级：**
+
+```sh
+brew update
+brew upgrade teramoby/steam/steam
+```
+
+**卸载：**
+
+```sh
+brew uninstall teramoby/steam/steam
+brew untap teramoby/steam # 可选
+```
+
+### 从 GitHub 源码安装（无 Homebrew）
+
+**前置条件：** Git、JDK 21+（配置 `JAVA_HOME` 或确保 `java` 在 `PATH` 中），以及 Maven 3.9+（仅构建时需要）。
+
+```sh
+git clone https://github.com/teramoby/steam.git
+cd steam
+mvn -B clean package
+sh scripts/install.sh
+```
+
+`scripts/install.sh` 默认安装前缀为 `$HOME/.local`，并在 `<prefix>/bin` 下创建 `steam` 与 `st` 链接（例如 `$HOME/.local/bin/steam` 与 `$HOME/.local/bin/st`）。如需自定义前缀，可传入绝对路径：`sh scripts/install.sh /absolute/prefix`。
+
+在当前会话中将安装目录的 `bin` 加入 `PATH`：
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+请将等效的 `PATH` 配置持久化到你的 Shell 启动文件以及子进程或定时任务环境中，确保新进程可直接找到 `steam` 与 `st`，不要使用 Shell 别名（alias）。
+
+**验证：**
+
+```sh
+steam --help
+st --version
+```
+
+**升级：** 在源码目录中执行：
+
+```sh
+git pull --ff-only
+mvn -B clean package
+sh scripts/install.sh # 如使用了自定义前缀，请传入相同的 /absolute/prefix
+```
+
+**卸载：** 在源码目录中执行 `sh scripts/install.sh --uninstall`（如使用了自定义前缀，请传入相同的 `/absolute/prefix`）。构建并安装完成后，已安装的 CLI 可独立于源码目录运行；若源码目录已删除，可从对应版本重新获取 `scripts/install.sh` 执行卸载。
+
+### 说明
+
+- 卸载不会删除 `~/.config/steam/` 中的用户配置及仓库内的 `.steam/` 目录。
+- 请在目标项目的 Git 仓库目录中运行 `steam` / `st`。
+
 ## 快速上手
 
 ```bash

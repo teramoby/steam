@@ -32,7 +32,7 @@
     <meta property="og:url" content="https://steam.speedle.io/" />
     <meta name="theme-color" content="#11161e" />
     <link rel="icon" href="/favicon.svg?v=20261202-3" type="image/svg+xml" />
-    <link rel="stylesheet" href="/assets/site.css?v=20261202-4" />
+    <link rel="stylesheet" href="/assets/site.css?v=20261202-5" />
     <link rel="stylesheet" href="/assets/navigation.css?v=20261202-3" />
     <link rel="stylesheet" href="/assets/hero-motion.css" />
     <script src="/assets/site.js" defer></script>
@@ -121,7 +121,7 @@
             "codeRepository": "https://github.com/teramoby/steam",
             "programmingLanguage": "Java",
             "license": "https://www.apache.org/licenses/LICENSE-2.0",
-            "softwareRequirements": "JDK 21+, Maven 3.9+, Git and locally installed coding-agent CLIs",
+            "softwareRequirements": "Git and local coding-agent CLIs. Homebrew supplies Java 21. Building from GitHub source requires JDK 21+ and Maven 3.9+.",
             "featureList": [
               "Coordinator-worker virtual teams",
               "Task routing by agent strengths",
@@ -548,60 +548,51 @@
       <section class="get-started section" id="get-started">
         <div class="wrap">
           <div class="section-heading">
-            <span class="eyebrow">Start with your own project</span>
-            <h2>Put your coding agents to work</h2>
-            <p>
-              Build steam from source, then run it inside the Git project you
-              want to work on. Your coding CLIs use their existing local
-              installation and accounts.
-            </p>
-            <span class="requirements">JDK 21+ · Maven 3.9+ · Git</span>
+            <h2>Install Steam</h2>
+            <p>Homebrew installs Steam and Java 21 on macOS (Apple Silicon or Intel) and Linux. Your coding agents use their existing local accounts.</p>
           </div>
           <div class="quickstart-grid">
             <div class="code-card">
               <div class="code-card-heading">
-                <h3>Build from source</h3>
-                <button
-                  class="copy-button"
-                  type="button"
-                  data-copy-target="install-code"
-                >
-                  Copy
-                </button>
+                <h3>Install with Homebrew</h3>
+                <button class="copy-button" type="button" data-copy-target="install-code">Copy</button>
               </div>
-              <pre
-                tabindex="0"
-              ><code id="install-code">git clone https://github.com/teramoby/steam.git
-cd steam
-mvn clean test package</code></pre>
+              <pre tabindex="0"><code id="install-code">brew tap teramoby/steam https://github.com/teramoby/steam.git
+if brew command trust &gt;/dev/null 2&gt;&amp;1; then
+  brew trust --formula teramoby/steam/steam
+fi
+brew install teramoby/steam/steam
+steam --help</code></pre>
             </div>
             <div class="code-card">
               <div class="code-card-heading">
-                <h3>Inside your project</h3>
-                <button
-                  class="copy-button"
-                  type="button"
-                  data-copy-target="run-code"
-                >
-                  Copy
-                </button>
+                <h3>Run in your project</h3>
+                <button class="copy-button" type="button" data-copy-target="run-code">Copy</button>
               </div>
-              <pre
-                tabindex="0"
-              ><code id="run-code">java -jar /path/to/steam/target/steam.jar agents
-java -jar /path/to/steam/target/steam.jar team
-java -jar /path/to/steam/target/steam.jar</code></pre>
-              <p class="path-note">
-                Replace /path/to/steam with the full path to your steam
-                checkout.
-              </p>
+              <pre tabindex="0"><code id="run-code">cd /path/to/your/project
+steam agents
+st team</code></pre>
+              <p class="path-note">Replace <code>/path/to/your/project</code> with the root folder of your project. <code>st</code> runs the same executable as <code>steam</code>.</p>
             </div>
           </div>
-          <a
-            class="text-link source-link"
-            href="https://github.com/teramoby/steam/blob/main/CONTRIBUTING.md"
-            >Source and contribution guide</a
-          >
+          <details class="source-install">
+            <summary>Install from GitHub source</summary>
+            <div class="code-card">
+              <div class="code-card-heading">
+                <h3>Build and install</h3>
+                <button class="copy-button" type="button" data-copy-target="source-code">Copy</button>
+              </div>
+              <p class="source-prerequisites">Requires Git, JDK 21+, and Maven 3.9+.</p>
+              <pre tabindex="0"><code id="source-code">git clone https://github.com/teramoby/steam.git
+cd steam
+mvn -B clean package
+sh scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+st --version</code></pre>
+              <p class="path-note">Add <code>export PATH="$HOME/.local/bin:$PATH"</code> to your shell startup file (for example <code>~/.zshrc</code> or <code>~/.bashrc</code>) so future terminals find <code>steam</code> and <code>st</code>.</p>
+            </div>
+          </details>
+          <p><a class="text-link source-link" href="https://github.com/teramoby/steam/blob/main/README.en.md#installation">Upgrade, uninstall, and full installation guide</a></p>
         </div>
       </section>
       <section class="our-story">

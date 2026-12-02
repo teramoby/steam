@@ -28,6 +28,10 @@ Open `http://localhost:8765/` or `http://localhost:8765/zh/`. The Website workfl
 
 The canonical domain is `steam.speedle.io`, with HTTPS enforced in the repository's Pages settings. Cloudflare redirects `team.speedle.io` to it, preserving paths and query strings.
 
+Keep the page descriptions, JSON-LD, `llms.txt` and bilingual sitemap aligned with the implementation. The public Cloudflare beacon token belongs only to `steam.speedle.io`; each public page should include it exactly once. Its source is the site's Web Analytics configuration, not an API credential.
+
+The social preview image is `website/assets/social-card.png` (1200 × 630). Its editable HTML source lives in `website-tools/social-card.html`. To refresh it, copy that source to `website/__social-card-preview.html`, open it in the local preview at a 1200 × 630 viewport, capture a CSS-pixel screenshot to the PNG path, then remove the temporary preview HTML before committing.
+
 ## Add a custom CLI worker
 
 Register or override a local CLI in `~/.config/steam/agents.json` (global) or `<repo>/.steam/agents.json` (project). Entries are a JSON array of agent specs; later files override earlier ones by `id`.

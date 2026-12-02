@@ -1,0 +1,28 @@
+# Speedle Steam
+
+> Speedle Steam is an open-source coordinator-worker orchestrator for locally installed coding-agent CLIs. It turns those agents into a configurable virtual software-development team. The project is in Beta.
+
+The canonical website is https://steam.speedle.io/. The alias https://team.speedle.io/ redirects to the same site. The source repository and its documentation are the authority for commands and current implementation.
+
+## Product
+
+- [English overview](https://steam.speedle.io/): What Steam does, how agents collaborate, current features and source-build instructions.
+- [中文介绍](https://steam.speedle.io/zh/): Speedle Steam 是开源的多 coding agent 协同编排工具，将本机已有的编码智能体组织成虚拟团队。当前为 Beta。
+- [Source and README](https://github.com/teramoby/steam): CLI commands, configuration, prerequisites and implementation details.
+- [English README](https://github.com/teramoby/steam/blob/main/README.en.md): The complete English project guide and command examples.
+- [Contribution and custom CLI guide](https://github.com/teramoby/steam/blob/main/CONTRIBUTING.md): How to build Steam and register a coding-agent CLI.
+- [Apache License 2.0](https://github.com/teramoby/steam/blob/main/LICENSE): The project's source-code license.
+
+## How it works
+
+The coordinator agent plans, explores the project, assigns work and reviews changes. Worker agents implement assigned coding tasks in isolated Git worktrees. Task dependencies and file conflicts shape parallel execution. Approved work is integrated after coordinator review.
+
+Teams and roles are configurable. Product icons on the homepage illustrate one possible virtual team; they are examples of coding agents, not a fixed vendor bundle. A team is made of agents, rather than multiple people.
+
+Steam uses existing local CLI installations and accounts. It discovers installed coding CLIs and supports custom registrations. Building from source requires JDK 21+, Maven 3.9+ and Git. Agent cooldown and failover handle supported rate-limit, quota, authentication and timeout failures. The `steam race` command compares worker approaches with an independent judge.
+
+## Related Speedle projects
+
+- [Speedle Engine](https://engine.speedle.io/): Open-source authorization engine.
+- [Speedle Cloud](https://cloud.speedle.io/): Hosted authorization service.
+- [Speedle AI](https://ai.speedle.io/): AI for access control and access control for AI.

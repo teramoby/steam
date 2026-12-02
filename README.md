@@ -1,5 +1,7 @@
 # steam — Multi-LLM CLI Orchestrator
 
+**简体中文** | [English](README.en.md)
+
 [steam](https://github.com/teramoby/steam) 是一个基于 **Java 21 + Picocli + Virtual Threads** 的多 LLM CLI 协同编排工具，采用 **Coordinator-Worker** 团队架构。
 
 产品网站：[Steam Beta](https://steam.speedle.io/) · [中文介绍](https://steam.speedle.io/zh/)

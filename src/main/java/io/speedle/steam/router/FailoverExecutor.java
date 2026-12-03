@@ -171,9 +171,9 @@ public final class FailoverExecutor {
             boolean hasNext = i + 1 < ranked.size();
             ExecutionResult res = null;
             boolean modelsExhausted = false;
-            FailureKind cooledKind = null;
-            long minRemainingSec = Long.MAX_VALUE;
-            List<String> skippedModels = new ArrayList<>();
+            ModelSkips skips = new ModelSkips();
+            CooldownEntry lastRecorded = null;
+            CooldownEntry agentSkip = null;
 
             for (int m = 0; m < chain.size(); m++) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -184,23 +184,31 @@ public final class FailoverExecutor {
                 long now = Instant.now().getEpochSecond();
                 Optional<CooldownEntry> activeCooldown = cooldownStore.activeModelCooldown(spec.id(), model, now);
                 if (activeCooldown.isPresent()) {
-                    CooldownEntry entry = activeCooldown.get();
-                    if (cooledKind == null || entry.kind() == FailureKind.QUOTA_EXHAUSTED) {
-                        cooledKind = entry.kind();
-                    }
-                    minRemainingSec = Math.min(minRemainingSec, entry.remainingSeconds(now));
-                    String label = model == null ? "(default)" : model;
-                    skippedModels.add(label);
-                    trail.add(spec.id() + "/" + (model == null ? "default" : model) + ":model_cooldown");
-                    ui.step(badge, "模型 " + label + " 仍在冷却中，已跳过");
+                    // Cheap pre-check so a known-cooled model never waits for a worker slot.
+                    skips.add(spec.id(), model, activeCooldown.get(), now, trail, badge);
                     modelsExhausted = true;
                     continue;
                 }
                 modelsExhausted = false;
-                String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
-                res = runWithRetries(spec, criteria, prompt, workingDir, allowWrite,
+                String attemptLabel = ranked.size() > 1
+                        ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
+                Attempt attempt = runWithRetries(spec, criteria, prompt, workingDir, allowWrite, model, chained,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
-                        timeout, stallTimeout, badge, attempt, trail, limits);
+                        timeout, stallTimeout, badge, attemptLabel, trail, limits);
+                if (attempt.agentCooldown() != null) {
+                    // Another task cooled the whole CLI while this one was queued: skip it without recording.
+                    agentSkip = attempt.agentCooldown();
+                    break;
+                }
+                if (attempt.modelCooldown() != null) {
+                    // Another task cooled this model while this one was queued for the slot.
+                    skips.add(spec.id(), model, attempt.modelCooldown(), Instant.now().getEpochSecond(), trail,
+                            badge);
+                    modelsExhausted = true;
+                    continue;
+                }
+                res = attempt.result();
+                lastRecorded = attempt.recorded();
                 if (res.failureKind() == FailureKind.CANCELLED) {
                     trail.add(spec.id() + ":cancelled");
                     ui.warn(badge, "执行已取消（线程被中断）");
@@ -215,9 +223,9 @@ public final class FailoverExecutor {
                     // A late interrupt is honoured below, after any CLI-level cooldown is recorded.
                     break;
                 }
-                CooldownEntry cd = cooldownStore.recordModel(
-                        spec.id(), model, fk, res.suggestedCooldownSec(), fk.name());
-                long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
+                // The model cooldown was already published under the worker slot by runWithRetries.
+                CooldownEntry cd = attempt.recorded();
+                long mins = cd == null ? 1L : Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
                 trail.add(spec.id() + "/" + (model == null ? "default" : model) + ":" + fk.name().toLowerCase());
                 modelsExhausted = true;
                 if (Thread.currentThread().isInterrupted()) {
@@ -230,13 +238,38 @@ public final class FailoverExecutor {
                 }
             }
 
+            if (agentSkip != null) {
+                // Skipping never records or extends a cooldown and never counts as a worker failure.
+                long now = Instant.now().getEpochSecond();
+                trail.add(spec.id() + ":cooldown");
+                lastFailure = new ExecutionResult(
+                        spec.id(),
+                        spec.vendor(),
+                        criteria.phase(),
+                        -1,
+                        "",
+                        "Agent '" + spec.id() + "' is cooling down (" + agentSkip.kind() + ")",
+                        0L,
+                        agentSkip.kind(),
+                        agentSkip.remainingSeconds(now),
+                        trail
+                );
+                String summary = "CLI 已处于熔断冷却 (" + agentSkip.kind() + ")，已跳过";
+                if (hasNext) {
+                    ui.warn(badge, summary + " → 自动切换至 [" + ranked.get(i + 1).spec().id() + "] 接力执行");
+                } else {
+                    ui.error(badge, summary + "，已无更多备用 CLI");
+                }
+                continue;
+            }
+
             if (res == null) {
                 // Every model in the chain is cooling down: record a failed result and fall through to the next CLI.
-                FailureKind kind = cooledKind != null ? cooledKind : FailureKind.QUOTA_EXHAUSTED;
-                long remaining = minRemainingSec == Long.MAX_VALUE ? 0L : minRemainingSec;
-                String modelsDesc = skippedModels.isEmpty()
+                FailureKind kind = skips.kind != null ? skips.kind : FailureKind.QUOTA_EXHAUSTED;
+                long remaining = skips.minRemainingSec == Long.MAX_VALUE ? 0L : skips.minRemainingSec;
+                String modelsDesc = skips.labels.isEmpty()
                         ? chain.stream().map(m -> m == null ? "(default)" : m).collect(Collectors.joining(", "))
-                        : String.join(", ", skippedModels);
+                        : String.join(", ", skips.labels);
                 lastFailure = new ExecutionResult(
                         spec.id(),
                         spec.vendor(),
@@ -283,17 +316,9 @@ public final class FailoverExecutor {
                     ? res.stderr().trim() : null;
             boolean modelScopedCooldown = chained && modelsExhausted
                     && (fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED);
-            CooldownEntry cd = null;
-            if (!modelScopedCooldown && fk.isCooldownEligible()) {
-                // Record a genuine provider outage before honouring a late interrupt, so the
-                // circuit breaker still trips even when cancellation arrives during teardown.
-                cd = cooldownStore.record(
-                        spec.id(),
-                        fk,
-                        res.suggestedCooldownSec(),
-                        fk.name()
-                );
-            }
+            // A genuine provider outage was already recorded under the worker slot (even on a late
+            // interrupt), so queued tasks observe the circuit breaker before they launch.
+            CooldownEntry cd = modelScopedCooldown ? null : lastRecorded;
 
             if (Thread.currentThread().isInterrupted()) {
                 // Stop the chain after any cooldown above, before announcing or starting a handover.
@@ -330,12 +355,52 @@ public final class FailoverExecutor {
         return lastFailure;
     }
 
-    private ExecutionResult runWithRetries(
+    /**
+     * Outcome of one launch slot: either the executed (or cancelled) result together with the
+     * cooldown it published, or the active agent/model cooldown that made it skip the launch.
+     */
+    private record Attempt(
+            ExecutionResult result, CooldownEntry recorded, CooldownEntry agentCooldown, CooldownEntry modelCooldown
+    ) {
+        static Attempt ran(ExecutionResult result, CooldownEntry recorded) {
+            return new Attempt(result, recorded, null, null);
+        }
+
+        static Attempt skippedAgent(CooldownEntry entry) {
+            return new Attempt(null, null, entry, null);
+        }
+
+        static Attempt skippedModel(CooldownEntry entry) {
+            return new Attempt(null, null, null, entry);
+        }
+    }
+
+    /** Models of one CLI skipped because they were already cooling down. */
+    private final class ModelSkips {
+        FailureKind kind;
+        long minRemainingSec = Long.MAX_VALUE;
+        final List<String> labels = new ArrayList<>();
+
+        void add(String agentId, String model, CooldownEntry entry, long now, List<String> trail, String badge) {
+            if (kind == null || entry.kind() == FailureKind.QUOTA_EXHAUSTED) {
+                kind = entry.kind();
+            }
+            minRemainingSec = Math.min(minRemainingSec, entry.remainingSeconds(now));
+            String label = model == null ? "(default)" : model;
+            labels.add(label);
+            trail.add(agentId + "/" + (model == null ? "default" : model) + ":model_cooldown");
+            ui.step(badge, "模型 " + label + " 仍在冷却中，已跳过");
+        }
+    }
+
+    private Attempt runWithRetries(
             AgentSpec spec,
             StrengthRouter.RoutingCriteria criteria,
             String prompt,
             Path workingDir,
             boolean allowWrite,
+            String model,
+            boolean chained,
             ModelOptions options,
             Duration timeout,
             Duration stallTimeout,
@@ -348,46 +413,63 @@ public final class FailoverExecutor {
         String effectivePrompt = prompt;
         while (true) {
             if (Thread.currentThread().isInterrupted()) {
-                return cancelledResult(spec, criteria.phase(), "execution interrupted", List.of());
+                return Attempt.ran(cancelledResult(spec, criteria.phase(), "execution interrupted", List.of()), null);
             }
             ExecutionResult res;
-            // The handle exists only while the CLI process runs, so queued or finished work never animates.
+            CooldownEntry recorded = null;
+            boolean retry;
             Semaphore permit = permitFor(limits, spec.id(), criteria.phase(), allowWrite);
             if (permit != null) {
                 try {
                     permit.acquire();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return cancelledResult(spec, criteria.phase(), "interrupted while waiting for worker slot", List.of());
+                    return Attempt.ran(cancelledResult(
+                            spec, criteria.phase(), "interrupted while waiting for worker slot", List.of()), null);
                 }
             }
-            try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
-                res = runner.executeConfigured(
-                        spec,
-                        criteria.phase(),
-                        effectivePrompt,
-                        workingDir,
-                        allowWrite,
-                        options,
-                        timeout,
-                        stallTimeout,
-                        ui.liveLineListener(spec.id(), progress)
-                );
+            try {
+                // Re-check under the slot: a task that held it may have cooled this CLI or model meanwhile.
+                long now = Instant.now().getEpochSecond();
+                Optional<CooldownEntry> agentCooldown = cooldownStore.activeFor(spec.id(), now);
+                if (agentCooldown.isPresent()) {
+                    return Attempt.skippedAgent(agentCooldown.get());
+                }
+                Optional<CooldownEntry> modelCooldown = cooldownStore.activeModelCooldown(spec.id(), model, now);
+                if (modelCooldown.isPresent()) {
+                    return Attempt.skippedModel(modelCooldown.get());
+                }
+                // The handle exists only while the CLI process runs, so queued or finished work never animates.
+                try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
+                    res = runner.executeConfigured(
+                            spec,
+                            criteria.phase(),
+                            effectivePrompt,
+                            workingDir,
+                            allowWrite,
+                            options,
+                            timeout,
+                            stallTimeout,
+                            ui.liveLineListener(spec.id(), progress)
+                    );
+                }
+                if (res.failureKind() == FailureKind.CANCELLED || res.isSuccess()) {
+                    return Attempt.ran(res, null);
+                }
+                // A late interrupt keeps the real failure so its cooldown is still recorded,
+                // but never triggers another attempt.
+                retry = !Thread.currentThread().isInterrupted() && retries < maxTransientRetries && isTransient(res);
+                if (!retry) {
+                    // Publish the cooldown before releasing the slot so queued tasks observe it.
+                    recorded = recordCooldown(spec.id(), model, chained, res);
+                }
             } finally {
                 if (permit != null) {
                     permit.release();
                 }
             }
-            if (res.failureKind() == FailureKind.CANCELLED) {
-                return res;
-            }
-            if (res.isSuccess()) {
-                return res;
-            }
-            // A late interrupt keeps the real failure so the caller can still record its cooldown,
-            // but never triggers another attempt.
-            if (Thread.currentThread().isInterrupted() || retries >= maxTransientRetries || !isTransient(res)) {
-                return res;
+            if (!retry) {
+                return Attempt.ran(res, recorded);
             }
             retries++;
             trail.add(spec.id() + ":retry" + retries);
@@ -396,9 +478,25 @@ public final class FailoverExecutor {
                 effectivePrompt = prompt + "\n\n" + RESUME_NOTICE;
             }
             if (!sleepBackoff(retries)) {
-                return cancelledResult(spec, criteria.phase(), "interrupted during retry backoff", List.of());
+                return Attempt.ran(cancelledResult(
+                        spec, criteria.phase(), "interrupted during retry backoff", List.of()), null);
             }
         }
+    }
+
+    /**
+     * Records the cooldown for a classified final failure: model-scoped for a rate limit or quota
+     * inside a model chain, otherwise agent-level when the failure kind is cooldown-eligible.
+     */
+    private CooldownEntry recordCooldown(String agentId, String model, boolean chained, ExecutionResult res) {
+        FailureKind fk = res.failureKind();
+        if (chained && (fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED)) {
+            return cooldownStore.recordModel(agentId, model, fk, res.suggestedCooldownSec(), fk.name());
+        }
+        if (fk.isCooldownEligible()) {
+            return cooldownStore.record(agentId, fk, res.suggestedCooldownSec(), fk.name());
+        }
+        return null;
     }
 
     private static ExecutionResult cancelledResult(

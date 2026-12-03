@@ -524,6 +524,105 @@ class FailoverModelChainAndRetryTest {
     }
 
     @Test
+    void queuedTaskSkipsModelCooledByTaskThatHeldTheWorkerSlot() throws Exception {
+        Path started = tempDir.resolve("m1.started");
+        Path release = tempDir.resolve("m1.release");
+        Fixture f = fixture(blockingScript("m1", started, release, QUOTA), okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+
+        ExecutionResult[] results = runTwoQueuedTasks(f, options, Map.of("a", 1), started, release);
+
+        assertThat(results[0].isSuccess()).isTrue();
+        assertThat(results[0].agentId()).isEqualTo("a");
+        assertThat(results[0].failoverTrail()).containsExactly("a/m1:quota_exhausted", "a:ok");
+        // The queued task was routed before m1 cooled, but re-checks under the slot and skips it.
+        assertThat(results[1].isSuccess()).isTrue();
+        assertThat(results[1].agentId()).isEqualTo("a");
+        assertThat(results[1].failoverTrail()).containsExactly("a/m1:model_cooldown", "a:ok");
+        assertThat(f.calls("a")).containsExactlyInAnyOrder("m1", "m2", "m2");
+        assertThat(f.calls("b")).isEmpty();
+        long now = Instant.now().getEpochSecond();
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m1", now)).isTrue();
+        assertThat(f.cooldowns.activeFor("a", now)).isEmpty();
+    }
+
+    @Test
+    void queuedTaskSkipsCliCooledByAuthFailureOfTaskThatHeldTheWorkerSlot() throws Exception {
+        Path started = tempDir.resolve("auth.started");
+        Path release = tempDir.resolve("auth.release");
+        Fixture f = fixture(blockingScript("m1", started, release,
+                "Error: not logged in. Please run kiro-cli login"), okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null));
+
+        long before = Instant.now().getEpochSecond();
+        ExecutionResult[] results = runTwoQueuedTasks(f, options, Map.of("a", 1), started, release);
+
+        assertThat(results[0].agentId()).isEqualTo("b");
+        assertThat(results[0].failoverTrail()).containsExactly("a:auth_required", "b:ok");
+        assertThat(results[1].agentId()).isEqualTo("b");
+        assertThat(results[1].failoverTrail()).containsExactly("a:cooldown", "b:ok");
+        assertThat(f.calls("a")).containsExactly("m1");
+        assertThat(f.calls("b")).hasSize(2);
+        var cooldown = f.cooldowns.activeFor("a", Instant.now().getEpochSecond()).orElseThrow();
+        assertThat(cooldown.kind()).isEqualTo(FailureKind.AUTH_REQUIRED);
+        assertThat(cooldown.triggeredAtEpochSec()).isGreaterThanOrEqualTo(before);
+        // Only the executed attempt counts as a worker failure; the skip does not.
+        assertThat(f.failures.isDemoted("a")).isFalse();
+    }
+
+    private static String blockingScript(String blockingModel, Path started, Path release, String stderr) {
+        return """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$2" >> "%1$s/a.calls"
+                if [ "$2" = "%2$s" ]; then
+                    touch "%3$s"
+                    i=0
+                    while [ ! -f "%4$s" ] && [ "$i" -lt 200 ]; do
+                        sleep 0.05
+                        i=$((i+1))
+                    done
+                    echo '%5$s' >&2
+                    exit 3
+                fi
+                echo "a-$2-ok"
+                """.formatted(started.getParent(), blockingModel, started, release, stderr);
+    }
+
+    /**
+     * Routes two CODE tasks that share a worker cap of 1: the first holds the slot inside the CLI
+     * until released, the second is already routed and queued on the slot before the release.
+     */
+    private static ExecutionResult[] runTwoQueuedTasks(
+            Fixture f, Map<String, ModelOptions> options, Map<String, Integer> limits, Path started, Path release
+    ) throws Exception {
+        ExecutionResult[] results = new ExecutionResult[2];
+        Thread first = new Thread(() -> results[0] = f.failover.executeWithFailover(
+                new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", Set.of(), null, null, null),
+                "task 1", f.dir, true, Duration.ofSeconds(20), options, limits));
+        Thread second = new Thread(() -> results[1] = f.failover.executeWithFailover(
+                new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", Set.of(), null, null, null),
+                "task 2", f.dir, true, Duration.ofSeconds(20), options, limits));
+        try {
+            first.start();
+            awaitCondition(() -> Files.exists(started), Duration.ofSeconds(5));
+            second.start();
+            awaitCondition(() -> f.uiOutput().split("路由评分", -1).length - 1 >= 2
+                    && second.getState() == Thread.State.WAITING, Duration.ofSeconds(5));
+            Files.writeString(release, "go");
+            first.join(10_000L);
+            second.join(10_000L);
+            assertThat(first.isAlive()).isFalse();
+            assertThat(second.isAlive()).isFalse();
+        } finally {
+            Files.writeString(release, "go");
+            first.interrupt();
+            second.interrupt();
+        }
+        return results;
+    }
+
+    @Test
     void bareEofIsNotTransientWhileQualifiedNetworkEofRemainsTransient() throws Exception {
         ExecutionResult parserEof = new ExecutionResult(
                 "a", "vendor-a", TaskPhase.CODE, 1, "",

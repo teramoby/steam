@@ -65,6 +65,7 @@ import picocli.CommandLine.Spec;
                 SteamCommand.RulesSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
                 QueueCommand.class,
+                PatrolCommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
                 CommandLine.HelpCommand.class
@@ -256,6 +257,14 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
 
+        @Option(names = "--stall-timeout", paramLabel = "<seconds>",
+                description = "Worker silence timeout in seconds (disabled if omitted or nonpositive).")
+        Long stallTimeoutSeconds;
+
+        Duration stallTimeout() {
+            return stallTimeoutSeconds == null ? null : Duration.ofSeconds(stallTimeoutSeconds);
+        }
+
         @Option(names = {"-v", "--verbose"}, description = "实时打印子 CLI 流式输出明细")
         boolean verbose;
 
@@ -327,7 +336,8 @@ public final class SteamCommand implements Callable<Integer> {
                     new LinkedHashSet<>(team.workers()),
                     team.backupCoordinators(),
                     team.coordinatorOptions(),
-                    team.workerOptions()
+                    team.workerOptions(),
+                    stallTimeout()
             );
         }
 
@@ -374,6 +384,7 @@ public final class SteamCommand implements Callable<Integer> {
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
+                    common.stallTimeout(),
                     common.normalizedTeam(registry)
             );
             return repl.runLoop();
@@ -802,6 +813,7 @@ public final class SteamCommand implements Callable<Integer> {
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
+                    common.stallTimeout(),
                     common.normalizedTeam(registry)
             );
             return repl.runLoop();

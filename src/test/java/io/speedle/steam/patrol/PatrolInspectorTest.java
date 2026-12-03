@@ -1,0 +1,183 @@
+package io.speedle.steam.patrol;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.merge.MergeQueueItem;
+import io.speedle.steam.merge.MergeQueueStore;
+import io.speedle.steam.model.FailureKind;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class PatrolInspectorTest {
+    @TempDir Path repo;
+    private static final Instant NOW = Instant.now();
+    private static final Duration THRESHOLD = Duration.ofHours(1);
+    private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+
+    @Test
+    void cleanRepositoryHasNoFindingsAndDoesNotCreateSteamFiles() throws Exception {
+        initGit();
+        var before = snapshot();
+        var report = inspector().inspect(false);
+        assertThat(report.findings()).isEmpty();
+        assertThat(report.checkedAtUtc()).isEqualTo(NOW);
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    void reportsLocalFindingsWithoutCreatingLocksOrChangingAnyFiles() throws Exception {
+        initGit();
+        Path linked = repo.resolve("linked");
+        git("worktree", "add", "--detach", linked.toString());
+        Path repoTree = Files.createDirectories(repo.resolve(".steam/worktrees/old\nworker"));
+        Path commonTree = Files.createDirectories(repo.resolve(".git/steam-worktrees/old-common"));
+        Path runs = Files.createDirectories(repo.resolve(".steam/runs"));
+        Path orphanLog = Files.writeString(runs.resolve("orphan.log"), "not included in findings");
+        Path completed = Files.writeString(runs.resolve("completed.log"), "just a log");
+        Files.writeString(runs.resolve("completed.last.md"), "READY");
+        for (Path path : List.of(repoTree, commonTree, orphanLog, completed)) {
+            Files.setLastModifiedTime(path, FileTime.from(NOW.minus(Duration.ofHours(2))));
+        }
+        Files.writeString(runs.resolve("live.log"), "still active");
+        Files.createDirectories(linked.resolve(".steam"));
+        // Point a scoped check at a linked worktree below as well, proving git-common-dir is followed.
+        String sha = git("rev-parse", "HEAD").strip();
+        long now = NOW.getEpochSecond();
+        var held = new MergeQueueItem("held", "held", "main", sha, null,
+                false, true, "review\u001b[1m\nneeded", now, null);
+        var ready = new MergeQueueItem("ready", "main", "main", sha, null,
+                false, false, null, now, null);
+        git("branch", "priority");
+        var oldHead = new MergeQueueItem("old-priority", "priority", "main", sha, null,
+                true, false, null, now - 7200, null);
+        // Publish a snapshot without setting up any of the store's lock files.
+        new ObjectMapper().writeValue(repo.resolve(".steam/merge-queue.json").toFile(),
+                List.of(held, ready, oldHead));
+        cooldowns().record("worker", FailureKind.RATE_LIMITED, 120, "private reason");
+        var before = snapshot();
+
+        var findings = inspector().inspect(false).findings();
+        assertThat(findings).anySatisfy(f -> {
+            assertThat(f.category()).isEqualTo("worktree");
+            assertThat(f.subject()).endsWith("old\\nworker");
+        }).anyMatch(f -> f.subject().endsWith("old-common"))
+                .anyMatch(f -> f.subject().endsWith("orphan.log") && f.severity() == PatrolFinding.Severity.WARN)
+                .anyMatch(f -> f.subject().endsWith("completed.log") && f.severity() == PatrolFinding.Severity.INFO)
+                .anyMatch(f -> f.subject().endsWith("live.log") && f.severity() == PatrolFinding.Severity.INFO)
+                .anySatisfy(f -> {
+                    assertThat(f.category()).isEqualTo("cooldown");
+                    assertThat(f.message()).containsPattern("cooldown resets in \\d+s").doesNotContain("private reason");
+                }).anySatisfy(f -> {
+                    assertThat(f.subject()).isEqualTo("held");
+                    assertThat(f.message()).isEqualTo("Held: review\\u{1B}[1m\\nneeded");
+                }).anyMatch(f -> f.subject().equals("ready") && f.message().startsWith("Ready"))
+                .anyMatch(f -> f.subject().equals("old-priority") && f.message().startsWith("Stale queue head"));
+        assertThat(new PatrolInspector(linked, cooldowns(), THRESHOLD, CLOCK).inspect(false).findings())
+                .anyMatch(f -> f.subject().endsWith("old-common"));
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    void detectsPrunableWorktreeAndMismatchedQueueHead() throws Exception {
+        initGit();
+        Path missing = repo.resolve("missing");
+        git("worktree", "add", "-b", "missing-branch", missing.toString());
+        Files.delete(missing.resolve(".git"));
+        Files.delete(missing);
+        var store = new MergeQueueStore(repo);
+        store.add(new MergeQueueItem("moved", "main", "main", "wrong-sha", null,
+                false, false, null, NOW.getEpochSecond(), null));
+        var findings = inspector().inspect(false).findings();
+        assertThat(findings.getFirst().severity()).isEqualTo(PatrolFinding.Severity.CRITICAL);
+        assertThat(findings.getFirst().message()).contains("no longer matches");
+        assertThat(findings).anyMatch(f -> f.subject().endsWith("/missing") && f.message().contains("prunable"));
+    }
+
+    @Test
+    void githubIsOptInAndUsesOnlyBoundedReadCommand() throws Exception {
+        var commands = new java.util.ArrayList<List<String>>();
+        var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK, (cwd, timeout, argv) -> {
+            if (argv.getFirst().equals("git")) throw new IOException();
+            commands.add(argv);
+            assertThat(cwd).isEqualTo(repo);
+            assertThat(timeout).isEqualTo(Duration.ofSeconds(10));
+            return """
+                    [{"number":42,"title":"unsafe\\u001Btitle","mergeable":"CONFLICTING","isDraft":false,
+                      "statusCheckRollup":[{"state":"FAILURE"}]}]
+                    """;
+        });
+        assertThat(inspector.inspect(false).findings()).isEmpty();
+        assertThat(commands).isEmpty();
+        assertThat(inspector.inspect(true).findings()).extracting(PatrolFinding::message)
+                .containsExactly("Merge conflicts", "Failing checks");
+        assertThat(commands).containsExactly(List.of("gh", "pr", "list", "--state", "open",
+                "--json", "number,title,headRefName,mergeable,isDraft,statusCheckRollup"));
+    }
+
+    @Test
+    void missingGithubCliDegradesWithoutPrintingRawErrors() throws Exception {
+        var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK,
+                (cwd, timeout, argv) -> { throw new IOException("raw diagnostic"); });
+        assertThat(inspector.inspect(true).findings()).singleElement().satisfies(f -> {
+            assertThat(f.severity()).isEqualTo(PatrolFinding.Severity.WARN);
+            assertThat(f.message()).isEqualTo("Open PR check unavailable");
+        });
+    }
+
+    @Test
+    void agentPromptContainsOnlyFixedFindingLabelsAndSuggestions() {
+        var report = new PatrolReport(NOW, List.of(new PatrolFinding(PatrolFinding.Severity.WARN,
+                "merge-queue", "sensitive-branch", "untrusted hold reason", "Review the hold")), Map.of());
+        assertThat(PatrolSummarizer.prompt(report)).contains("WARN merge-queue: Review the hold")
+                .doesNotContain("sensitive-branch", "untrusted hold reason", NOW.toString());
+    }
+
+    private PatrolInspector inspector() {
+        return new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK);
+    }
+
+    private CooldownStore cooldowns() {
+        return new CooldownStore(repo.resolve("cooldowns.json"));
+    }
+
+    private void initGit() throws Exception {
+        git("init", "-b", "main");
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial");
+    }
+
+    private String git(String... args) throws Exception {
+        var argv = new java.util.ArrayList<>(List.of("git"));
+        argv.addAll(List.of(args));
+        var process = new ProcessBuilder(argv).directory(repo.toFile()).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertThat(process.waitFor()).as(output).isZero();
+        return output;
+    }
+
+    private Map<Path, FileSnapshot> snapshot() throws IOException {
+        Map<Path, FileSnapshot> snapshot = new HashMap<>();
+        try (var paths = Files.walk(repo)) {
+            for (Path path : paths.toList()) {
+                String bytes = Files.isRegularFile(path) ? java.util.HexFormat.of().formatHex(Files.readAllBytes(path)) : "";
+                snapshot.put(path, new FileSnapshot(Files.getLastModifiedTime(path), bytes));
+            }
+        }
+        return snapshot;
+    }
+
+    private record FileSnapshot(FileTime time, String bytes) {}
+}

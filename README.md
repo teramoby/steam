@@ -240,6 +240,12 @@ source <(steam completion)
 
 `steam queue run [--all] [--json]` 逐项验证，通过后快进本地目标分支。刷新和检查在临时工作区内进行，不改源分支；若分支头变动、刷新冲突、补丁变化或检查失败，条目会挂起。分支变更后请重新审查，再移除旧条目并重新入队。可选的 `.steam/checks.json` 使用参数数组，例如 `{"checks":[["mvn","-B","test"]]}`。每条检查最多运行 10 分钟；检查会执行本地项目代码，临时工作区并非沙箱，请在可信的工作区运行。
 
+## 巡检与 Worker 停滞检测
+
+在集成工作区运行 `steam patrol`，只读检查陈旧或可清理的 worktree、未结束的运行、冷却中的 Worker 和合并队列。`--stale-minutes` 可调整默认的 60 分钟阈值，`--max-lines` 可调整默认的 15 行上限。显式传入 `--github` 才检查开放 PR 的合并冲突和失败检查。`steam patrol --watch 30 --json` 每次输出一个 JSON 对象，可用 `--max-iterations` 限制采样次数。`--summarize` 可选，只把发现的类别和固定建议传给禁用工具的 Claude Code Haiku，并将建议输出到 stderr。
+
+运行 `steam run --stall-timeout 60 "任务"` 后，若 Worker 连续 60 秒没有 stdout 或 stderr 输出，Steam 会终止该进程树并尝试切换 Worker。默认不启用此检测，单步硬超时仍由 `--timeout` 控制。
+
 ## 自定义 CLI
 
 可在 `~/.config/steam/agents.json` 注册本地 CLI，或覆盖内置参数；项目 `.steam/agents.json` 只能为已有 Agent 追加禁用规则，未知 id 会被跳过并给出警告。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。

@@ -106,7 +106,8 @@ public final class OrchestratorEngine {
             Set<String> workerAgents,
             List<String> backupCoordinators,
             Map<String, ModelOptions> coordinatorOptions,
-            Map<String, ModelOptions> workerOptions
+            Map<String, ModelOptions> workerOptions,
+            Duration stallTimeout
     ) {
         public OrchestrationOptions {
             allowedAgents = copySet(allowedAgents);
@@ -114,6 +115,18 @@ public final class OrchestratorEngine {
             backupCoordinators = backupCoordinators == null ? List.of() : List.copyOf(backupCoordinators);
             coordinatorOptions = copyOptionsMap(coordinatorOptions);
             workerOptions = copyOptionsMap(workerOptions);
+        }
+
+        public OrchestrationOptions(
+                Set<String> allowedAgents, String preferredAgent, boolean enableCrossReview, boolean useWorktrees,
+                boolean directSingleTask, int maxParallel, int maxReviewRounds, int raceCompetitors,
+                boolean applyWinner, Duration stepTimeout, String coordinatorAgent, Set<String> workerAgents,
+                List<String> backupCoordinators, Map<String, ModelOptions> coordinatorOptions,
+                Map<String, ModelOptions> workerOptions
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, coordinatorOptions, workerOptions, null);
         }
 
         public OrchestrationOptions(
@@ -624,6 +637,7 @@ public final class OrchestratorEngine {
                         codeMode,
                         modelOptions,
                         opts.stepTimeout(),
+                        opts.stallTimeout(),
                         ui.liveLineListener(spec.id(), progress)
                 );
             }
@@ -824,7 +838,7 @@ public final class OrchestratorEngine {
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
-                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions());
+                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.stallTimeout(), opts.workerOptions());
             combinedTrail.addAll(codeRes.failoverTrail());
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();

@@ -243,6 +243,12 @@ From the integration checkout, use `steam queue add <branch> [--base main] [--pr
 
 `steam queue run [--all] [--json]` verifies one ready item at a time and fast-forwards the local base. It refreshes in a temporary worktree without changing the source branch and holds items on head drift, refresh conflicts, changed patches, or failed checks. Review a changed branch again, then remove and re-add it. Optional `.steam/checks.json` contains argv arrays, for example `{"checks":[["mvn","-B","test"]]}`. Checks have a 10-minute timeout each and run local project code; use a trusted checkout, since worktree isolation is not a sandbox.
 
+## Patrol and stalled workers
+
+Run `steam patrol` from the integration checkout to spot old or prunable worktrees, unfinished runs, active cooldowns, and merge queue issues without changing anything. Use `--stale-minutes` to override the 60-minute threshold and `--max-lines` to change the 15-line text cap. `--github` also checks open PRs for conflicts and failing checks. `steam patrol --watch 30 --json` emits one JSON object per snapshot; `--max-iterations` bounds a watch. `--summarize` optionally sends only finding categories and fixed advice to a tool-free Claude Code Haiku session and prints recommendations on stderr.
+
+Use `steam run --stall-timeout 60 "your task"` to let Steam stop a worker and fail over after 60 seconds without stdout or stderr activity. The silence check is off by default and does not replace the hard `--timeout`.
+
 ## Custom CLIs
 
 Register a local CLI, or override built-in arguments, in `~/.config/steam/agents.json`; the project's `.steam/agents.json` can only add deny rules for existing agents, and unknown ids are skipped with a warning. The built-in agent ID remains `cursor`, while its executable is `cursor-agent`. Both `cursor-cli` and `cursor-agent` aliases resolve to `cursor`.

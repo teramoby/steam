@@ -157,6 +157,65 @@ public final class WorktreeManager {
         return text;
     }
 
+    /**
+     * Returns true when {@code relativePath} is modified, staged, or untracked in the revision
+     * range being reviewed ({@code baseRef}..worktree, or worktree vs {@code HEAD} when
+     * {@code baseRef} is blank).
+     */
+    public boolean isPathDirtyRelativeTo(Path repoRoot, String baseRef, String relativePath) {
+        if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
+            return false;
+        }
+        String normalized = relativePath.replace('\\', '/');
+        if (baseRef != null && !baseRef.isBlank()) {
+            CmdOut named = runGit(repoRoot, List.of("diff", "--name-only", baseRef.trim(), "--", normalized));
+            if (named.exitCode == 0 && containsPath(named.stdout, normalized)) {
+                return true;
+            }
+        } else {
+            CmdOut unstaged = runGit(repoRoot, List.of("diff", "--name-only", "HEAD", "--", normalized));
+            if (unstaged.exitCode == 0 && containsPath(unstaged.stdout, normalized)) {
+                return true;
+            }
+            CmdOut staged = runGit(repoRoot, List.of("diff", "--name-only", "--cached", "--", normalized));
+            if (staged.exitCode == 0 && containsPath(staged.stdout, normalized)) {
+                return true;
+            }
+        }
+        CmdOut untracked = runGit(repoRoot, List.of(
+                "ls-files", "--others", "--exclude-standard", "--", normalized));
+        return untracked.exitCode == 0 && containsPath(untracked.stdout, normalized);
+    }
+
+    /**
+     * Reads a blob at {@code ref:relativePath}. Returns empty when the path does not exist at that
+     * ref or git fails.
+     */
+    public Optional<String> showFileAtRef(Path repoRoot, String ref, String relativePath) {
+        if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
+            return Optional.empty();
+        }
+        String trustedRef = (ref == null || ref.isBlank()) ? "HEAD" : ref.trim();
+        String normalized = relativePath.replace('\\', '/');
+        CmdOut out = runGit(repoRoot, List.of("show", trustedRef + ":" + normalized));
+        if (out.exitCode != 0) {
+            return Optional.empty();
+        }
+        return Optional.of(out.stdout == null ? "" : out.stdout);
+    }
+
+    private static boolean containsPath(String stdout, String relativePath) {
+        if (stdout == null || stdout.isBlank()) {
+            return false;
+        }
+        for (String line : stdout.split("\\R")) {
+            if (relativePath.equals(line.trim().replace('\\', '/'))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public MergeResult mergeBranch(Path repoRoot, String branchName, String mergeTitle) {
         synchronized (gitMutationLock) {
             CmdOut merge = runGit(repoRoot, List.of(

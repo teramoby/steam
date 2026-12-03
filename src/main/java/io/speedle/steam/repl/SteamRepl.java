@@ -640,18 +640,20 @@ public final class SteamRepl {
 
     private void printRules() {
         PromptRulesLoader.LoadedRules loaded = rulesLoader.load(workspace);
-        if (loaded.isEmpty()) {
+        if (loaded.sources().isEmpty()) {
             System.out.println("No rules files configured.");
             System.out.println("Looked for:");
-            System.out.println("  global:  " + rulesLoader.globalFile().toAbsolutePath().normalize());
-            System.out.println("  project: " + rulesLoader.projectFile(workspace));
+            System.out.println("  global:  "
+                    + TerminalText.sanitize(rulesLoader.globalFile().toAbsolutePath().normalize().toString()));
+            System.out.println("  project: "
+                    + TerminalText.sanitize(rulesLoader.projectFile(workspace).toString()));
             return;
         }
         System.out.println("Active rule sources (global first, then project):");
         for (PromptRulesLoader.RuleSource source : loaded.sources()) {
             System.out.printf("  - %-7s %s (%d chars%s)%n",
                     source.scope(),
-                    source.path(),
+                    TerminalText.sanitize(source.path() == null ? "" : source.path().toString()),
                     source.charCount(),
                     source.truncated() ? ", truncated" : "");
         }
@@ -659,6 +661,10 @@ public final class SteamRepl {
             System.out.println("Note: assembled rules were truncated to fit the character bound.");
         }
         System.out.println();
+        if (!loaded.hasInjectableText()) {
+            System.out.println("Rules sources were found but none fit within the character bound.");
+            return;
+        }
         System.out.println("Effective assembled rules:");
         System.out.println(TerminalText.sanitize(loaded.combinedText()));
     }

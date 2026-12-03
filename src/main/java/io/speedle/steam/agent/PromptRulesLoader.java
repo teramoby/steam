@@ -3,6 +3,8 @@ package io.speedle.steam.agent;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -24,6 +26,10 @@ public final class PromptRulesLoader {
 
     public static final String SCOPE_GLOBAL = "global";
     public static final String SCOPE_PROJECT = "project";
+
+    /** Sentinel markers used when embedding rules into prompts; neutralized inside rule bodies. */
+    public static final String BEGIN_SHARED_RULES_MARKER = "--- BEGIN SHARED RULES ---";
+    public static final String END_SHARED_RULES_MARKER = "--- END SHARED RULES ---";
 
     /** Cap for counting characters in oversized files without loading the whole file into memory. */
     private static final int CHAR_COUNT_SCAN_LIMIT = 1_000_000;
@@ -82,14 +88,44 @@ public final class PromptRulesLoader {
      * {@link #maxTotalChars()}.
      */
     public LoadedRules load(Path workspace) {
+        return load(workspace, true, null);
+    }
+
+    /**
+     * Loads rules with optional control over the project layer.
+     *
+     * @param workspace            project workspace root
+     * @param includeProjectFile   when {@code projectBodyOverride} is null, whether to read
+     *                             {@code <workspace>/.steam/rules.md}
+     * @param projectBodyOverride  when non-null, use this literal text as project rules instead of
+     *                             reading the workspace file (e.g. trusted {@code git show} content)
+     */
+    public LoadedRules load(Path workspace, boolean includeProjectFile, String projectBodyOverride) {
         Objects.requireNonNull(workspace, "workspace");
         Path normalizedWorkspace = workspace.toAbsolutePath().normalize();
         List<RuleSource> sources = new ArrayList<>(2);
         StringBuilder combined = new StringBuilder();
         boolean truncated = false;
 
-        truncated |= appendSource(sources, combined, SCOPE_GLOBAL, globalFile(), null);
-        truncated |= appendSource(sources, combined, SCOPE_PROJECT, projectFile(normalizedWorkspace), normalizedWorkspace);
+        truncated |= appendSource(sources, combined, SCOPE_GLOBAL, globalFile(), null, null);
+        if (projectBodyOverride != null) {
+            truncated |= appendLiteralSource(
+                    sources,
+                    combined,
+                    SCOPE_PROJECT,
+                    projectFile(normalizedWorkspace),
+                    projectBodyOverride
+            );
+        } else if (includeProjectFile) {
+            truncated |= appendSource(
+                    sources,
+                    combined,
+                    SCOPE_PROJECT,
+                    projectFile(normalizedWorkspace),
+                    normalizedWorkspace,
+                    null
+            );
+        }
 
         return new LoadedRules(List.copyOf(sources), combined.toString(), truncated);
     }
@@ -99,24 +135,59 @@ public final class PromptRulesLoader {
             StringBuilder combined,
             String scope,
             Path path,
-            Path workspaceRoot
+            Path workspaceRoot,
+            String literalBody
     ) {
-        ResolvedRulesFile resolved = resolveReadableRulesFile(path, workspaceRoot);
-        if (resolved == null) {
-            return false;
+        String body;
+        int charCount;
+        boolean hitScanLimit;
+        if (literalBody != null) {
+            body = stripTrailingNewlines(literalBody);
+            if (body.isBlank()) {
+                return false;
+            }
+            charCount = body.length();
+            hitScanLimit = false;
+        } else {
+            ResolvedRulesFile resolved = resolveReadableRulesFile(path, workspaceRoot);
+            if (resolved == null) {
+                return false;
+            }
+            ReadResult read = readLiteral(resolved.readablePath(), Math.max(1, maxTotalChars + 1));
+            if (read == null || read.prefix().isBlank()) {
+                return false;
+            }
+            body = stripTrailingNewlines(read.prefix());
+            if (body.isBlank()) {
+                return false;
+            }
+            charCount = Math.max(read.totalChars(), body.length());
+            hitScanLimit = read.hitScanLimit();
         }
 
-        ReadResult read = readLiteral(resolved.readablePath(), Math.max(1, maxTotalChars + 1));
-        if (read == null || read.prefix().isBlank()) {
-            return false;
-        }
+        return appendPreparedBody(sources, combined, scope, path, body, charCount, hitScanLimit);
+    }
 
-        String body = stripTrailingNewlines(read.prefix());
-        if (body.isBlank()) {
-            return false;
-        }
-        int charCount = Math.max(read.totalChars(), body.length());
+    private boolean appendLiteralSource(
+            List<RuleSource> sources,
+            StringBuilder combined,
+            String scope,
+            Path path,
+            String literalBody
+    ) {
+        return appendSource(sources, combined, scope, path, null, literalBody);
+    }
 
+    private boolean appendPreparedBody(
+            List<RuleSource> sources,
+            StringBuilder combined,
+            String scope,
+            Path path,
+            String rawBody,
+            int charCount,
+            boolean hitScanLimit
+    ) {
+        String body = neutralizeFenceMarkers(rawBody);
         Path absolute = path.toAbsolutePath().normalize();
         String header = combined.isEmpty()
                 ? scopeHeader(scope)
@@ -132,7 +203,7 @@ public final class PromptRulesLoader {
         }
 
         int availableForBody = remaining - header.length();
-        boolean sourceTruncated = body.length() > availableForBody || read.hitScanLimit();
+        boolean sourceTruncated = body.length() > availableForBody || hitScanLimit;
         String included;
         if (!sourceTruncated && body.length() <= availableForBody) {
             included = body;
@@ -141,7 +212,10 @@ public final class PromptRulesLoader {
             if (availableForBody <= TRUNCATION_MARKER.length()) {
                 included = TRUNCATION_MARKER;
             } else {
-                int keep = availableForBody - TRUNCATION_MARKER.length();
+                int keep = Math.max(0, Math.min(availableForBody - TRUNCATION_MARKER.length(), body.length()));
+                if (keep > 0 && Character.isHighSurrogate(body.charAt(keep - 1))) {
+                    keep--;
+                }
                 included = body.substring(0, keep) + TRUNCATION_MARKER;
             }
         }
@@ -152,22 +226,33 @@ public final class PromptRulesLoader {
     }
 
     /**
-     * Resolves a rules file path for reading. Global rules may follow symlinks. Project rules may
-     * follow symlinks only when the real path stays inside the workspace.
+     * Resolves a rules file path for reading. Global rules may follow symlinks. Project rules always
+     * resolve {@link Path#toRealPath()} and require the real path to stay inside the workspace.
      */
     private static ResolvedRulesFile resolveReadableRulesFile(Path path, Path workspaceRoot) {
         if (path == null) {
             return null;
         }
         try {
+            if (workspaceRoot != null) {
+                // Project scope: always resolve real paths (covers symlinked parents like .steam →
+                // outside) and require containment inside the workspace real path.
+                if (!Files.exists(path)) {
+                    return null;
+                }
+                Path realPath = path.toRealPath();
+                Path realWorkspace = workspaceRoot.toRealPath();
+                if (!realPath.startsWith(realWorkspace)) {
+                    return null;
+                }
+                if (!Files.isRegularFile(realPath)) {
+                    return null;
+                }
+                return new ResolvedRulesFile(realPath);
+            }
+            // Global scope: may follow symlinks (dotfiles Stow/chezmoi).
             if (Files.isSymbolicLink(path)) {
                 Path real = path.toRealPath();
-                if (workspaceRoot != null) {
-                    Path workspaceReal = workspaceRoot.toRealPath();
-                    if (!real.startsWith(workspaceReal)) {
-                        return null;
-                    }
-                }
                 if (!Files.isRegularFile(real)) {
                     return null;
                 }
@@ -193,17 +278,34 @@ public final class PromptRulesLoader {
     }
 
     /**
-     * Reads a UTF-8 rules file literally. Keeps at most {@code maxKeep} characters in memory while
-     * scanning up to {@link #CHAR_COUNT_SCAN_LIMIT} characters so {@code charCount} reflects the
-     * real size of moderately large files. Does not expand environment variables.
+     * Neutralizes prompt fence markers so rule files cannot spoof an early end of the advisory block.
+     */
+    static String neutralizeFenceMarkers(String text) {
+        if (text == null || text.isEmpty()) {
+            return text == null ? "" : text;
+        }
+        if (!text.contains("BEGIN SHARED RULES") && !text.contains("END SHARED RULES")) {
+            return text;
+        }
+        return text
+                .replace(BEGIN_SHARED_RULES_MARKER, "- - - BEGIN SHARED RULES - - -")
+                .replace(END_SHARED_RULES_MARKER, "- - - END SHARED RULES - - -");
+    }
+
+    /**
+     * Reads a UTF-8 rules file literally. Malformed / unmappable bytes are replaced so non-UTF-8
+     * files still contribute text instead of looking missing. Keeps at most {@code maxKeep}
+     * characters in memory while scanning up to {@link #CHAR_COUNT_SCAN_LIMIT} characters.
+     * Does not expand environment variables.
      */
     private static ReadResult readLiteral(Path path, int maxKeep) {
         if (path == null || maxKeep <= 0) {
             return null;
         }
-        try (Reader reader = new InputStreamReader(
-                Files.newInputStream(path),
-                StandardCharsets.UTF_8.newDecoder())) {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        try (Reader reader = new InputStreamReader(Files.newInputStream(path), decoder)) {
             StringBuilder kept = new StringBuilder(Math.min(maxKeep, 4096));
             char[] buffer = new char[4096];
             int total = 0;
@@ -278,8 +380,14 @@ public final class PromptRulesLoader {
             combinedText = combinedText == null ? "" : combinedText;
         }
 
+        /** True when no rule sources contributed (missing/blank/unreadable). */
         public boolean isEmpty() {
-            return combinedText.isBlank();
+            return sources.isEmpty();
+        }
+
+        /** True when there is assembled text to inject into prompts. */
+        public boolean hasInjectableText() {
+            return !combinedText.isBlank();
         }
     }
 }

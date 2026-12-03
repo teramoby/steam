@@ -707,18 +707,20 @@ public final class SteamCommand implements Callable<Integer> {
                 System.out.println(JSON.writeValueAsString(payload));
                 return 0;
             }
-            if (loaded.isEmpty()) {
+            if (loaded.sources().isEmpty()) {
                 System.out.println("No rules files configured.");
                 System.out.println("Looked for:");
-                System.out.println("  global:  " + loader.globalFile().toAbsolutePath().normalize());
-                System.out.println("  project: " + loader.projectFile(ws));
+                System.out.println("  global:  "
+                        + TerminalText.sanitize(loader.globalFile().toAbsolutePath().normalize().toString()));
+                System.out.println("  project: "
+                        + TerminalText.sanitize(loader.projectFile(ws).toString()));
                 return 0;
             }
             System.out.println("Active rule sources (global first, then project):");
             for (PromptRulesLoader.RuleSource source : loaded.sources()) {
                 System.out.printf("  - %-7s %s (%d chars%s)%n",
                         source.scope(),
-                        source.path(),
+                        TerminalText.sanitize(source.path() == null ? "" : source.path().toString()),
                         source.charCount(),
                         source.truncated() ? ", truncated" : "");
             }
@@ -726,6 +728,10 @@ public final class SteamCommand implements Callable<Integer> {
                 System.out.println("Note: assembled rules were truncated to fit the character bound.");
             }
             System.out.println();
+            if (!loaded.hasInjectableText()) {
+                System.out.println("Rules sources were found but none fit within the character bound.");
+                return 0;
+            }
             System.out.println("Effective assembled rules:");
             System.out.println(TerminalText.sanitize(loaded.combinedText()));
             return 0;

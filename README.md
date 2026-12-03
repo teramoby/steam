@@ -99,7 +99,7 @@ steam
 2. **Coordinator-Worker 团队 (`steam team`)**
    - 固定 Coordinator 做规划与审查，Worker 池按 `assignedWorker` 接编码任务。`steam team` 展示当前 Coordinator、故障转移链，以及每个 Worker 的健康状态和特长分。
 3. **共享项目 / 全局规则 (`steam rules`)**
-   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进 Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
+   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进 Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md` 已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef`/`HEAD` 版本。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
 4. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
    - 识别 HTTP 429、`RESOURCE_EXHAUSTED`、配额窗口（如 `Resets in 1h36m25s`）、鉴权失效（含 Cursor 的 `Authentication required` / `cursor_api_key`）与超时，持久化冷却并切到下一顺位健康 CLI。
 5. **Git Worktree 隔离 + Coordinator 审查**

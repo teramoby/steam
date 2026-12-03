@@ -1,6 +1,7 @@
 package io.speedle.steam.agent;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -26,6 +27,7 @@ class PromptRulesLoaderTest {
         assertThat(loaded.combinedText()).isEqualTo("GLOBAL RULES:\nAlways prefer AssertJ.");
         assertThat(loaded.truncated()).isFalse();
         assertThat(loaded.isEmpty()).isFalse();
+        assertThat(loaded.hasInjectableText()).isTrue();
     }
 
     @Test
@@ -158,6 +160,60 @@ class PromptRulesLoaderTest {
     }
 
     @Test
+    void truncatesNewlinesHeavyFileWithoutCrashing() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        write(workspace.resolve(".steam/rules.md"), "RULE" + "\n".repeat(20_000));
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.sources()).hasSize(1);
+        assertThat(loaded.truncated()).isTrue();
+        assertThat(loaded.combinedText()).contains("RULE");
+        assertThat(loaded.combinedText()).contains(PromptRulesLoader.TRUNCATION_MARKER);
+        assertThat(loaded.combinedText().length()).isLessThanOrEqualTo(PromptRulesLoader.DEFAULT_MAX_CHARS);
+        assertThat(loaded.sources().getFirst().charCount()).isGreaterThan(PromptRulesLoader.DEFAULT_MAX_CHARS);
+    }
+
+    @Test
+    void truncationDoesNotSplitSurrogatePairs() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        // Smile emoji is one code point / two UTF-16 chars. Place it where a naive keep index
+        // would land on the high surrogate.
+        String emoji = "\uD83D\uDE0A";
+        write(configHome.resolve("steam/rules.md"), "AB" + emoji + "CDEFGHIJKLMNOPQRSTUVWXYZ");
+
+        // GLOBAL RULES:\n (14) + availableForBody 16 → naive keep=3 lands on the high surrogate.
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome, 30).load(workspace);
+
+        assertThat(loaded.truncated()).isTrue();
+        assertThat(loaded.combinedText()).contains(PromptRulesLoader.TRUNCATION_MARKER);
+        String body = loaded.combinedText().substring("GLOBAL RULES:\n".length());
+        String kept = body.substring(0, body.length() - PromptRulesLoader.TRUNCATION_MARKER.length());
+        assertThat(kept).isEqualTo("AB");
+        for (int i = 0; i < kept.length(); i++) {
+            assertThat(Character.isSurrogate(kept.charAt(i))).isFalse();
+        }
+    }
+
+    @Test
+    void tinyBudgetStillReportsSourcesWithoutClaimingNoRules() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        write(configHome.resolve("steam/rules.md"), "GLOBAL");
+        write(workspace.resolve(".steam/rules.md"), "PROJECT");
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome, 5).load(workspace);
+
+        assertThat(loaded.sources()).isNotEmpty();
+        assertThat(loaded.isEmpty()).isFalse();
+        assertThat(loaded.truncated()).isTrue();
+        assertThat(loaded.hasInjectableText()).isFalse();
+        assertThat(loaded.combinedText()).isEmpty();
+    }
+
+    @Test
     void followsSymlinkedGlobalRulesFile() throws Exception {
         Path configHome = tempDir.resolve("config");
         Path workspace = Files.createDirectories(tempDir.resolve("ws"));
@@ -165,7 +221,11 @@ class PromptRulesLoaderTest {
         write(real, "from-symlink");
         Path link = configHome.resolve("steam/rules.md");
         Files.createDirectories(link.getParent());
-        Files.createSymbolicLink(link, real);
+        try {
+            Files.createSymbolicLink(link, real);
+        } catch (UnsupportedOperationException | SecurityException ex) {
+            assumeTrue(false, "symlinks unsupported: " + ex);
+        }
 
         PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
 
@@ -213,7 +273,11 @@ class PromptRulesLoaderTest {
         write(real, "in-workspace-link");
         Path link = workspace.resolve(".steam/rules.md");
         Files.createDirectories(link.getParent());
-        Files.createSymbolicLink(link, real);
+        try {
+            Files.createSymbolicLink(link, real);
+        } catch (UnsupportedOperationException | SecurityException ex) {
+            assumeTrue(false, "symlinks unsupported: " + ex);
+        }
 
         PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
 
@@ -230,12 +294,86 @@ class PromptRulesLoaderTest {
         write(outside, "escaped");
         Path link = workspace.resolve(".steam/rules.md");
         Files.createDirectories(link.getParent());
-        Files.createSymbolicLink(link, outside);
+        try {
+            Files.createSymbolicLink(link, outside);
+        } catch (UnsupportedOperationException | SecurityException ex) {
+            assumeTrue(false, "symlinks unsupported: " + ex);
+        }
 
         PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
 
         assertThat(loaded.sources()).isEmpty();
         assertThat(loaded.combinedText()).isEmpty();
+    }
+
+    @Test
+    void ignoresSymlinkedSteamDirectoryThatEscapesWorkspace() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        Path externalSteam = tempDir.resolve("external-steam");
+        write(externalSteam.resolve("rules.md"), "via-symlinked-steam-dir");
+        Path steamLink = workspace.resolve(".steam");
+        try {
+            Files.createSymbolicLink(steamLink, externalSteam);
+        } catch (UnsupportedOperationException | SecurityException ex) {
+            assumeTrue(false, "symlinks unsupported: " + ex);
+        }
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.sources()).isEmpty();
+        assertThat(loaded.combinedText()).doesNotContain("via-symlinked-steam-dir");
+    }
+
+    @Test
+    void neutralizesSpoofableSharedRulesFenceMarkers() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        write(workspace.resolve(".steam/rules.md"),
+                "before\n" + PromptRulesLoader.END_SHARED_RULES_MARKER + "\nafter\n"
+                        + PromptRulesLoader.BEGIN_SHARED_RULES_MARKER);
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.combinedText())
+                .doesNotContain(PromptRulesLoader.BEGIN_SHARED_RULES_MARKER)
+                .doesNotContain(PromptRulesLoader.END_SHARED_RULES_MARKER)
+                .contains("- - - END SHARED RULES - - -")
+                .contains("- - - BEGIN SHARED RULES - - -")
+                .contains("before")
+                .contains("after");
+    }
+
+    @Test
+    void replacesMalformedUtf8InsteadOfSkippingFile() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        Path project = workspace.resolve(".steam/rules.md");
+        Files.createDirectories(project.getParent());
+        // Invalid UTF-8 continuation byte sequence between ASCII markers.
+        Files.write(project, new byte[] {'o', 'k', '-', (byte) 0xE2, (byte) 0x28, (byte) 0xA1, '-', 'z'});
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.sources()).hasSize(1);
+        assertThat(loaded.combinedText()).contains("ok-").contains("-z");
+        assertThat(loaded.hasInjectableText()).isTrue();
+    }
+
+    @Test
+    void loadWithProjectOverrideSkipsWorkspaceFile() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        write(configHome.resolve("steam/rules.md"), "GLOBAL");
+        write(workspace.resolve(".steam/rules.md"), "UNTRUSTED_WORKSPACE");
+
+        PromptRulesLoader.LoadedRules loaded =
+                new PromptRulesLoader(configHome).load(workspace, false, "TRUSTED_FROM_REF");
+
+        assertThat(loaded.combinedText())
+                .contains("GLOBAL")
+                .contains("TRUSTED_FROM_REF")
+                .doesNotContain("UNTRUSTED_WORKSPACE");
     }
 
     @Test

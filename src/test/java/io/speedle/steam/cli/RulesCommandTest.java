@@ -103,6 +103,21 @@ class RulesCommandTest {
                 .doesNotContain("\u001b[31m");
     }
 
+    @Test
+    void textOutputSanitizesRuleSourcePaths() throws Exception {
+        Path nastyDir = workspace.resolve("nasty\u001b[2Jdir");
+        Path project = nastyDir.resolve(".steam/rules.md");
+        Files.createDirectories(project.getParent());
+        Files.writeString(project, "body", StandardCharsets.UTF_8);
+
+        CliResult text = execute("rules", "-C", nastyDir.toString());
+        assertThat(text.exitCode()).isZero();
+        assertThat(text.stdout())
+                .contains("Active rule sources")
+                .contains("\\u{1B}[2J")
+                .doesNotContain("\u001b[2J");
+    }
+
     private static CliResult execute(String... args) {
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();

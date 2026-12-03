@@ -28,7 +28,9 @@ public record AgentSpec(
         List<String> deniedTools,
         List<String> denyCommands,
         List<String> passEnv,
-        EnvScrub envScrub
+        EnvScrub envScrub,
+        Map<String, String> env,
+        List<String> extraArgs
 ) {
     public AgentSpec {
         readOnlyArgs = readOnlyArgs == null ? List.of() : List.copyOf(readOnlyArgs);
@@ -41,6 +43,55 @@ public record AgentSpec(
         denyCommands = cleanRules("denyCommands", denyCommands);
         passEnv = cleanRules("passEnv", passEnv);
         envScrub = envScrub == null ? EnvScrub.DEFAULT : envScrub;
+        env = cleanEnv(env);
+        List<String> cleanedExtra = cleanRules("extraArgs", extraArgs);
+        extraArgs = cleanedExtra == null ? List.of() : cleanedExtra;
+    }
+
+    /** Backward-compatible constructor without per-profile {@code env} and {@code extraArgs}. */
+    public AgentSpec(String id, String displayName, String vendor, String executable,
+                     List<String> readOnlyArgs, List<String> writeArgs, List<String> versionArgs,
+                     String modelFlag, String defaultModel, Map<TaskPhase, Integer> strengths,
+                     List<String> specialties, boolean enabled, EffortSpec effort,
+                     List<String> deniedTools, List<String> denyCommands, List<String> passEnv,
+                     EnvScrub envScrub) {
+        this(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs, modelFlag,
+                defaultModel, strengths, specialties, enabled, effort, deniedTools, denyCommands,
+                passEnv, envScrub, null, null);
+    }
+
+    private static Map<String, String> cleanEnv(Map<String, String> env) {
+        if (env == null || env.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> out = new java.util.LinkedHashMap<>();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k == null || k.isBlank()) {
+                throw new IllegalArgumentException("env must not contain blank names");
+            }
+            if (k.equalsIgnoreCase("DEEPSEEK_API_KEY")) {
+                throw new IllegalArgumentException("env must not set DEEPSEEK_API_KEY");
+            }
+            if (k.indexOf('=') >= 0 || hasControl(k)) {
+                throw new IllegalArgumentException("env names must not contain '=' or control characters");
+            }
+            if (v == null || hasControl(v)) {
+                throw new IllegalArgumentException("env values must be non-null without control characters");
+            }
+            out.put(k, v);
+        }
+        return java.util.Collections.unmodifiableMap(out);
+    }
+
+    private static boolean hasControl(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isISOControl(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Whether worker subprocesses of this agent get credential-scrubbed environments. */
@@ -68,7 +119,7 @@ public record AgentSpec(
                      String modelFlag, String defaultModel, Map<TaskPhase, Integer> strengths,
                      List<String> specialties, boolean enabled, EffortSpec effort) {
         this(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs, modelFlag,
-                defaultModel, strengths, specialties, enabled, effort, null, null, null, null);
+                defaultModel, strengths, specialties, enabled, effort, null, null, null, null, null, null);
     }
 
     /** Returns a copy whose isolation fields can only tighten the default policy. */
@@ -77,7 +128,7 @@ public record AgentSpec(
                 modelFlag, defaultModel, strengths, specialties, enabled, effort,
                 deniedTools == null || deniedTools.isEmpty() ? null : deniedTools,
                 denyCommands == null || denyCommands.isEmpty() ? null : denyCommands,
-                null, EnvScrub.DEFAULT);
+                null, EnvScrub.DEFAULT, env, extraArgs);
     }
 
     /** Keeps every field and appends extra deny rules (null/empty additions change nothing). */
@@ -86,7 +137,7 @@ public record AgentSpec(
                 modelFlag, defaultModel, strengths, specialties, enabled, effort,
                 union(deniedTools, extraTools),
                 union(denyCommands, extraCommands),
-                passEnv, envScrub);
+                passEnv, envScrub, env, extraArgs);
     }
 
     private static List<String> union(List<String> base, List<String> extra) {
@@ -104,14 +155,14 @@ public record AgentSpec(
     public AgentSpec withPassEnv(List<String> newPassEnv) {
         return new AgentSpec(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,
                 modelFlag, defaultModel, strengths, specialties, enabled, effort, deniedTools,
-                denyCommands, newPassEnv, envScrub);
+                denyCommands, newPassEnv, envScrub, env, extraArgs);
     }
 
     /** Returns a copy with {@code id} replaced. */
     public AgentSpec withId(String newId) {
         return new AgentSpec(newId, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,
                 modelFlag, defaultModel, strengths, specialties, enabled, effort, deniedTools,
-                denyCommands, passEnv, envScrub);
+                denyCommands, passEnv, envScrub, env, extraArgs);
     }
 
     public AgentSpec(String id, String displayName, String vendor, String executable,
@@ -119,7 +170,7 @@ public record AgentSpec(
                      String modelFlag, String defaultModel, Map<TaskPhase, Integer> strengths,
                      List<String> specialties, boolean enabled) {
         this(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs, modelFlag,
-                defaultModel, strengths, specialties, enabled, null, null, null, null, null);
+                defaultModel, strengths, specialties, enabled, null, null, null, null, null, null, null);
     }
 
     /** Empty values defer validation to the provider's model catalog. */

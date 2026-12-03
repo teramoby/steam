@@ -1,0 +1,215 @@
+package io.speedle.steam.merge;
+
+import static io.speedle.steam.merge.MergeTrainExecutor.Status.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.speedle.steam.git.WorktreeManager;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class MergeTrainExecutorTest {
+    @TempDir Path repo;
+    private final WorktreeManager git = new WorktreeManager();
+    private MergeQueueStore store;
+    private MergeTrainExecutor train;
+
+    @BeforeEach
+    void init() throws Exception {
+        command("init", "-b", "main");
+        command("config", "user.name", "Merge Train Test");
+        command("config", "user.email", "queue@example.test");
+        commit("shared.txt", "original\n");
+        store = new MergeQueueStore(repo);
+        train = new MergeTrainExecutor(git.detectContext(repo).orElseThrow(), git, store);
+    }
+
+    @Test
+    void cleanRefreshPreservesReviewAndChecksTheRefreshedTree() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        var item = train.enqueue("feature", "main", false, null);
+        String advancedBase = commit("base.txt", "new base\n");
+        checks(List.of("git", "ls-files", "--error-unmatch", "base.txt", "feature.txt"));
+
+        var result = train.runNext();
+        assertEquals(MERGED, result.status(), result.message());
+        assertTrue(result.refreshEquivalent());
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "main"));
+        assertEquals(item.reviewedHeadSha(), command("rev-parse", "feature"));
+        assertEquals(item.reviewedPatchId(), git.patchIdAgainstBase(repo, advancedBase, result.verifiedHeadSha()));
+        assertEquals("reviewed\n", Files.readString(repo.resolve("feature.txt")));
+        assertTrue(store.list().isEmpty());
+        assertEquals(1, command("worktree", "list", "--porcelain").lines().filter(l -> l.startsWith("worktree ")).count());
+    }
+
+    @Test
+    void conflictIsHeldInPlaceAndDoesNotBlockLaterItems() throws Exception {
+        branch("conflict", "shared.txt", "from feature\n");
+        branch("second", "second.txt", "second\n");
+        branch("third", "third.txt", "third\n");
+        var first = train.enqueue("conflict", "main", false, null);
+        train.enqueue("second", "main", false, null);
+        train.enqueue("third", "main", false, null);
+        commit("shared.txt", "from base\n");
+
+        var conflict = train.runNext();
+        assertEquals(HELD_CONFLICT, conflict.status(), conflict.message());
+        assertEquals(List.of("conflict", "second", "third"), store.list().stream().map(MergeQueueItem::id).toList());
+        assertTrue(store.list().getFirst().holdReason().contains("shared.txt"));
+        var rest = train.runAll();
+        assertEquals(List.of("second", "third"), rest.stream().map(MergeTrainExecutor.Result::id).toList());
+        assertEquals(List.of(MERGED, MERGED), rest.stream().map(MergeTrainExecutor.Result::status).toList());
+        assertTrue(git.isAncestor(repo, rest.getFirst().verifiedHeadSha(), rest.getLast().verifiedHeadSha()));
+        assertEquals("from base\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(first.reviewedHeadSha(), command("rev-parse", "conflict"));
+        assertEquals(EMPTY, train.runNext().status());
+    }
+
+    @Test
+    void cleanRefreshThatChangesPatchIsHeld() throws Exception {
+        branch("feature", "feature.txt", "same independently added content\n");
+        train.enqueue("feature", "main", false, null);
+        commit("base.txt", "separate base change\n");
+        String base = commit("feature.txt", "same independently added content\n");
+
+        var result = train.runNext();
+        assertEquals(HELD_PATCH_CHANGED, result.status(), result.message());
+        assertTrue(result.message().contains("after refresh"));
+        assertEquals(base, command("rev-parse", "main"));
+        assertTrue(store.list().getFirst().held());
+    }
+
+    @Test
+    void checkFailureDoesNotMergeAndReportsCommandAndOutput() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        checks(List.of("git", "ls-files", "--error-unmatch", "missing.txt"));
+
+        var result = train.runNext();
+        assertEquals(HELD_CHECKS_FAILED, result.status(), result.message());
+        assertTrue(result.message().contains("--error-unmatch"));
+        assertTrue(result.message().contains("did not match any file"));
+        assertEquals(result.message(), store.list().getFirst().holdReason());
+        assertEquals(base, command("rev-parse", "main"));
+        assertFalse(Files.exists(repo.resolve("feature.txt")));
+    }
+
+    @Test
+    void timedOutCheckHoldsTheItem() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        checks(List.of("sleep", "30"));
+        train = new MergeTrainExecutor(git.detectContext(repo).orElseThrow(), git, store, Duration.ofMillis(100));
+        var result = train.runNext();
+        assertEquals(HELD_CHECKS_FAILED, result.status(), result.message());
+        assertTrue(result.message().contains("timed out"));
+    }
+
+    @Test
+    void reviewedHeadDriftIsHeldBeforeChecks() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = commit("base.txt", "another commit\n");
+        command("branch", "-f", "feature", base);
+        checks(List.of("does-not-exist"));
+
+        assertEquals(HELD_HEAD_MOVED, train.runNext().status());
+        assertEquals("head moved since review", store.list().getFirst().holdReason());
+    }
+
+    @Test
+    void verifiesSourceRefAgainAfterChecksAndDoesNotMergeOnDrift() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        checks(List.of("git", "update-ref", "refs/heads/feature", base));
+
+        assertEquals(HELD_HEAD_MOVED, train.runNext().status());
+        assertEquals(base, command("rev-parse", "main"));
+        assertFalse(Files.exists(repo.resolve("feature.txt")));
+    }
+
+    @Test
+    void doesNotMergeAnUncheckedResultIfBaseMovesDuringChecks() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        branch("other", "other.txt", "another independent commit\n");
+        train.enqueue("feature", "main", false, null);
+        command("switch", "-c", "integration");
+        String other = command("rev-parse", "other");
+        checks(List.of("git", "update-ref", "refs/heads/main", other));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("base moved during verification"));
+        assertEquals(other, command("rev-parse", "main"));
+    }
+
+    @Test
+    void checkArgumentsArePassedLiterallyAndUncheckedOutBaseIsUpdated() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        var item = train.enqueue("feature", "main", false, null);
+        command("switch", "-c", "integration");
+        Path marker = repo.resolve("should-not-exist");
+        // Substitution and separators in an argument must not execute anything.
+        checks(List.of("printf", "%s", "$(touch " + marker + "); touch " + marker));
+
+        var result = train.runNext();
+        assertEquals(MERGED, result.status(), result.message());
+        assertFalse(result.refreshEquivalent());
+        assertFalse(Files.exists(marker));
+        assertEquals(item.reviewedHeadSha(), command("rev-parse", "main"));
+        assertFalse(Files.exists(repo.resolve("feature.txt")));
+    }
+
+    @Test
+    void rejectsMalformedCheckCommands() throws Exception {
+        Path file = repo.resolve(".steam/checks.json");
+        Files.createDirectories(file.getParent());
+        for (String config : List.of("{\"checks\":[\"git status\"]}", "[[]]", "[[\"  \"]]",
+                "[[1]]", "[[\"/bin/sh\",\"-c\",\"true\"]]", "[] []")) {
+            Files.writeString(file, config);
+            assertThrows(IOException.class, () -> MergeChecksConfig.load(repo), config);
+        }
+        Files.writeString(file, "[[\"printf\", \"%s\", \"a ; b\"]]");
+        assertEquals(List.of(List.of("printf", "%s", "a ; b")), MergeChecksConfig.load(repo));
+    }
+
+    @SafeVarargs
+    private final void checks(List<String>... argv) throws IOException {
+        Path file = repo.resolve(".steam/checks.json");
+        Files.createDirectories(file.getParent());
+        new ObjectMapper().writeValue(file.toFile(), Map.of("checks", List.of(argv)));
+    }
+
+    private void branch(String name, String file, String content) throws Exception {
+        command("switch", "-c", name);
+        commit(file, content);
+        command("switch", "main");
+    }
+
+    private String commit(String file, String text) throws Exception {
+        Files.writeString(repo.resolve(file), text);
+        command("add", "--", file);
+        command("commit", "--no-gpg-sign", "-m", file);
+        return command("rev-parse", "HEAD");
+    }
+
+    private String command(String... args) throws Exception {
+        var argv = new ArrayList<>(List.of("git"));
+        argv.addAll(List.of(args));
+        var process = new ProcessBuilder(argv).directory(repo.toFile()).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor(), output);
+        return output.strip();
+    }
+}

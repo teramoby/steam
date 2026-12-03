@@ -216,6 +216,64 @@ class TeamPersistenceJvmTest {
     }
 
     @Test
+    void replCanSelectRestrictedProfilesWhileProjectAndAutoRoutingCannot() throws Exception {
+        Path project = Files.createDirectories(tmp.resolve("profile-project"));
+        Path projectConfig = Files.createDirectory(project.resolve(".steam")).resolve("team.json");
+        Files.writeString(projectConfig, """
+                {"coordinator":"claude-bedrock","workers":["claude-bedrock","claude-unscrubbed","claude-aws"]}
+                """);
+        Path claude = script(tmp.resolve("bin/claude"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                printf '%s\\n' "$ROUTING_LABEL" >> "$FAKE_LOG"
+                printf 'ok\\n'
+                """);
+        Files.writeString(xdg.resolve("steam/agents.json"), """
+                [
+                  {"id":"routing-safe","executable":"%1$s","enabled":true,
+                   "strengths":{"EXPLORE":1000,"CODE":1000},"env":{"ROUTING_LABEL":"safe"}},
+                  {"id":"claude-bedrock","executable":"%1$s","enabled":true,
+                   "strengths":{"EXPLORE":2000,"CODE":2000},
+                   "env":{"ROUTING_LABEL":"bedrock","CLAUDE_CODE_USE_BEDROCK":"1"}},
+                  {"id":"claude-unscrubbed","executable":"%1$s","enabled":true,"envScrub":"OFF",
+                   "strengths":{"EXPLORE":2000,"CODE":2000},"env":{"ROUTING_LABEL":"scrub-off"}},
+                  {"id":"claude-aws","executable":"%1$s","enabled":true,"passEnv":["AWS_*"],
+                   "strengths":{"EXPLORE":2000,"CODE":2000},"env":{"ROUTING_LABEL":"pass-env"}}
+                ]
+                """.formatted(claude));
+
+        Result repl = steam("""
+                /ask auto explore
+                /direct auto code
+                /workers claude-bedrock
+                /direct bedrock worker
+                /workers auto
+                /coordinator claude-bedrock
+                /ask bedrock coordinator
+                /coordinator auto
+                /prefer claude-bedrock
+                /ask bedrock preferred
+                /prefer auto
+                /ask auto again
+                /workers claude-unscrubbed
+                /direct unscrubbed worker
+                /workers claude-aws
+                /direct worker with passthrough
+                /workers auto
+                /direct auto restored
+                /quit
+                """, "repl", "-C", project.toString());
+
+        assertThat(repl.exit()).as(repl.output()).isZero();
+        assertThat(repl.output()).doesNotContain("未知的 CLI id").contains(
+                "ignoring project team selection 'claude-bedrock'",
+                "ignoring project team selection 'claude-unscrubbed'",
+                "ignoring project team selection 'claude-aws'");
+        assertThat(Files.readAllLines(fakeLog)).as(repl.output()).containsExactly(
+                "safe", "safe", "bedrock", "bedrock", "bedrock", "safe", "scrub-off", "pass-env", "safe");
+    }
+
+    @Test
     void invalidInputAndWriteFailuresDoNotReportSuccessOrChangeTheSession() throws Exception {
         Path invalid = Files.createDirectories(tmp.resolve("project-i"));
         Result bad = steam("/coordinator nosuch\n/workers kiro,nosuch\n/coordinator\n/workers\n/quit\n",
@@ -236,6 +294,74 @@ class TeamPersistenceJvmTest {
 
     private JsonNode readTeam(Path project) throws Exception {
         return JSON.readTree(project.resolve(".steam").resolve("team.json").toFile());
+    }
+
+    @Test
+    void teamWorkerLimitNormalizesCustomAgentCaseAndRejectsCaseInsensitiveDuplicates() throws Exception {
+        Path project = repo("worker-limits");
+        Path agentsFile = xdg.resolve("steam/agents.json");
+        com.fasterxml.jackson.databind.node.ArrayNode agents =
+                (com.fasterxml.jackson.databind.node.ArrayNode) JSON.readTree(Files.readString(agentsFile));
+        agents.addObject()
+                .put("id", "MyAgent")
+                .put("displayName", "My Agent")
+                .put("vendor", "custom")
+                .put("executable", "/bin/sh")
+                .put("enabled", true);
+        Files.writeString(agentsFile, JSON.writeValueAsString(agents));
+
+        Result initial = steam(
+                "",
+                "team",
+                "-C", project.toString(),
+                "--worker-limit", "MyAgent=1",
+                "--worker-limit", "kiro=2",
+                "--json");
+        assertThat(initial.exit()).isEqualTo(0);
+
+        Result updated = steam(
+                "",
+                "team",
+                "-C", project.toString(),
+                "--worker-limit", "MyAgent=3",
+                "--json");
+        assertThat(updated.exit()).isEqualTo(0);
+
+        var workerLimits = JSON.readTree(updated.output()).path("workerLimits");
+        assertThat(workerLimits.size()).isEqualTo(2);
+        assertThat(workerLimits.get("myagent").asInt()).isEqualTo(3);
+        assertThat(workerLimits.get("kiro").asInt()).isEqualTo(2);
+        assertThat(workerLimits.has("MyAgent")).isFalse();
+
+        Result duplicate = steam(
+                "",
+                "team",
+                "-C", project.toString(),
+                "--worker-limit", "MyAgent=4",
+                "--worker-limit", "myagent=5");
+        assertThat(duplicate.exit()).isNotEqualTo(0);
+
+        var persistedLimits = JSON.readTree(Files.readString(project.resolve(".steam/team.json"))).path("workerLimits");
+        assertThat(persistedLimits.size()).isEqualTo(2);
+        assertThat(persistedLimits.get("myagent").asInt()).isEqualTo(3);
+        assertThat(persistedLimits.get("kiro").asInt()).isEqualTo(2);
+        assertThat(persistedLimits.has("MyAgent")).isFalse();
+    }
+
+    @Test
+    void cooldownsClearAgentResolvesAliasAndRetainsUnrelatedEntries() throws Exception {
+        io.speedle.steam.agent.CooldownStore store =
+                new io.speedle.steam.agent.CooldownStore(xdg.resolve("steam/cooldowns.json"));
+        store.record("kiro", io.speedle.steam.model.FailureKind.RATE_LIMITED, 600L, "429 agent");
+        store.recordModel("kiro", "claude-sonnet-4", io.speedle.steam.model.FailureKind.RATE_LIMITED, 600L, "429 model");
+        store.record("codex", io.speedle.steam.model.FailureKind.RATE_LIMITED, 600L, "429 codex");
+
+        Result res = steam(null, "cooldowns", "--clear-agent", "kiro-cli", "--json");
+        assertThat(res.exit()).isZero();
+        var active = JSON.readTree(res.output());
+        assertThat(active.isArray()).isTrue();
+        assertThat(active.size()).isEqualTo(1);
+        assertThat(active.get(0).get("agentId").asText()).isEqualTo("codex");
     }
 
     private Path repo(String name) throws Exception {

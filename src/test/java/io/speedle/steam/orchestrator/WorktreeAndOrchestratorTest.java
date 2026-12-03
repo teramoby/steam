@@ -4,10 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.PromptRulesLoader;
+import io.speedle.steam.git.WorktreeManager;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.RaceOutcome;
+import io.speedle.steam.model.TaskNode;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.ByteArrayOutputStream;
@@ -426,6 +430,118 @@ class WorktreeAndOrchestratorTest {
         assertThat(record(outcome, "t1").merged()).isTrue();
         assertThat(repo.resolve("module_a.txt")).exists();
         assertThat(repo.resolve("module_b.txt")).exists();
+    }
+
+    @Test
+    void dagWaveContinuesAndMergesSiblingWhenOneTaskHitsAllModelsCooling() throws Exception {
+        Path repo = tempDir.resolve("all-cooling-dag-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String script = """
+                #!/bin/sh
+                if [ "$1" = "--version" ]; then
+                  printf '1.0\\n'
+                  exit 0
+                fi
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "module_a.txt"; then
+                  printf '%s\\n' 'module-a' > module_a.txt
+                  printf '%s\\n' 'implemented-a'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "module_b.txt"; then
+                  sleep 0.2
+                  printf '%s\\n' 'module-b' > module_b.txt
+                  printf '%s\\n' 'implemented-b'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+        Path alphaBin = writeExecutable(tempDir.resolve("dag-alpha-cli"), script);
+        Path coordBin = writeExecutable(tempDir.resolve("dag-coord-cli"), script);
+        Map<TaskPhase, Integer> strengths = Map.of(
+                TaskPhase.PLAN, 90,
+                TaskPhase.CODE, 90,
+                TaskPhase.REVIEW, 90
+        );
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, "--model", strengths);
+        AgentSpec coord = agent("coord", "vendor-b", coordBin, "--model", strengths);
+        AgentSpec ghost = new AgentSpec(
+                "ghost", "ghost", "vendor-c", tempDir.resolve("missing-ghost-cli").toString(),
+                List.of(), List.of(), List.of("--version"), "--model", null, strengths, List.of(), false
+        );
+
+        Path cooldownFile = tempDir.resolve("dag-cooling-cooldowns.json");
+        CooldownStore store = new CooldownStore(cooldownFile);
+        store.recordModel("coord", "r1", FailureKind.QUOTA_EXHAUSTED, 600, "quota");
+        store.recordModel("coord", "r2", FailureKind.RATE_LIMITED, 600, "rate limit");
+
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        AgentRegistry registry = new AgentRegistry(store, List.of(alpha, coord, ghost), List.of(tempDir));
+        OrchestratorEngine engine = new OrchestratorEngine(repo, registry, store, ui);
+
+        OrchestratorEngine.OrchestrationOptions opts = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(),
+                null,
+                true,
+                true,
+                false,
+                2,
+                2,
+                2,
+                true,
+                Duration.ofSeconds(30),
+                "coord",
+                Set.of("alpha", "coord"),
+                List.of("ghost"),
+                Map.of(
+                        "coord", new ModelOptions("r1", null, List.of("r2")),
+                        "alpha", new ModelOptions("a-rev", null)
+                ),
+                Map.of(
+                        "alpha", new ModelOptions("w1", null),
+                        "coord", new ModelOptions("w2", null)
+                ),
+                Map.of()
+        );
+
+        TaskNode t1 = new TaskNode("t1", "Write module A", "Create module_a.txt",
+                "module_a.txt exists", List.of(), List.of("module_a.txt"), "modules", "alpha");
+        TaskNode t2 = new TaskNode("t2", "Write module B", "Create module_b.txt",
+                "module_b.txt exists", List.of(), List.of("module_b.txt"), "modules", "coord");
+
+        WorktreeManager.GitContext gitCtx = new WorktreeManager().detectContext(repo).orElseThrow();
+        List<OrchestratorEngine.TaskExecutionRecord> records = engine.executeDagWaves(
+                List.of(t1, t2),
+                gitCtx,
+                "run-cool",
+                opts,
+                new PromptRulesLoader.LoadedRules(List.of(), "", false)
+        );
+
+        assertThat(records).hasSize(2);
+        OrchestratorEngine.TaskExecutionRecord rec1 = records.stream()
+                .filter(r -> "t1".equals(r.taskId())).findFirst().orElseThrow();
+        OrchestratorEngine.TaskExecutionRecord rec2 = records.stream()
+                .filter(r -> "t2".equals(r.taskId())).findFirst().orElseThrow();
+
+        assertThat(rec1.approved()).isFalse();
+        assertThat(rec1.merged()).isFalse();
+        assertThat(rec1.failoverTrail()).contains("coord/r1:model_cooldown", "coord/r2:model_cooldown");
+        assertThat(git(repo, "branch", "--list", "steam/run-cool/t1")).contains("steam/run-cool/t1");
+
+        assertThat(rec2.approved()).isTrue();
+        assertThat(rec2.merged()).isTrue();
+        assertThat(rec2.authorAgentId()).isEqualTo("coord");
+        assertThat(rec2.reviewerAgentId()).isEqualTo("alpha");
+        assertThat(repo.resolve("module_b.txt")).content(StandardCharsets.UTF_8).isEqualTo("module-b\n");
+        assertThat(git(repo, "ls-files")).contains("module_b.txt");
     }
 
     private static String raceScript(String id) {

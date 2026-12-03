@@ -52,6 +52,382 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void successfulGitMergeDoesNotDequeueIfBaseRefIsNotAtVerifiedHead() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path scratch = repo.resolve("scratch.txt");
+        Files.writeString(scratch, "untracked notes\n");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Emulate a concurrent ref move after the fast-forward, without a timing race.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "git update-ref refs/heads/main ORIG_HEAD\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("after merge"));
+        assertBaseWorktreeRestored(base);
+        assertEquals("untracked notes\n", Files.readString(scratch));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void detachedBaseHeadAfterMergeRollsBackBaseRefAndHoldsItem() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path scratch = repo.resolve("scratch.txt");
+        Files.writeString(scratch, "untracked notes\n");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Detach the base worktree HEAD after the fast-forward while refs/heads/main stays advanced.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "git checkout -q --detach\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("after merge"));
+        assertBaseWorktreeRestored(base);
+        assertEquals("untracked notes\n", Files.readString(scratch));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void detachedBaseHeadWithTrackedEditReattachesWithoutResettingIndexOrWorktree() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach && echo hook-edit > shared.txt\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unexpected tracked modifications"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals("hook-edit\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals("feature.txt", command("diff", "--cached", "--name-only"));
+        assertTrue(store.list().getFirst().held());
+    }
+
+    @Test
+    void failedBaseRefRollbackReportsVerifiedHeadStillIntegrated() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach && : > \"$(git rev-parse --git-path refs/heads/main.lock)\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("Rollback of refs/heads/main to " + base.substring(0, 7)
+                + " failed; verified head " + result.verifiedHeadSha().substring(0, 7)
+                + " is still integrated on refs/heads/main"), result.message());
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "refs/heads/main"));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void unrelatedBaseRefMoveAfterMergeIsHeldAndNotOverwritten() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Point the base ref at a parentless commit that neither is the base nor contains the verified head.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "c=$(git -c user.name=hook -c user.email=hook@localhost commit-tree -m unrelated HEAD^{tree})\n"
+                + "git update-ref refs/heads/main \"$c\"\n"
+                + "echo \"$c\" > \"$(git rev-parse --git-dir)/unrelated-sha\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unrelated commit"), result.message());
+        String unrelated = Files.readString(repo.resolve(".git/unrelated-sha")).strip();
+        assertEquals(unrelated, command("rev-parse", "refs/heads/main"));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void descendantAdvanceThatChangesContentIsHeldAndNotOverwritten() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Commit an unchecked content change on top of the fast-forwarded head.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "echo unchecked > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m unchecked\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/descendant-sha\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        assertAdvancedPastVerified(result.message(), descendant);
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+
+        // On retry the queue refreshes onto the descendant and checks that exact tree, so integrating it is
+        // an "Already up to date" fast-forward: it must neither misreport the clean checkout nor move main.
+        store.release("feature");
+        var retry = train.runNext();
+        assertEquals(MERGED, retry.status(), retry.message());
+        assertEquals(descendant, retry.verifiedHeadSha());
+        assertFalse(retry.message().contains("unrelated commit"), retry.message());
+        assertFalse(retry.message().contains("tracked modifications"), retry.message());
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertTrue(store.list().isEmpty());
+        assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+    }
+
+    @Test
+    void descendantAdvanceThatChangesContentAndDetachesHeadReattachesWithoutMutation() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Commit an unchecked content change, then detach HEAD at that commit while main still points to it.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "echo unchecked > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m unchecked\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/descendant-sha\"\n"
+                + "git checkout -q --detach\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        assertAdvancedPastVerified(result.message(), descendant);
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals("", command("status", "--porcelain", "--untracked-files=no"));
+        assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+        assertTrue(store.list().getFirst().held());
+    }
+
+    @Test
+    void descendantAdvanceWithHeadDetachedElsewhereStaysDetached() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // main ends at a content-changing descendant, but the detached HEAD sits on a later commit.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "echo unchecked > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m unchecked\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/descendant-sha\"\n"
+                + "echo later > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m later\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/detached-sha\"\n"
+                + "git checkout -q --detach\n"
+                + "git update-ref refs/heads/main \"$(cat \"$(git rev-parse --git-dir)/descendant-sha\")\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        String detached = Files.readString(repo.resolve(".git/detached-sha")).strip();
+        assertTrue(result.message().contains("with content changes (now " + descendant.substring(0, 7) + ")"),
+                result.message());
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("HEAD", command("rev-parse", "--symbolic-full-name", "HEAD"));
+        assertEquals(detached, command("rev-parse", "HEAD"));
+        assertEquals("later\n", Files.readString(repo.resolve("shared.txt")));
+        assertTrue(store.list().getFirst().held());
+    }
+
+    private void assertAdvancedPastVerified(String message, String descendant) {
+        assertTrue(message.contains("advanced past verified head"), message);
+        assertTrue(message.contains("with content changes (now " + descendant.substring(0, 7) + ")"), message);
+        assertFalse(message.contains("unrelated commit"), message);
+        assertFalse(message.contains("tracked modifications"), message);
+    }
+
+    @Test
+    void postMergeHookTrackedEditWithoutCommitIsHeldAndPreserved() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Leave an uncommitted edit to a tracked file after the fast-forward.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "echo hook-edit > shared.txt\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("Verified head " + result.verifiedHeadSha().substring(0, 7)
+                + " is already on refs/heads/main, but the base worktree has unexpected tracked modifications"
+                + " after merge"), result.message());
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "refs/heads/main"));
+        assertEquals("hook-edit\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void concurrentTrackedEditInBaseWorktreeIsPreservedOnRollback() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Rewind the base ref and leave a concurrent edit to a tracked file in the base worktree.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git update-ref refs/heads/main ORIG_HEAD\n"
+                + "echo concurrent > shared.txt\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unexpected tracked modifications"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("concurrent\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void untrackedFileAtBaseTrackedPathIsPreservedOnRollback() throws Exception {
+        String base = commit("old.txt", "tracked\n");
+        command("switch", "-c", "feature");
+        command("rm", "-q", "--", "old.txt");
+        command("commit", "--no-gpg-sign", "-m", "delete old.txt");
+        command("switch", "main");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Detach HEAD and recreate the deleted path as an untracked file that reset --hard would overwrite.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach\n"
+                + "echo untracked > old.txt\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("conflicting untracked or ignored path 'old.txt'"), result.message());
+        assertTrue(result.message().contains("inspect HEAD and the base worktree"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals("old.txt", command("ls-files", "--others", "--", "old.txt"));
+        assertEquals("untracked\n", Files.readString(repo.resolve("old.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void ignoredFileAtBaseTrackedPathIsPreservedOnRollback() throws Exception {
+        String path = "config/generated.json";
+        Files.createDirectories(repo.resolve("config"));
+        commit(path, "{\"tracked\":true}\n");
+        String base = commit(".gitignore", "/" + path + "\n");
+        command("switch", "-c", "feature");
+        command("rm", "-q", "--", path);
+        command("commit", "--no-gpg-sign", "-m", "delete generated config");
+        command("switch", "main");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach && mkdir -p config && "
+                + "echo '{\"generated\":true}' > config/generated.json\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("conflicting untracked or ignored path '" + path + "'"), result.message());
+        assertTrue(result.message().contains("inspect HEAD and the base worktree"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals(path, command("ls-files", "--others", "--ignored", "--exclude-standard", "--", path));
+        assertEquals("{\"generated\":true}\n", Files.readString(repo.resolve(path)));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    private void assertBaseWorktreeRestored(String base) throws Exception {
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("", command("status", "--porcelain", "--untracked-files=no"));
+        assertFalse(Files.exists(repo.resolve("feature.txt")));
+    }
+
+    @Test
+    void successfulGitMergeDequeuesWhenBaseAdvancesToDescendantOfVerifiedHead() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Emulate a benign concurrent advance on top of the fast-forwarded head.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q --allow-empty "
+                + "--no-gpg-sign --no-verify -m descendant\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(MERGED, result.status(), result.message());
+        String main = command("rev-parse", "main");
+        assertNotEquals(result.verifiedHeadSha(), main);
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "main~1"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertTrue(store.list().isEmpty());
+    }
+
+    @Test
+    void integrationAcceptsFullBaseRefForCheckedOutBase(@TempDir Path verifiedDir) throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        String head = command("rev-parse", "feature");
+        String base = command("rev-parse", "main");
+        Path verifiedPath = verifiedDir.resolve("verified");
+        command("worktree", "add", verifiedPath.toString(), "feature");
+        var handle = new WorktreeManager.WorktreeHandle(verifiedPath, "feature", base);
+
+        var result = git.integrateQueueHead(repo, "feature", head, "refs/heads/main", base, handle, head);
+
+        assertTrue(result.merged(), result.message());
+        assertEquals(head, command("rev-parse", "main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+    }
+
+    @Test
     void conflictIsHeldInPlaceAndDoesNotBlockLaterItems() throws Exception {
         branch("conflict", "shared.txt", "from feature\n");
         branch("second", "second.txt", "second\n");

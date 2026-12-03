@@ -14,14 +14,15 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Structured worker exit report parsed from a {@code .last.md} file or final stdout.
+ * Structured worker exit report parsed from final stdout or, for backward compatibility, a
+ * {@code .last.md} report file.
  *
- * <p>The explicit report file is authoritative: its first or last non-blank line may carry
- * {@code READY:}, {@code QUESTION:}, {@code BLOCKED:}, or {@code FAILED:}. Stdout is only a
- * fallback for legacy workers: a bare status header is trusted solely as the first non-blank
- * line, while status headers later in stdout are honoured only with the explicit
- * {@code STEAM_STATUS: <STATUS>: ...} protocol marker. Legacy exit-0 stdout without a trusted
- * header maps to {@link Status#READY}, non-zero maps to {@link Status#FAILED}.
+ * <p>CODE workers report on stdout: the final {@code STEAM_STATUS: <STATUS>: ...} marker is
+ * authoritative (last marker wins). Without a marker a bare {@code READY:} / {@code QUESTION:} /
+ * {@code BLOCKED:} / {@code FAILED:} header is trusted solely as the first non-blank line. Legacy
+ * exit-0 stdout without a trusted header maps to {@link Status#READY}, non-zero maps to
+ * {@link Status#FAILED}. The confined report-file reader is retained for callers that still
+ * supply a report path; its first or last non-blank line may carry the status header.
  */
 public record WorkerReport(
         Status status,
@@ -304,23 +305,16 @@ public record WorkerReport(
     }
 
     /**
-     * Stdout fallback rules: a bare header is only trusted as the first non-blank line; later lines
-     * must carry the explicit {@code STEAM_STATUS:} protocol marker. When multiple markers appear,
-     * the last one wins so trailing cleanup logs cannot mask an explicit question/block. Incidental
-     * plain {@code FAILED:}/{@code QUESTION:} prose later in stdout is ignored.
+     * Stdout rules: the mandatory {@code STEAM_STATUS: <STATUS>: ...} protocol marker is
+     * authoritative wherever it appears, and when multiple markers appear the last one wins so
+     * trailing cleanup logs cannot mask an explicit question/block and an early bare header cannot
+     * override the final marker. Without any marker, a bare header is only trusted as the first
+     * non-blank line (legacy workers); incidental plain {@code FAILED:}/{@code QUESTION:} prose
+     * later in stdout is ignored.
      */
     private static StatusLine findStdoutStatusLine(String trimmed) {
         if (trimmed.isEmpty()) {
             return null;
-        }
-        String first = firstNonBlankLine(trimmed);
-        // Bare first-line headers stay authoritative. Explicit STEAM_STATUS markers are scanned
-        // across all lines (last wins) so a first-line marker cannot mask a later one.
-        if (parseProtocolStatusLine(first) == null) {
-            StatusLine fromFirstBare = parseStatusLine(first);
-            if (fromFirstBare != null) {
-                return fromFirstBare;
-            }
         }
         StatusLine lastProtocol = null;
         for (String line : trimmed.split("\\R")) {
@@ -332,7 +326,10 @@ public record WorkerReport(
                 lastProtocol = protocol;
             }
         }
-        return lastProtocol;
+        if (lastProtocol != null) {
+            return lastProtocol;
+        }
+        return parseStatusLine(firstNonBlankLine(trimmed));
     }
 
     private static StatusLine parseStatusLine(String line) {

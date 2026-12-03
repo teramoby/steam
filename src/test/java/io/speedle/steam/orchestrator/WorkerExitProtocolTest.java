@@ -377,26 +377,30 @@ class WorkerExitProtocolTest {
     }
 
     @Test
-    void codePromptIncludesExitProtocol() throws Exception {
+    void codePromptMandatesFinalStdoutStatusAndAdvertisesNoReportFile() throws Exception {
         Path workspace = Files.createDirectories(tempDir.resolve("prompt-ws"));
         OrchestratorEngine engine = engine(workspace, tempDir.resolve("prompt-cd.json"),
                 agent("alpha", "vendor-a", writeExecutable(tempDir.resolve("prompt-bin"), "#!/bin/sh\nexit 0\n"),
                         strengths()));
         String prompt = engine.buildCodeTaskPrompt(
                 new TaskNode("t1", "Title", "Do it", "Done", List.of(), List.of("a.txt"), "modules"),
-                List.of());
-        Path expectedReport = workspace.resolve(".steam/runs/local/t1.last.md").toAbsolutePath().normalize();
-        assertThat(prompt).contains("STRUCTURED EXIT PROTOCOL");
+                List.of(), new io.speedle.steam.agent.PromptRulesLoader.LoadedRules(List.of(), "", false));
+        assertThat(prompt).contains("STRUCTURED EXIT PROTOCOL (mandatory)");
+        assertThat(prompt).contains("Your FINAL stdout line MUST be `STEAM_STATUS: <STATUS>: <text>`");
         assertThat(prompt).contains("READY:");
         assertThat(prompt).contains("QUESTION:");
         assertThat(prompt).contains("BLOCKED:");
         assertThat(prompt).contains("FAILED:");
-        assertThat(prompt).contains(expectedReport.toString());
-        assertThat(prompt).contains("absolute path outside the worktree");
+        assertThat(prompt).contains("do NOT write status or report files");
+        // Workers may only write inside their worktree: never advertise a path outside it.
+        assertThat(prompt).doesNotContain(".last.md");
+        assertThat(prompt).doesNotContain(".steam/runs");
+        assertThat(prompt).doesNotContain(workspace.toAbsolutePath().normalize().toString());
+        assertThat(prompt).doesNotContain("end by writing");
     }
 
     @Test
-    void failoverUsesWinningAttemptReportNotPriorQuestion() throws Exception {
+    void failoverUsesWinningAttemptStdoutNotPriorQuestion() throws Exception {
         Path repo = tempDir.resolve("failover-report-repo");
         Files.createDirectories(repo);
         initRepo(repo);
@@ -413,9 +417,7 @@ class WorkerExitProtocolTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
-                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
-                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
-                  printf '%s\\n' 'QUESTION: should never be read after failover' > "$report"
+                  printf '%s\\n' 'STEAM_STATUS: QUESTION: should never be read after failover'
                   printf '%s\\n' 'temporary worker crash' >&2
                   exit 1
                 fi
@@ -435,10 +437,8 @@ class WorkerExitProtocolTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
-                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
-                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
                   printf '%s\\n' 'won' > won.txt
-                  printf '%s\\n' 'READY: failover winner' > "$report"
+                  printf '%s\\n' 'STEAM_STATUS: READY: failover winner'
                   exit 0
                 fi
                 printf '%s\\n' 'ok'
@@ -506,7 +506,7 @@ class WorkerExitProtocolTest {
     }
 
     @Test
-    void readyReportTakesNoChangePathAndRunDirectoryIsCleanedUp() throws Exception {
+    void readyStatusTakesNoChangePathWithoutCreatingRunArtifacts() throws Exception {
         Path repo = tempDir.resolve("report-only-repo");
         Files.createDirectories(repo);
         initRepo(repo);
@@ -519,9 +519,8 @@ class WorkerExitProtocolTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
-                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
-                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
-                  printf '%s\\n' 'READY: nothing to change' > "$report"
+                  printf '%s\\n' 'checked the tree'
+                  printf '%s\\n' 'STEAM_STATUS: READY: nothing to change'
                   exit 0
                 fi
                 printf '%s\\n' 'ok'
@@ -533,16 +532,11 @@ class WorkerExitProtocolTest {
         assertThat(outcome.allSucceeded()).isTrue();
         assertThat(t1.approved()).isTrue();
         assertThat(t1.merged()).isTrue();
-        assertThat(t1.summary()).containsAnyOf("nothing to change", "无需额外文件变更");
+        assertThat(t1.summary()).isEqualTo("nothing to change");
         assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
-        Path runsDir = repo.resolve(".steam/runs");
-        assertThat(runsDir.resolve(".gitignore")).content(StandardCharsets.UTF_8).isEqualTo("*\n");
-        try (var entries = Files.list(runsDir)) {
-            assertThat(entries.toList()).containsExactly(runsDir.resolve(".gitignore"));
-        }
+        // No report-file channel: the engine never creates per-run report state for CODE.
+        assertThat(repo.resolve(".steam/runs")).doesNotExist();
         assertThat(git(repo, "status", "--porcelain")).isBlank();
-        assertThat(git(repo, "log", "--all", "--name-only", "--pretty=format:"))
-                .doesNotContain(".last.md");
     }
 
     @Test
@@ -563,13 +557,11 @@ class WorkerExitProtocolTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
-                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
-                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
-                  printf '%s\\n' 'READY: wrote hello' > "$report"
-                  # Also try planting a decoy report inside the worktree .steam/ — must not be committed
+                  # Plant a decoy report inside the worktree .steam/ — must not be committed or read
                   /bin/mkdir -p .steam/runs/decoy
-                  printf '%s\\n' 'READY: decoy' > .steam/runs/decoy/t1.last.md
+                  printf '%s\\n' 'QUESTION: decoy' > .steam/runs/decoy/t1.last.md
                   printf '%s\\n' 'hello' > hello.txt
+                  printf '%s\\n' 'STEAM_STATUS: READY: wrote hello'
                   exit 0
                 fi
                 printf '%s\\n' 'ok'
@@ -589,8 +581,8 @@ class WorkerExitProtocolTest {
     }
 
     @Test
-    void engineReadsReportFromPromptAbsolutePathNotStdout() throws Exception {
-        Path repo = tempDir.resolve("report-file-repo");
+    void finalSteamStatusMarkerOverridesEarlierBareHeader() throws Exception {
+        Path repo = tempDir.resolve("final-marker-repo");
         Files.createDirectories(repo);
         initRepo(repo);
 
@@ -598,7 +590,7 @@ class WorkerExitProtocolTest {
                 #!/bin/sh
                 prompt=$(/bin/cat)
                 if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
-                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write via report","description":"Create via-report.txt","acceptance":"via-report.txt exists","dependsOn":[],"targetFiles":["via-report.txt"],"preferredSpecialty":"modules"}]}'
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write marker","description":"Create marker.txt","acceptance":"marker.txt exists","dependsOn":[],"targetFiles":["marker.txt"],"preferredSpecialty":"modules"}]}'
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
@@ -606,25 +598,144 @@ class WorkerExitProtocolTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
-                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
-                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
-                  printf '%s\\n' 'via report' > via-report.txt
-                  printf '%s\\n' 'READY: wrote via report file' > "$report"
-                  # Misleading stdout must be ignored when the report file is present
-                  printf '%s\\n' 'FAILED: ignore stdout'
+                  printf '%s\\n' 'marker' > marker.txt
+                  printf '%s\\n' 'FAILED: 2 tests on first attempt'
+                  printf '%s\\n' 'fixed and re-ran'
+                  printf '%s\\n' 'STEAM_STATUS: READY: wrote marker'
                   exit 0
                 fi
                 printf '%s\\n' 'ok'
                 exit 0
                 """;
 
-        OrchestratorEngine.RunOutcome outcome = runDual(repo, "rf", script);
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "fm", script);
         OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
         assertThat(outcome.allSucceeded()).isTrue();
         assertThat(t1.approved()).isTrue();
         assertThat(t1.merged()).isTrue();
-        assertThat(repo.resolve("via-report.txt")).content(StandardCharsets.UTF_8).isEqualTo("via report\n");
+        assertThat(repo.resolve("marker.txt")).content(StandardCharsets.UTF_8).isEqualTo("marker\n");
+    }
+
+    @Test
+    void multilineCoordinatorClarificationReachesWorkerBeyondUiTrim() throws Exception {
+        Path repo = tempDir.resolve("long-answer-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Path marker = tempDir.resolve("long-answer-asked");
+        String longLine = "x".repeat(200) + " TAIL_TOKEN_END";
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write answer","description":"Create answer.txt with the chosen color.","acceptance":"answer.txt exists","dependsOn":[],"targetFiles":["answer.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "READ-ONLY clarification"; then
+                  printf '%%s\\n' 'Use blue.' '' '' '' '%2$s' 'Second line LINE2_TOKEN'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  if [ ! -f "%1$s" ]; then
+                    /usr/bin/touch "%1$s"
+                    printf '%%s\\n' 'STEAM_STATUS: QUESTION: which color should answer.txt use?'
+                    exit 0
+                  fi
+                  if printf '%%s' "$prompt" | /usr/bin/grep -q 'TAIL_TOKEN_END' \\
+                      && printf '%%s' "$prompt" | /usr/bin/grep -q '^  Second line LINE2_TOKEN$'; then
+                    printf '%%s\\n' 'blue' > answer.txt
+                    printf '%%s\\n' 'STEAM_STATUS: READY: wrote blue'
+                    exit 0
+                  fi
+                  printf '%%s\\n' 'STEAM_STATUS: FAILED: clarification was truncated'
+                  exit 0
+                fi
+                printf '%%s\\n' 'ok'
+                exit 0
+                """.formatted(marker.toAbsolutePath(), longLine);
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "la", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
         assertThat(t1.summary()).isEqualTo("Looks great");
+        assertThat(t1.approved()).isTrue();
+        assertThat(t1.merged()).isTrue();
+        assertThat(repo.resolve("answer.txt")).content(StandardCharsets.UTF_8).isEqualTo("blue\n");
+    }
+
+    @Test
+    void coordinatorGuidanceKeepsLinesBoundsSizeAndRejectsBlank() {
+        assertThat(OrchestratorEngine.coordinatorGuidanceForPrompt(null)).isNull();
+        assertThat(OrchestratorEngine.coordinatorGuidanceForPrompt("")).isNull();
+        assertThat(OrchestratorEngine.coordinatorGuidanceForPrompt(" \r\n\t\n ")).isNull();
+
+        String longLine = "y".repeat(300);
+        String kept = OrchestratorEngine.coordinatorGuidanceForPrompt(
+                "\r\nStep 1: rerun\r\n\r\n\r\n\r\n" + longLine + "  \r\nStep 3: done\n");
+        assertThat(kept).isEqualTo("Step 1: rerun\n\n" + longLine + "\nStep 3: done");
+
+        String huge = "z".repeat(io.speedle.steam.model.WorkerReport.MAX_PROMPT_BODY_CHARS * 2);
+        String bounded = OrchestratorEngine.coordinatorGuidanceForPrompt(huge);
+        assertThat(bounded).startsWith("z".repeat(io.speedle.steam.model.WorkerReport.MAX_PROMPT_BODY_CHARS));
+        assertThat(bounded).contains("...[truncated,");
+        assertThat(bounded.length())
+                .isLessThanOrEqualTo(io.speedle.steam.model.WorkerReport.MAX_PROMPT_BODY_CHARS + 80);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"QUESTION", "BLOCKED", "FAILED"})
+    void raceRejectsNonReadyContestantEvenWithCleanExitAndChanges(String status) throws Exception {
+        Path repo = tempDir.resolve("race-" + status.toLowerCase() + "-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String rejectedScript = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%%s\\n' 'rejected' > rejected.txt
+                  printf '%%s\\n' 'did some work'
+                  printf '%%s\\n' 'STEAM_STATUS: %s: not actually done'
+                  exit 0
+                fi
+                printf '%%s\\n' 'ok'
+                exit 0
+                """.formatted(status);
+        String legacyReadyScript = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'ready' > ready.txt
+                  printf '%s\\n' 'implemented ready.txt'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("race-" + status + "-cd.json"),
+                agent("alpha", "vendor-a", writeExecutable(tempDir.resolve("race-" + status + "-alpha"),
+                        rejectedScript), strengths()),
+                agent("beta", "vendor-b", writeExecutable(tempDir.resolve("race-" + status + "-beta"),
+                        legacyReadyScript), strengths()));
+        io.speedle.steam.model.RaceOutcome outcome = engine.race("Implement the race output files", options());
+
+        io.speedle.steam.model.RaceOutcome.CandidateResult alpha = outcome.candidates().stream()
+                .filter(c -> c.agentId().equals("alpha")).findFirst().orElseThrow();
+        io.speedle.steam.model.RaceOutcome.CandidateResult beta = outcome.candidates().stream()
+                .filter(c -> c.agentId().equals("beta")).findFirst().orElseThrow();
+        assertThat(alpha.succeeded()).isFalse();
+        assertThat(alpha.diffPatch()).isEmpty();
+        assertThat(alpha.failureReason()).contains(status).contains("not actually done");
+        assertThat(beta.succeeded()).isTrue();
+        assertThat(outcome.winnerAgentId()).isEqualTo("beta");
+        assertThat(outcome.appliedToWorkspace()).isTrue();
+        assertThat(repo.resolve("ready.txt")).content(StandardCharsets.UTF_8).isEqualTo("ready\n");
+        assertThat(repo.resolve("rejected.txt")).doesNotExist();
+        assertThat(git(repo, "log", "--all", "--format=%s")).doesNotContain("steam race [alpha]");
     }
 
     @Test

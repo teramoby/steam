@@ -92,6 +92,7 @@ class TeamCoordinatorWorkerTest {
         assertThat(cursor.modelFlag()).isEqualTo("--model");
         assertThat(cursor.defaultModel()).isNull();
         assertThat(cursor.strengthFor(TaskPhase.PLAN)).isEqualTo(92);
+        assertThat(cursor.strengthFor(TaskPhase.DESIGN)).isEqualTo(91);
         assertThat(cursor.strengthFor(TaskPhase.CODE)).isEqualTo(95);
         assertThat(cursor.strengthFor(TaskPhase.REVIEW)).isEqualTo(92);
         assertThat(cursor.strengthFor(TaskPhase.EXPLORE)).isEqualTo(90);

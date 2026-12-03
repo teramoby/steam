@@ -234,6 +234,29 @@ class WorkerReportTest {
     }
 
     @Test
+    void finalSteamStatusMarkerOverridesEarlierBareFirstLineHeader() {
+        WorkerReport question = WorkerReport.parseStdoutFallback("""
+                READY: drafted the change
+                ran the suite
+                STEAM_STATUS: QUESTION: which schema version?
+                """, 0);
+        assertThat(question.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(question.headline()).isEqualTo("which schema version?");
+        assertThat(question.explicitHeader()).isTrue();
+
+        WorkerReport ready = WorkerReport.parseStdoutFallback("""
+                FAILED: 2 tests on first attempt
+                fixed them
+                STEAM_STATUS: READY: all green
+                """, 0);
+        assertThat(ready.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(ready.headline()).isEqualTo("all green");
+
+        WorkerReport nonZero = WorkerReport.parseStdoutFallback("STEAM_STATUS: READY: claimed\n", 3);
+        assertThat(nonZero.status()).isEqualTo(WorkerReport.Status.FAILED);
+    }
+
+    @Test
     void capsOversizedHeadlineFromSingleLineStatus() {
         String huge = "x".repeat(10_000);
         WorkerReport question = WorkerReport.parse("QUESTION: " + huge + "\n", 0);

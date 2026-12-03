@@ -6,7 +6,7 @@
 
 产品网站：[Steam Beta](https://steam.speedle.io/) · [中文介绍](https://steam.speedle.io/zh/)
 
-**Coordinator**（`claude`、`agy`、`kiro`、`codex`、`cursor`，或 `auto`）负责 `PLAN` / `EXPLORE` / `REVIEW` / `JUDGE`：拆解目标、把每个子任务的 `assignedWorker` 指派给最合适的 Worker，并审查 Worker 的 Diff。**Workers** 只在隔离 Git Worktree 里执行 `CODE`。主 Coordinator 遇到 **HTTP 429 / `RESOURCE_EXHAUSTED` / 配额耗尽 / 超时 / 鉴权失败** 时，按故障转移链自动切换到备用 Coordinator，无需人工接手。
+**Coordinator**（`claude`、`agy`、`kiro`、`codex`、`cursor`，或 `auto`）负责 `PLAN` / `EXPLORE` / `REVIEW` / `JUDGE`：拆解目标、按需标记 `requiresDesign`、把每个子任务的 `assignedWorker` 指派给最合适的 Worker，并审查设计提案与 Worker Diff。**Workers** 在隔离 Git Worktree 里执行只读 `DESIGN`（复杂任务）与 `CODE`。主 Coordinator 遇到 **HTTP 429 / `RESOURCE_EXHAUSTED` / 配额耗尽 / 超时 / 鉴权失败** 时，按故障转移链自动切换到备用 Coordinator，无需人工接手。
 
 本机自动发现并驱动 `claude`、`codex`、`cursor`（官方独立二进制 `cursor-agent`）、`kiro-cli`、`agy`、`gemini`、`dsh` 以及 `~/.config/steam/agents.json` 里注册的自定义 CLI。
 
@@ -14,8 +14,8 @@
 
 | 角色 | 阶段 | 行为 |
 | --- | --- | --- |
-| Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | 按特长拆任务、指定 `assignedWorker`、审查 Worker Diff。429 时备用 Coordinator 接管。 |
-| Worker | `CODE` | 在独立 Git Worktree 中改代码。指定 Worker 限流时，在 Worker 池内自动故障转移。 |
+| Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | 按特长拆任务、指定 `assignedWorker` / `requiresDesign`、审查设计与 Worker Diff。429 时备用 Coordinator 接管。 |
+| Worker | `DESIGN` `CODE` | 复杂任务先只读出设计提案，批准后再在独立 Git Worktree 中改代码。指定 Worker 限流时，在 Worker 池内自动故障转移。 |
 
 配置优先级：`CLI flags` (`--coordinator` / `--workers` / `--coordinator-model` / `--coordinator-effort` / `--worker-model` / `--worker-effort`) > `<repo>/.steam/team.json` > `$XDG_CONFIG_HOME/steam/team.json`（默认 `~/.config/steam/team.json`）> `auto`。
 
@@ -38,7 +38,7 @@
 
 ### 在 REPL 中保存团队
 
-交互会话中的 `/coordinator <id|auto>` 与 `/workers <id,...|auto>` 会把修改写入项目的 `.steam/team.json`，下次启动自动恢复，无需再次设置。未知的 Agent ID 会被拒绝；写入失败时会提示错误，当前会话的团队保持不变。只写入被修改的字段：备用 Coordinator、`maxParallelWorkers` 与各角色的 model / effort 保持原值，单次参数（如 `--workers`、`--worker-model`）不会被保存。项目尚无 `team.json` 时，新文件以用户级的角色名单为起点，model / effort 映射不会被复制，仍从用户级继承。`steam team` 遵循同样规则，只改某个 Worker 设置不会重置继承来的名单。用户级默认值请使用 `steam team --global`。
+交互会话中的 `/coordinator <id|auto>` 与 `/workers <id,...|auto>` 会把修改写入项目的 `.steam/team.json`，下次启动自动恢复，无需再次设置。未知的 Agent ID 会被拒绝；写入失败时会提示错误，当前会话的团队保持不变。只写入被修改的字段：备用 Coordinator、`maxParallelWorkers`、`workerLimits` 与各角色的 model / effort 保持原值，单次参数（如 `--workers`、`--worker-model`）不会被保存。项目尚无 `team.json` 时，新文件以用户级的角色名单与并发设置（含 `workerLimits`）为起点，model / effort 映射不会被复制，仍从用户级继承。`steam team` 遵循同样规则，只改某个 Worker 设置不会重置继承来的名单。用户级默认值请使用 `steam team --global`。
 
 ### 按角色配置模型与推理强度（Model / Effort）
 
@@ -62,6 +62,13 @@
 自定义 `AgentSpec` 可通过可选的 `effort` 字段声明参数格式（例如 `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`），未声明时沿用默认行为。
 
 别名（`kiro-cli` -> `kiro`、`cursor-agent` / `cursor-cli` -> `cursor`、`claude-code` -> `claude`）会自动归一化为规范 ID。同一配置层内重复指定同一规范 ID 的同一字段会被拒绝。
+
+### 并发上限、模型备选链与失败降级
+
+- **Worker 并发上限**：`steam team --worker-limit AGENT=N`（可重复，`N >= 1`）把 `workerLimits` 写入 `team.json`。每个波次对该 Worker 的任务数不超过 `N`，总数也不超过 `maxParallelWorkers`。
+- **模型备选链**：在 `workerOptions` / `coordinatorOptions` 中设置 `fallbackModels`，或使用 `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models AGENT=M1,M2`。遇到限流或配额错误时，仅对该 `(agent, model)` 记录冷却，并在同一 CLI 内换用下一个模型；只有备选链全部耗尽才切换到其他 CLI。
+- **临时错误重试**：超时与网络错误会在同一 Agent 和模型上最多重试 2 次。`CODE` 重试时提示词会要求 Worker 先查看 `git status` 与 `git log`，从已有 Worktree 进度继续。鉴权、模型无效、限流与配额错误不会在同一模型上重试。
+- **失败降级**：某 Agent 最近 5 次 `CODE` 中失败 3 次，会写入 `worker-failures.json` 并降级 10 分钟（可用 `STEAM_WORKER_FAILURE_WINDOW`、`STEAM_WORKER_FAILURE_THRESHOLD`、`STEAM_WORKER_DEMOTION_SECONDS` 调整）。降级的 Worker 最后才被选用，`steam team` 会显示当前降级状态。
 
 ## 对话式入口（可选 DeepSeek）
 
@@ -94,26 +101,28 @@ steam
 
 ## Worker 隔离
 
-Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量（`claude` 在 `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` 为真时额外保留 `AWS_*` / `GOOGLE_APPLICATION_CREDENTIALS`；`gemini` 与 `agy` 仅在 `GOOGLE_GENAI_USE_VERTEXAI` 为真时保留 `GOOGLE_APPLICATION_CREDENTIALS` 与 `GOOGLE_CLOUD_QUOTA_PROJECT`）；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。项目级 `.steam/agents.json` 只能追加禁用规则，其中的 `envScrub`、`passEnv` 与空禁用清单会被忽略。对内置 Agent ID，项目文件也不能修改可执行文件、参数模板或特长分。读取自身已存凭据的 Shell 程序（如 `gh`）只受已匹配的命令前缀约束。对凭据目录的 Shell 读取（如 `cat ~/.ssh*`）按尽力而为方式拒绝，引号或 `$HOME` 写法可能绕过。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
+Worker（`CODE` 与只读 `DESIGN` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量（`claude` 在 `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` 为真时额外保留 `AWS_*` / `GOOGLE_APPLICATION_CREDENTIALS`；`gemini` 与 `agy` 仅在 `GOOGLE_GENAI_USE_VERTEXAI` 为真时保留 `GOOGLE_APPLICATION_CREDENTIALS` 与 `GOOGLE_CLOUD_QUOTA_PROJECT`）；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。项目级 `.steam/agents.json` 只能追加禁用规则，其中的 `envScrub`、`passEnv` 与空禁用清单会被忽略。对内置 Agent ID，项目文件也不能修改可执行文件、参数模板或特长分。读取自身已存凭据的 Shell 程序（如 `gh`）只受已匹配的命令前缀约束。对凭据目录的 Shell 读取（如 `cat ~/.ssh*`）按尽力而为方式拒绝，引号或 `$HOME` 写法可能绕过。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
 
 ## 核心特性
 
 1. **零配置自动发现 (`steam agents` / `steam doctor`)**
-   - 扫描本机 CLI、版本与 `PLAN` / `CODE` / `REVIEW` / `EXPLORE` / `JUDGE` 能力矩阵，支持 `--probe` 并发实测。内置 `cursor` 直接调用官方独立 CLI `cursor-agent`（不走 IDE shim `cursor agent`，也不使用 `~/.local/bin/agent`），并额外搜索 `/Applications/Cursor.app/Contents/Resources/app/bin`。
+   - 扫描本机 CLI、版本与 `PLAN` / `DESIGN` / `CODE` / `REVIEW` / `EXPLORE` / `JUDGE` 能力矩阵，支持 `--probe` 并发实测。内置 `cursor` 直接调用官方独立 CLI `cursor-agent`（不走 IDE shim `cursor agent`，也不使用 `~/.local/bin/agent`），并额外搜索 `/Applications/Cursor.app/Contents/Resources/app/bin`。
 2. **Coordinator-Worker 团队 (`steam team`)**
    - 固定 Coordinator 做规划与审查，Worker 池按 `assignedWorker` 接编码任务。`steam team` 展示当前 Coordinator、故障转移链，以及每个 Worker 的健康状态和特长分。
 3. **共享项目 / 全局规则 (`steam rules`)**
-   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进 Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md`（含符号链接目标）已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef` 版本；在干净工作区回退审查 `HEAD` 时改用 `HEAD^`（绝不用正在审查的 `HEAD` 本身）。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
-4. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
+   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进设计（`DESIGN`）、Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md`（含符号链接目标）已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef` 版本；在干净工作区回退审查 `HEAD` 时改用 `HEAD^`（绝不用正在审查的 `HEAD` 本身）。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
+4. **DESIGN 阶段门控**
+   - 复杂任务可先只读产出设计提案，写入 `.steam/runs/<runId>/<taskId>.design.md`，经 Coordinator `APPROVE`/`REVISE` 后再编码。含大写字母、非 ASCII 字符、特殊字符或前导点的运行和任务 ID 会追加短哈希后缀，以减少文件名冲突。每次运行的设计产物可在 `.steam/runs/` 中查阅，目录内容由 `.steam/runs/.gitignore` 忽略。`--require-design` / `--skip-design` 可强制或跳过；`--max-design-rounds` 默认 3。简单任务零开销直达 `CODE`。单 Agent 安装（设计者与审查者只能是同一 CLI）在 AUTO 模式下会告警并跳过设计门控以免卡死；`--require-design` 则失败并提示使用 `--skip-design`。
+5. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
    - 识别 HTTP 429、`RESOURCE_EXHAUSTED`、配额窗口（如 `Resets in 1h36m25s`）、鉴权失效（含 Cursor 的 `Authentication required` / `cursor_api_key`）与超时，持久化冷却并切到下一顺位健康 CLI。
-5. **Git Worktree 隔离 + Coordinator 审查**
+6. **Git Worktree 隔离 + Coordinator 审查**
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
-6. **结构化 Worker 退出协议 + 卡死环路升级**
-   - Worker 以 `READY:` / `QUESTION:` / `BLOCKED:` / `FAILED:` 结束（优先写主工作区每次尝试独立的绝对路径 `<workspace>/.steam/runs/<runId>/<taskId>.<nonce>.last.md`，不在任务 Worktree 内；该报告文件的首次/末次非空行状态头具有权威性。仅在没有报告文件时才回退到 stdout：裸状态头只在首个非空行可信，后续行必须带显式 `STEAM_STATUS: <STATUS>:` 标记；结尾恰好出现 `FAILED: ...` / `Question: ...` 等字样的旧式 exit-0 输出仍按 `READY` 处理。提交排除 `.steam/runs/` / `.steam/worktrees/`，但已跟踪的 `.steam/rules.md` / `.steam/agents.json` 仍可合入）。`QUESTION` 由 Coordinator 在临时 scratch 目录只读澄清后同 Worktree 续跑（每任务最多 2 轮）；`BLOCKED`/`FAILED` 或重复相同审查意见时，仅在 Coordinator 返回非空引导时做一次诊断重试，若仍重复或引导为空则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。无状态头且 exit 0 的旧 Worker 仍视为 `READY`。
-7. **DAG 并发与多 CLI 竞速 (`steam race`)**
+7. **结构化 Worker 退出协议 + 卡死环路升级**
+   - Worker 必须以 stdout 最后一行 `STEAM_STATUS: READY: …` / `STEAM_STATUS: QUESTION: …` / `STEAM_STATUS: BLOCKED: …` / `STEAM_STATUS: FAILED: …` 结束（以最后一个标记为准）。`CODE` 的写权限限定在任务 Worktree 内，因此 Steam 不会要求 Worker 把状态文件写到其他位置。`QUESTION` 由 Coordinator 在临时 scratch 目录只读澄清后同 Worktree 续跑（每任务最多 2 轮），多行回答最多保留 8,000 个字符原样交给 Worker，空白回答会停止任务；`BLOCKED`/`FAILED` 或重复相同审查意见时，仅在 Coordinator 返回非空引导时做一次诊断重试，若仍重复或引导为空则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。`steam race` 只会提交、评审或采纳 `READY` 的参赛方案。无状态头且 exit 0 的旧 Worker 仍视为 `READY`。
+8. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
-8. **统一的 stderr 徽章（`agent:phase`）**
-   - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
+9. **统一的 stderr 徽章（`agent:phase`）**
+   - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`、`cursor:design`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
 
 ## 安装
 
@@ -241,6 +250,12 @@ source <(steam completion)
 审查本地分支后，在集成工作区运行 `steam queue add <branch> [--base main] [--priority] [--summary "..."]`。用 `steam queue list [--json]` 查看队列，并通过 `steam queue` 的 `hold <id> [--reason "..."]`、`release <id>`、`priority <id> [--clear]` 和 `remove <id>` 管理条目。优先条目先处理；挂起条目保留原位置，不阻塞后续条目。
 
 `steam queue run [--all] [--json]` 逐项验证，通过后快进本地目标分支。刷新和检查在临时工作区内进行，不改源分支；若分支头变动、刷新冲突、补丁变化或检查失败，条目会挂起。分支变更后请重新审查，再移除旧条目并重新入队。可选的 `.steam/checks.json` 使用参数数组，例如 `{"checks":[["mvn","-B","test"]]}`。每条检查最多运行 10 分钟；检查会执行本地项目代码，临时工作区并非沙箱，请在可信的工作区运行。
+
+## 巡检与 Worker 停滞检测
+
+在集成工作区运行 `steam patrol`，只读检查陈旧或可清理的 worktree、未结束的运行、冷却中的 Worker 和合并队列。`--stale-minutes` 可调整默认的 60 分钟阈值，`--max-lines` 可调整默认的 15 行上限。显式传入 `--github` 才检查开放 PR 的合并冲突和失败检查。`steam patrol --watch 30 --json` 每次输出一个 JSON 对象，可用 `--max-iterations` 限制采样次数。`--summarize` 可选，只把发现的类别和固定建议传给禁用工具的 Claude Code Haiku，并将建议输出到 stderr。持续监测时，只有存在警告或严重问题，且其级别、类别和对象组成的集合与上次总结不同时，才会再次调用。
+
+运行 `steam run --stall-timeout 60 "任务"` 后，若 Worker 连续 60 秒没有 stdout 或 stderr 输出，Steam 会终止该进程树并尝试切换 Worker。默认不启用此检测，单步硬超时仍由 `--timeout` 控制。
 
 ## 自定义 CLI
 

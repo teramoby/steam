@@ -87,7 +87,8 @@ class WorkerIsolationArgvTest {
                         "Edit(~/.ssh/**)", "Read(~/.claude/settings.json*)"
                         , "Bash(git push origin main:*)", "Bash(git push origin HEAD:master:*)",
                         "Bash(git push origin --delete:*)", "Bash(gh auth:*)", "Read(~/.config/gh/**)",
-                        "Read(~/.docker/**)", "Read(~/.kube/**)", "Read(~/.config/gcloud/**)");
+                        "Read(~/.docker/**)", "Read(~/.kube/**)", "Read(~/.config/gcloud/**)",
+                        "Bash(gh api:*)", "Bash(git config --global:*)", "Bash(git config --system:*)");
         assertThat(deny.getFirst()).doesNotContain("Bash(git push * ");
         assertThat(args.indexOf(deny.getFirst())).isLessThan(args.indexOf("-p"));
         assertThat(args).contains("--allowedTools", "Read,Edit,Write,Glob,Grep,Bash");
@@ -115,7 +116,8 @@ class WorkerIsolationArgvTest {
         List<String> rules = new ArrayList<>();
         deny.forEach(n -> rules.add(n.asText()));
         String home = System.getProperty("user.home").replace('\\', '/');
-        assertThat(rules).contains("command(gh pr merge*)", "command(agy)", "command(claude *)",
+        assertThat(rules).contains("command(gh pr merge*)", "command(gh api*)", "command(git config --global*)",
+                "command(git config --system*)", "command(agy)", "command(claude *)",
                 "write_file(" + home + "/.ssh/**)", "read_file(" + home + "/.aws/**)");
         assertThat(args.indexOf("--print")).isGreaterThan(i);
     }
@@ -138,7 +140,8 @@ class WorkerIsolationArgvTest {
         assertThat(policy.startsWith(workDir)).isFalse();
         assertThat(Files.exists(policy)).isFalse();
         String toml = out.substring(out.indexOf("POLICY_BEGIN"), out.indexOf("POLICY_END"));
-        assertThat(toml).contains("toolName = \"run_shell_command\"", "commandPrefix = \"gh pr merge\"",
+        assertThat(toml).contains("toolName = \"run_shell_command\"", "commandPrefix = \"gh pr merge\"", "commandPrefix = \"gh api\"",
+                "commandPrefix = \"git config --global\"", "commandPrefix = \"git config --system\"",
                 "decision = \"deny\"", "toolName = [\"write_file\", \"replace\"]", "\\\\.ssh");
     }
 

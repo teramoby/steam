@@ -45,7 +45,7 @@ public final class IsolationPolicy {
 
     private static List<String> buildDenyCommands() {
         List<String> out = new ArrayList<>(List.of(
-                "gh pr merge*", "gh repo edit*", "gh repo delete*", "gh secret*", "gh variable*", "gh auth*",
+                "gh api*", "git config --global*", "git config --system*", "gh pr merge*", "gh repo edit*", "gh repo delete*", "gh secret*", "gh variable*", "gh auth*",
                 "git push --force*", "git push -f*", "git push --force-with-lease*",
                 "git push * --force*", "git push * -f*", "git push * --force-with-lease*",
                 "git push --delete*", "git push -d*", "git push * --delete*", "git push * -d *",
@@ -177,6 +177,8 @@ public final class IsolationPolicy {
                 String kind = toolKind(tool);
                 String arg = kind == null ? "" : toolArgument(tool);
                 if (arg.startsWith("~/.config/")) {
+                    // Claude Code permission paths: "//path" is an absolute filesystem path, while a single
+                    // leading "/" is relative to the settings root. The extra "/" here is deliberate.
                     rules.add(kind + "(/" + slash(xdgConfigHome) + arg.substring("~/.config".length()) + ")");
                 }
             }

@@ -51,7 +51,7 @@ import org.jline.terminal.TerminalBuilder;
  */
 public final class SteamRepl {
     private static final List<String> SLASH_COMMANDS = List.of(
-            "/help", "/agents", "/team", "/coordinator", "/workers", "/tell", "/inbox",
+            "/help", "/agents", "/team", "/coordinator", "/workers", "/tell", "/inbox", "/withdraw",
             "/rules", "/cooldowns", "/clear-cooldowns",
             "/prefer", "/ask", "/plan", "/direct", "/run", "/race", "/review", "/clear", "/quit"
     );
@@ -81,6 +81,7 @@ public final class SteamRepl {
     private final ConsoleUi ui;
     private final Set<String> allowedAgents;
     private final Duration timeout;
+    private final Duration stallTimeout;
     private final List<String> backupCoordinators;
     private final int maxParallelWorkers;
     private String preferredAgent;
@@ -89,6 +90,11 @@ public final class SteamRepl {
     private final LinkedHashSet<String> workerAgents;
     private final Map<String, ModelOptions> coordinatorOptions;
     private final Map<String, ModelOptions> workerOptions;
+    private final Map<String, Integer> workerLimits;
+    private final OrchestratorEngine.DesignGateMode designGateMode;
+    private final int maxDesignRounds;
+    /** Environment lookup for an explicitly provided operator token; replaceable in tests. */
+    java.util.function.Function<String, String> environment = System::getenv;
 
     public SteamRepl(
             Path workspace,
@@ -118,7 +124,52 @@ public final class SteamRepl {
             TeamConfig team
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
-                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace));
+                initialPreferredAgent, crossReviewEnabled, timeout, null, team);
+    }
+
+    public SteamRepl(
+            Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
+            ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
+            Duration timeout, Duration stallTimeout, TeamConfig team
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, stallTimeout, team,
+                OrchestratorEngine.DesignGateMode.AUTO, 3);
+    }
+
+    /**
+     * CLI entry that propagates {@code --require-design} / {@code --skip-design} /
+     * {@code --max-design-rounds} into interactive runs, along with the stall timeout.
+     */
+    public SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            OrchestratorEngine.DesignGateMode designGateMode,
+            int maxDesignRounds
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, null, team,
+                designGateMode, maxDesignRounds);
+    }
+
+    public SteamRepl(
+            Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
+            ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
+            Duration timeout, Duration stallTimeout, TeamConfig team,
+            OrchestratorEngine.DesignGateMode designGateMode, int maxDesignRounds
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace),
+                (goal, history, opts) -> engine.run(goal, history, opts), new PromptRulesLoader(),
+                designGateMode, maxDesignRounds, stallTimeout);
     }
 
     /** A null intake keeps the original behavior without a DeepSeek key: every turn goes to the engine. */
@@ -137,7 +188,28 @@ public final class SteamRepl {
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
                 initialPreferredAgent, crossReviewEnabled, timeout, team, intake,
-                (goal, history, opts) -> engine.run(goal, history, opts));
+                OrchestratorEngine.DesignGateMode.AUTO, 3);
+    }
+
+    public SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake,
+            OrchestratorEngine.DesignGateMode designGateMode,
+            int maxDesignRounds
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake,
+                (goal, history, opts) -> engine.run(goal, history, opts),
+                designGateMode, maxDesignRounds);
     }
 
     SteamRepl(
@@ -156,7 +228,28 @@ public final class SteamRepl {
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
                 initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
-                new PromptRulesLoader());
+                new PromptRulesLoader(), OrchestratorEngine.DesignGateMode.AUTO, 3);
+    }
+
+    SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake,
+            RunStep runStep,
+            OrchestratorEngine.DesignGateMode designGateMode,
+            int maxDesignRounds
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
+                new PromptRulesLoader(), designGateMode, maxDesignRounds);
     }
 
     SteamRepl(
@@ -174,6 +267,40 @@ public final class SteamRepl {
             RunStep runStep,
             PromptRulesLoader rulesLoader
     ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
+                rulesLoader, OrchestratorEngine.DesignGateMode.AUTO, 3);
+    }
+
+    SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake,
+            RunStep runStep,
+            PromptRulesLoader rulesLoader,
+            OrchestratorEngine.DesignGateMode designGateMode,
+            int maxDesignRounds
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
+                rulesLoader, designGateMode, maxDesignRounds, null);
+    }
+
+    private SteamRepl(
+            Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
+            ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
+            Duration timeout, TeamConfig team, IntakeAgent intake, RunStep runStep, PromptRulesLoader rulesLoader,
+            OrchestratorEngine.DesignGateMode designGateMode, int maxDesignRounds,
+            Duration stallTimeout
+    ) {
         this.intake = intake;
         this.runStep = runStep;
         this.workspace = workspace;
@@ -185,6 +312,7 @@ public final class SteamRepl {
         this.preferredAgent = initialPreferredAgent;
         this.crossReviewEnabled = crossReviewEnabled;
         this.timeout = timeout;
+        this.stallTimeout = stallTimeout;
         this.rulesLoader = rulesLoader == null ? new PromptRulesLoader() : rulesLoader;
         TeamConfig effective = team == null ? TeamConfig.autoDefaults() : team;
         this.coordinatorAgent = effective.isAutoCoordinator() ? null : effective.coordinator();
@@ -193,6 +321,11 @@ public final class SteamRepl {
         this.maxParallelWorkers = Math.max(1, effective.maxParallelWorkers());
         this.coordinatorOptions = effective.coordinatorOptions();
         this.workerOptions = effective.workerOptions();
+        this.workerLimits = effective.workerLimits();
+        this.designGateMode = designGateMode == null
+                ? OrchestratorEngine.DesignGateMode.AUTO
+                : designGateMode;
+        this.maxDesignRounds = Math.max(1, maxDesignRounds);
     }
 
     public int runLoop() {
@@ -287,7 +420,8 @@ public final class SteamRepl {
             return true;
         }
         String[] inboxCommand = input.split("\\s+", 3);
-        if (inboxCommand[0].equals("/tell") || inboxCommand[0].equals("/inbox")) {
+        if (inboxCommand[0].equals("/tell") || inboxCommand[0].equals("/inbox")
+                || inboxCommand[0].equals("/withdraw")) {
             handleInboxCommand(inboxCommand);
             return true;
         }
@@ -594,7 +728,11 @@ public final class SteamRepl {
                 new LinkedHashSet<>(workerAgents),
                 List.copyOf(backupCoordinators),
                 coordinatorOptions,
-                workerOptions
+                workerOptions,
+                designGateMode,
+                maxDesignRounds,
+                stallTimeout,
+                workerLimits
         );
     }
 
@@ -752,7 +890,8 @@ public final class SteamRepl {
                     workers != null ? workers : base.workers(),
                     base.maxParallelWorkers(),
                     base.coordinatorOptions(),
-                    base.workerOptions());
+                    base.workerOptions(),
+                    base.workerLimits());
             teamStore.saveProject(workspace, updated);
             return true;
         } catch (java.io.IOException | RuntimeException e) {
@@ -776,8 +915,10 @@ public final class SteamRepl {
 
     private void handleInboxCommand(String[] parts) {
         boolean tell = parts[0].equals("/tell");
-        if ((tell && parts.length != 3) || (!tell && parts.length > 2)) {
-            ui.error("inbox", tell ? "Usage: /tell <taskId> <message>" : "Usage: /inbox [taskId]");
+        boolean withdraw = parts[0].equals("/withdraw");
+        if ((tell && parts.length != 3) || (withdraw && parts.length != 3) || (!tell && !withdraw && parts.length > 2)) {
+            ui.error("inbox", tell ? "Usage: /tell <taskId> <message>"
+                    : withdraw ? "Usage: /withdraw <taskId> <seq>" : "Usage: /inbox [taskId]");
             return;
         }
         var store = new TaskInboxStore(workspace);
@@ -785,15 +926,41 @@ public final class SteamRepl {
             String runId = store.resolveRunId(null);
             if (tell) {
                 Path path = store.inboxPath(runId, parts[1]);
-                var message = store.append(runId, parts[1], parts[2]);
+                var message = store.append(runId, parts[1], parts[2], operatorFor(runId));
                 System.out.println(TaskInboxText.sent(message.sequence(), path));
+            } else if (withdraw) {
+                int sequence;
+                try {
+                    sequence = Integer.parseInt(parts[2].strip());
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("Directive sequence must be a positive number.");
+                }
+                store.inboxPath(runId, parts[1]);
+                var result = store.withdraw(runId, parts[1], sequence, operatorFor(runId));
+                System.out.println(TaskInboxText.withdrawn(parts[1], result.sequence(), result.alreadyWithdrawn()));
             } else {
                 var statuses = parts.length == 1 ? store.statuses(runId) : List.of(store.status(runId, parts[1]));
                 System.out.print(TaskInboxText.format(runId, statuses));
             }
-        } catch (java.io.IOException | IllegalArgumentException e) {
-            ui.error("inbox", TerminalText.sanitize(e.getMessage()));
+        } catch (java.io.IOException | RuntimeException e) {
+            String detail = e.getMessage() == null || e.getMessage().isBlank()
+                    ? e.getClass().getSimpleName() : e.getMessage();
+            String text = TerminalText.sanitize(detail);
+            ui.error("inbox", text.length() > 400 ? text.substring(0, 397) + "..." : text);
         }
+    }
+
+    /**
+     * Operator proof for signing in the REPL: an explicitly provided {@code STEAM_INBOX_OPERATOR_TOKEN},
+     * otherwise the in-process authorization of a run that this REPL's engine started. A REPL never
+     * gains authority over a run started elsewhere; the store fails closed when this returns null.
+     */
+    private TaskInboxStore.OperatorCredential operatorFor(String runId) {
+        var explicit = TaskInboxStore.OperatorCredential.fromEnvironment(environment);
+        if (explicit.isPresent()) {
+            return explicit.get();
+        }
+        return engine == null ? null : engine.inProcessOperatorAuthorization(runId).orElse(null);
     }
 
     private static void printHelp() {
@@ -806,8 +973,9 @@ public final class SteamRepl {
                   /run <目标>          不经 DeepSeek，经明确确认后交给 Coordinator 规划并执行
                   /race <难题或需求>   多 CLI 并行在独立 Worktree 竞速实现，由独立裁判择优合入
                   /review [baseRef]    对当前工作区未提交变更或指定基准运行独立代码审查
-                  /tell <taskId> <消息>  向最近一次运行的任务发送指令
-                  /inbox [taskId]      查看最近一次运行的指令、ACK 和待确认数量
+                  /tell <taskId> <消息>  向最近一次运行的任务发送指令（需要 STEAM_INBOX_OPERATOR_TOKEN，或本 REPL 启动的运行）
+                  /withdraw <taskId> <seq>  撤回尚未 ACK 的指令（同样需要操作员授权）
+                  /inbox [taskId]      查看最近一次运行的指令、ACK、撤回状态和待确认数量（只读，无需授权）
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态
                   /team                查看 Coordinator、故障转移链与 Workers 池（健康状态与特长分）
                   /coordinator <id|auto>  指定并保存 Coordinator（规划/探查/审查）到 .steam/team.json。auto 按 PLAN 特长选择

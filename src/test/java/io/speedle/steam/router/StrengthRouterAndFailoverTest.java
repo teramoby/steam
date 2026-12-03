@@ -13,6 +13,7 @@ import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -25,6 +26,10 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -249,6 +254,147 @@ class StrengthRouterAndFailoverTest {
         assertThat(retryLow.exitCode()).isZero();
         assertThat(retryLow.agentId()).isEqualTo("first");
         assertThat(retryLow.stdout()).contains("first-ok");
+    }
+
+    @Test
+    void rateLimitedResultRecordsCooldownThenStopsWhenThreadInterrupted() throws Exception {
+        Path bin = writeExecutable(tempDir.resolve("noop-rate-cli"), "#!/bin/sh\nexit 0\n");
+        AgentSpec first = agent("first", "vendor-a", bin, Map.of(TaskPhase.CODE, 100), List.of("java"));
+        AgentSpec second = agent("second", "vendor-b", bin, Map.of(TaskPhase.CODE, 40), List.of("docs"));
+        CooldownStore store = new CooldownStore(tempDir.resolve("rate-interrupt-cooldowns.json"));
+        AgentRegistry registry = new AgentRegistry(store, List.of(first, second), List.of(tempDir));
+        var calls = new AtomicInteger();
+        CliRunner runner = new CliRunner(registry) {
+            @Override
+            public ExecutionResult executeConfigured(
+                    AgentSpec spec, TaskPhase phase, String prompt, Path workingDir, boolean allowWrite,
+                    ModelOptions options, Duration timeout, Duration stallTimeout,
+                    Consumer<String> liveLineListener
+            ) {
+                if (calls.incrementAndGet() > 1) {
+                    throw new AssertionError("second candidate must not run after interrupt");
+                }
+                Thread.currentThread().interrupt();
+                return new ExecutionResult(
+                        spec.id(),
+                        spec.vendor(),
+                        phase,
+                        1,
+                        "",
+                        "rate limit exceeded, too many requests",
+                        5L,
+                        FailureKind.RATE_LIMITED,
+                        FailureKind.RATE_LIMITED.defaultCooldownSeconds(),
+                        List.of()
+                );
+            }
+        };
+        ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
+        FailoverExecutor failover = new FailoverExecutor(
+                new StrengthRouter(registry),
+                runner,
+                store,
+                new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8), false, false, false)
+        );
+
+        ExecutionResult failed = failover.executeWithFailover(
+                StrengthRouter.RoutingCriteria.simple(TaskPhase.CODE, "java rate interrupt"),
+                "implement the change",
+                tempDir,
+                false,
+                Duration.ofSeconds(30)
+        );
+
+        assertThat(Thread.interrupted()).isTrue();
+        assertThat(failed.failureKind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(failed.agentId()).isEqualTo("first");
+        assertThat(failed.failoverTrail()).containsExactly("first:rate_limited");
+        assertThat(calls.get()).isEqualTo(1);
+
+        String uiText = uiOut.toString(StandardCharsets.UTF_8);
+        assertThat(uiText)
+                .contains("执行已取消，停止后续自动切换")
+                .doesNotContain("自动切换至", "[second]", "熔断冷却");
+
+        long now = Instant.now().getEpochSecond();
+        CooldownEntry cooled = store.activeFor("first", now).orElseThrow();
+        assertThat(cooled.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(store.activeFor("second", now)).isEmpty();
+    }
+
+    @Test
+    void interruptStopsFailoverWithoutCooldownsOrFurtherCandidates() throws Exception {
+        Path firstBin = writeExecutable(tempDir.resolve("first-interrupt-cli"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo $$ > "$PWD/interrupt-first.pid"
+                while :; do sleep 0.05; done
+                """);
+        Path secondBin = writeExecutable(tempDir.resolve("second-interrupt-cli"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                touch "$PWD/second-ran"
+                echo 'second-ok'
+                exit 0
+                """);
+        AgentSpec first = agent("first", "vendor-a", firstBin, Map.of(TaskPhase.CODE, 100), List.of("java"));
+        AgentSpec second = agent("second", "vendor-b", secondBin, Map.of(TaskPhase.CODE, 40), List.of("docs"));
+        CooldownStore store = new CooldownStore(tempDir.resolve("interrupt-cooldowns.json"));
+        AgentRegistry registry = new AgentRegistry(store, List.of(first, second), List.of(tempDir));
+        FailoverExecutor failover = new FailoverExecutor(
+                new StrengthRouter(registry),
+                new CliRunner(registry),
+                store,
+                new ConsoleUi(new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8),
+                        false, false, false)
+        );
+        var result = new AtomicReference<ExecutionResult>();
+        Thread thread = Thread.ofVirtual().start(() -> result.set(failover.executeWithFailover(
+                StrengthRouter.RoutingCriteria.simple(TaskPhase.CODE, "java interrupt"),
+                "implement the change",
+                tempDir,
+                false,
+                Duration.ofSeconds(30)
+        )));
+
+        long pid = awaitPid(tempDir.resolve("interrupt-first.pid"));
+        thread.interrupt();
+        thread.join(Duration.ofSeconds(15));
+
+        assertThat(thread.isAlive()).isFalse();
+        ExecutionResult cancelled = result.get();
+        assertThat(cancelled.failureKind()).isEqualTo(FailureKind.CANCELLED);
+        assertThat(cancelled.agentId()).isEqualTo("first");
+        assertThat(cancelled.exitCode()).isEqualTo(130);
+        assertThat(cancelled.failoverTrail()).containsExactly("first:cancelled");
+        assertThat(tempDir.resolve("second-ran")).doesNotExist();
+        assertThat(store.listActive(Instant.now().getEpochSecond())).isEmpty();
+        awaitProcessGone(pid);
+    }
+
+    private static long awaitPid(Path pidFile) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            try {
+                String text = Files.readString(pidFile).strip();
+                if (!text.isEmpty()) {
+                    return Long.parseLong(text);
+                }
+            } catch (IOException | NumberFormatException ignored) {
+                // The shell has not written its PID yet.
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("primary candidate did not start");
+    }
+
+    private static void awaitProcessGone(long pid) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline
+                && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) {
+            Thread.sleep(20);
+        }
+        assertThat(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)).isFalse();
     }
 
     private StrengthRouter router(List<AgentSpec> specs) {

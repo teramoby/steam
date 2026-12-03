@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CliRunner;
 import io.speedle.steam.agent.IsolationPolicy;
+import io.speedle.steam.agent.WorkerFailureStore;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.agent.TeamConfigStore;
+import io.speedle.steam.agent.TeamConfigStore.EffectiveTeam;
 import io.speedle.steam.agent.TerminalText;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -68,8 +70,10 @@ import picocli.CommandLine.Spec;
                 SteamCommand.RulesSubcommand.class,
                 SteamCommand.TellSubcommand.class,
                 SteamCommand.InboxSubcommand.class,
+                SteamCommand.AckSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
                 QueueCommand.class,
+                PatrolCommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
                 CommandLine.HelpCommand.class
@@ -98,6 +102,14 @@ public final class SteamCommand implements Callable<Integer> {
                 description = "按 Agent 指定 Worker 推理强度（可重复，格式 AGENT=LEVEL，如 codex=high）")
         List<String> workerEfforts = new ArrayList<>();
 
+        @Option(names = {"--coordinator-fallback-models"},
+                description = "按 Agent 指定 Coordinator 备选模型链（可重复，格式 AGENT=M1,M2；限流/配额耗尽时依次尝试）")
+        List<String> coordinatorFallbackModels = new ArrayList<>();
+
+        @Option(names = {"--worker-fallback-models"},
+                description = "按 Agent 指定 Worker 备选模型链（可重复，格式 AGENT=M1,M2；限流/配额耗尽时依次尝试）")
+        List<String> workerFallbackModels = new ArrayList<>();
+
         private RoleOptions rootRoleOptions() {
             if (mixeeSpec == null || mixeeSpec.root() == null) {
                 return null;
@@ -113,7 +125,9 @@ public final class SteamCommand implements Callable<Integer> {
             return !coordinatorModels.isEmpty()
                     || !coordinatorEfforts.isEmpty()
                     || !workerModels.isEmpty()
-                    || !workerEfforts.isEmpty();
+                    || !workerEfforts.isEmpty()
+                    || !coordinatorFallbackModels.isEmpty()
+                    || !workerFallbackModels.isEmpty();
         }
 
         boolean hasAny() {
@@ -125,18 +139,22 @@ public final class SteamCommand implements Callable<Integer> {
             RoleOptions root = rootRoleOptions();
             List<String> models = root == null ? coordinatorModels : combine(root.coordinatorModels, coordinatorModels);
             List<String> efforts = root == null ? coordinatorEfforts : combine(root.coordinatorEfforts, coordinatorEfforts);
+            List<String> fallbacks = root == null ? coordinatorFallbackModels
+                    : combine(root.coordinatorFallbackModels, coordinatorFallbackModels);
             return parseRoleOptions(
-                    registry, models, efforts,
-                    "--coordinator-model", "--coordinator-effort");
+                    registry, models, efforts, fallbacks,
+                    "--coordinator-model", "--coordinator-effort", "--coordinator-fallback-models");
         }
 
         Map<String, ModelOptions> parseWorkerOptions(AgentRegistry registry) {
             RoleOptions root = rootRoleOptions();
             List<String> models = root == null ? workerModels : combine(root.workerModels, workerModels);
             List<String> efforts = root == null ? workerEfforts : combine(root.workerEfforts, workerEfforts);
+            List<String> fallbacks = root == null ? workerFallbackModels
+                    : combine(root.workerFallbackModels, workerFallbackModels);
             return parseRoleOptions(
-                    registry, models, efforts,
-                    "--worker-model", "--worker-effort");
+                    registry, models, efforts, fallbacks,
+                    "--worker-model", "--worker-effort", "--worker-fallback-models");
         }
 
         private static List<String> combine(List<String> first, List<String> second) {
@@ -156,19 +174,38 @@ public final class SteamCommand implements Callable<Integer> {
                 AgentRegistry registry,
                 List<String> modelEntries,
                 List<String> effortEntries,
+                List<String> fallbackEntries,
                 String modelFlag,
-                String effortFlag
+                String effortFlag,
+                String fallbackFlag
         ) {
             Map<String, String> models = parseKeyValueList(registry, modelEntries, modelFlag);
             Map<String, String> efforts = parseKeyValueList(registry, effortEntries, effortFlag);
+            Map<String, String> fallbacks = parseKeyValueList(registry, fallbackEntries, fallbackFlag);
             Set<String> allIds = new LinkedHashSet<>();
             allIds.addAll(models.keySet());
             allIds.addAll(efforts.keySet());
+            allIds.addAll(fallbacks.keySet());
             Map<String, ModelOptions> result = new LinkedHashMap<>();
             for (String id : allIds) {
-                result.put(id, new ModelOptions(models.get(id), efforts.get(id)));
+                result.put(id, new ModelOptions(models.get(id), efforts.get(id),
+                        parseModelList(fallbacks.get(id), fallbackFlag)));
             }
             return Map.copyOf(result);
+        }
+
+        private static List<String> parseModelList(String value, String flagName) {
+            if (value == null) {
+                return List.of();
+            }
+            List<String> out = new ArrayList<>();
+            for (String part : value.split(",", -1)) {
+                if (part.isBlank()) {
+                    throw new IllegalArgumentException(flagName + " must not contain blank model names: " + value);
+                }
+                out.add(part.trim());
+            }
+            return out;
         }
 
         private static Map<String, String> parseKeyValueList(
@@ -225,6 +262,10 @@ public final class SteamCommand implements Callable<Integer> {
     }
 
     public static final class CommonOptions extends RoleOptions {
+        static final int DEFAULT_MAX_DESIGN_ROUNDS = 3;
+        static final String DESIGN_FLAGS = "--require-design, --skip-design and --max-design-rounds";
+        static final String DESIGN_FLAGS_EXCLUSIVE_MESSAGE =
+                "--require-design and --skip-design are mutually exclusive";
         @Option(names = {"-C", "--cwd"}, description = "目标工作目录（默认当前目录）")
         Path cwd = Path.of("").toAbsolutePath().normalize();
 
@@ -258,8 +299,28 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = {"--max-rounds"}, defaultValue = "2", description = "交叉审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
         int maxRounds = 2;
 
+        @Option(names = {"--require-design"},
+                description = "强制每个任务先走只读 DESIGN 并经 Coordinator 批准后再编码（覆盖计划中的 requiresDesign）")
+        boolean requireDesign;
+
+        @Option(names = {"--skip-design"},
+                description = "跳过 DESIGN 阶段，即使计划将 requiresDesign 设为 true")
+        boolean skipDesign;
+
+        @Option(names = {"--max-design-rounds"}, defaultValue = "3",
+                description = "设计审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
+        int maxDesignRounds = DEFAULT_MAX_DESIGN_ROUNDS;
+
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
+
+        @Option(names = "--stall-timeout", paramLabel = "<seconds>",
+                description = "Worker silence timeout in seconds (disabled if omitted or nonpositive).")
+        Long stallTimeoutSeconds;
+
+        Duration stallTimeout() {
+            return stallTimeoutSeconds == null ? null : Duration.ofSeconds(stallTimeoutSeconds);
+        }
 
         @Option(names = {"-v", "--verbose"}, description = "实时打印子 CLI 流式输出明细")
         boolean verbose;
@@ -289,36 +350,149 @@ public final class SteamCommand implements Callable<Integer> {
             return Set.copyOf(set);
         }
 
-        TeamConfig loadTeam(AgentRegistry registry) {
+        EffectiveTeam loadTeam(AgentRegistry registry) {
             Map<String, ModelOptions> coordOverrides = parseCoordinatorOptions(registry);
             Map<String, ModelOptions> workerOverrides = parseWorkerOptions(registry);
-            return new TeamConfigStore().loadEffective(
+            Set<String> cliSelections = new LinkedHashSet<>(normalizedAllowedAgents(registry));
+            if (prefer != null && !prefer.isBlank()) {
+                cliSelections.add(prefer);
+            }
+            EffectiveTeam effective = new TeamConfigStore().loadForRouting(
                     resolvedWorkspace(),
                     coordinator,
                     (workers == null || workers.isEmpty()) ? null : workers,
                     maxParallel,
                     coordOverrides,
                     workerOverrides,
-                    registry
+                    registry,
+                    cliSelections
             );
+            return new EffectiveTeam(normalizeTeam(registry, effective.config()), effective.registry());
         }
 
         TeamConfig normalizedTeam(AgentRegistry registry) {
-            TeamConfig raw = loadTeam(registry);
+            return loadTeam(registry).config();
+        }
+
+        private static TeamConfig normalizeTeam(AgentRegistry registry, TeamConfig raw) {
             return new TeamConfig(
                     normalizeAgentId(registry, raw.coordinator()),
                     normalizeAgentIdList(registry, raw.backupCoordinators()),
                     normalizeAgentIdList(registry, raw.workers()),
                     raw.maxParallelWorkers(),
                     raw.coordinatorOptions(),
-                    raw.workerOptions()
+                    raw.workerOptions(),
+                    raw.workerLimits()
             );
         }
 
-        OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
-            TeamConfig team = normalizedTeam(registry);
+        /** Effective design-gate settings after merging root-level and subcommand-level flags. */
+        record DesignSettings(OrchestratorEngine.DesignGateMode mode, int maxDesignRounds) {}
+
+        /**
+         * Resolves the effective design-gate settings for this command, merging flags given on the
+         * root command before a subcommand (e.g. {@code steam --require-design run ...}) with flags
+         * given after it. {@code --require-design} / {@code --skip-design} are mutually exclusive
+         * even when split across levels. An explicit subcommand {@code --max-design-rounds} wins,
+         * then an explicit root value, then the default.
+         *
+         * @throws IllegalArgumentException when require and skip are both requested
+         */
+        DesignSettings resolvedDesignSettings() {
+            CommonOptions root = rootCommonOptions();
+            boolean require = requireDesign || (root != null && root.requireDesign);
+            boolean skip = skipDesign || (root != null && root.skipDesign);
+            if (require && skip) {
+                throw new IllegalArgumentException(DESIGN_FLAGS_EXCLUSIVE_MESSAGE);
+            }
+            OrchestratorEngine.DesignGateMode mode = require
+                    ? OrchestratorEngine.DesignGateMode.REQUIRE
+                    : skip ? OrchestratorEngine.DesignGateMode.SKIP : OrchestratorEngine.DesignGateMode.AUTO;
+            int rounds;
+            if (maxDesignRoundsExplicit()) {
+                rounds = maxDesignRounds;
+            } else if (root != null && root.maxDesignRoundsExplicit()) {
+                rounds = root.maxDesignRounds;
+            } else {
+                rounds = DEFAULT_MAX_DESIGN_ROUNDS;
+            }
+            return new DesignSettings(mode, Math.max(1, rounds));
+        }
+
+        /**
+         * Resolves the design-gate override. Validates mutual exclusion of
+         * {@code --require-design} / {@code --skip-design} before REPL or engine entry.
+         */
+        OrchestratorEngine.DesignGateMode resolvedDesignGateMode() {
+            return resolvedDesignSettings().mode();
+        }
+
+        int resolvedMaxDesignRounds() {
+            return resolvedDesignSettings().maxDesignRounds();
+        }
+
+        /**
+         * Validates design-gate flags on an entrypoint that executes tasks (root goal, {@code run},
+         * {@code repl}), including root flags given before the subcommand. Reports conflicts as a
+         * Picocli usage error (exit code 2) instead of an uncaught exception.
+         */
+        DesignSettings validateDesignGateFlags() {
+            try {
+                return resolvedDesignSettings();
+            } catch (IllegalArgumentException e) {
+                throw usageError(e.getMessage());
+            }
+        }
+
+        /**
+         * Rejects design-gate flags on entrypoints that never run the DESIGN phase, including flags
+         * given on the root command before such a subcommand. Call before loading the team or
+         * invoking any agent.
+         */
+        void rejectDesignGateFlags(String entrypoint) {
+            CommonOptions root = rootCommonOptions();
+            if (designGateFlagsUsed() || (root != null && root.designGateFlagsUsed())) {
+                throw usageError(DESIGN_FLAGS + " apply only to task execution (steam <goal>, steam run, "
+                        + "steam repl); '" + entrypoint + "' does not run a DESIGN phase");
+            }
+        }
+
+        private boolean designGateFlagsUsed() {
+            return requireDesign || skipDesign || maxDesignRoundsExplicit();
+        }
+
+        /**
+         * True when {@code --max-design-rounds} was given on this command level (including an
+         * explicit value equal to the default) or set programmatically to a non-default value.
+         */
+        private boolean maxDesignRoundsExplicit() {
+            if (maxDesignRounds != DEFAULT_MAX_DESIGN_ROUNDS) {
+                return true;
+            }
+            if (mixeeSpec == null || mixeeSpec.commandLine() == null) {
+                return false;
+            }
+            CommandLine.ParseResult parsed = mixeeSpec.commandLine().getParseResult();
+            return parsed != null && parsed.hasMatchedOption("--max-design-rounds");
+        }
+
+        private CommonOptions rootCommonOptions() {
+            RoleOptions root = ((RoleOptions) this).rootRoleOptions();
+            return root instanceof CommonOptions common ? common : null;
+        }
+
+        private RuntimeException usageError(String message) {
+            if (mixeeSpec != null && mixeeSpec.commandLine() != null) {
+                return new CommandLine.ParameterException(mixeeSpec.commandLine(), message);
+            }
+            return new IllegalArgumentException(message);
+        }
+
+        OrchestratorEngine.OrchestrationOptions toEngineOptions(EffectiveTeam effective, int raceTop, boolean applyWinner) {
+            DesignSettings design = resolvedDesignSettings();
+            TeamConfig team = effective.config();
             return new OrchestratorEngine.OrchestrationOptions(
-                    normalizedAllowedAgents(registry),
+                    normalizedAllowedAgents(effective.registry()),
                     prefer,
                     !noReview,
                     !noWorktree,
@@ -332,7 +506,11 @@ public final class SteamCommand implements Callable<Integer> {
                     new LinkedHashSet<>(team.workers()),
                     team.backupCoordinators(),
                     team.coordinatorOptions(),
-                    team.workerOptions()
+                    team.workerOptions(),
+                    design.mode(),
+                    design.maxDesignRounds(),
+                    stallTimeout(),
+                    team.workerLimits()
             );
         }
 
@@ -361,32 +539,46 @@ public final class SteamCommand implements Callable<Integer> {
     @Mixin
     CommonOptions common = new CommonOptions();
 
+    /** Environment lookup for the operator token; replaceable in tests (never logged). */
+    java.util.function.Function<String, String> environment = System::getenv;
+
+    /** Source for {@code --operator-token-stdin}; replaceable in tests. */
+    java.util.function.Supplier<java.io.InputStream> stdin = () -> System.in;
+
     @Parameters(arity = "0..*", description = "直接输入自然语言任务（留空则进入交互式 REPL 会话）")
     List<String> promptWords;
 
     @Override
     public Integer call() throws Exception {
+        // Validate design-flag mutual exclusion before loading the team, entering REPL or a one-shot run.
+        CommonOptions.DesignSettings design = common.validateDesignGateFlags();
+        OrchestratorEngine.DesignGateMode designGateMode = design.mode();
+        int maxDesignRounds = design.maxDesignRounds();
+
         Path ws = common.resolvedWorkspace();
         CooldownStore cooldowns = new CooldownStore();
-        AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+        EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
         ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-        OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+        OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
 
         if (promptWords == null || promptWords.isEmpty()) {
             SteamRepl repl = new SteamRepl(
-                    ws, registry, cooldowns, engine, ui,
-                    common.normalizedAllowedAgents(registry),
+                    ws, team.registry(), cooldowns, engine, ui,
+                    common.normalizedAllowedAgents(team.registry()),
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry)
+                    common.stallTimeout(),
+                    team.config(),
+                    designGateMode,
+                    maxDesignRounds
             );
             return repl.runLoop();
         }
 
         String goal = String.join(" ", promptWords).trim();
         OrchestratorEngine.RunOutcome outcome = engine.run(
-                goal, List.of(), common.toEngineOptions(registry, 2, true));
+                goal, List.of(), common.toEngineOptions(team, 2, true));
         if (common.json) {
             System.out.println(JSON.writeValueAsString(outcome));
         } else {
@@ -476,9 +668,9 @@ public final class SteamCommand implements Callable<Integer> {
                 return 0;
             }
 
-            System.out.printf("%-9s %-18s %-10s %-20s %-26s %s%n",
-                    "ID", "TOOL", "STATUS", "STRENGTH(P/C/R/E)", "VERSION", "BINARY");
-            System.out.println("-".repeat(108));
+            System.out.printf("%-9s %-18s %-10s %-24s %-26s %s%n",
+                    "ID", "TOOL", "STATUS", "STRENGTH(P/D/C/R/E)", "VERSION", "BINARY");
+            System.out.println("-".repeat(112));
             for (AgentHealth h : healthList) {
                 String status;
                 if (!h.installed()) {
@@ -491,8 +683,9 @@ public final class SteamCommand implements Callable<Integer> {
                 if (liveProbe.containsKey(h.spec().id())) {
                     status = liveProbe.get(h.spec().id());
                 }
-                String scores = String.format("%d/%d/%d/%d",
+                String scores = String.format("%d/%d/%d/%d/%d",
                         h.spec().strengthFor(TaskPhase.PLAN),
+                        h.spec().strengthFor(TaskPhase.DESIGN),
                         h.spec().strengthFor(TaskPhase.CODE),
                         h.spec().strengthFor(TaskPhase.REVIEW),
                         h.spec().strengthFor(TaskPhase.EXPLORE));
@@ -522,14 +715,15 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.validateDesignGateFlags();
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             String goal = String.join(" ", words).trim();
             OrchestratorEngine.RunOutcome out = engine.run(
-                    goal, List.of(), common.toEngineOptions(registry, 2, true));
+                    goal, List.of(), common.toEngineOptions(team, 2, true));
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(out));
             } else {
@@ -550,15 +744,16 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("ask");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             ExecutionResult res = engine.ask(
                     String.join(" ", words).trim(),
                     List.of(),
-                    common.toEngineOptions(registry, 2, false)
+                    common.toEngineOptions(team, 2, false)
             );
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(res));
@@ -580,15 +775,16 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("plan");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             TaskPlan plan = engine.plan(
                     String.join(" ", words).trim(),
                     List.of(),
-                    common.toEngineOptions(registry, 2, false)
+                    common.toEngineOptions(team, 2, false)
             );
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(plan));
@@ -617,13 +813,14 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("review");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             ReviewVerdict verdict = engine.reviewCurrentChanges(
-                    baseRef, common.toEngineOptions(registry, 2, false));
+                    baseRef, common.toEngineOptions(team, 2, false));
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(verdict));
             } else {
@@ -654,14 +851,15 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("race");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             RaceOutcome out = engine.race(
                     String.join(" ", words).trim(),
-                    common.toEngineOptions(registry, top, !noApply)
+                    common.toEngineOptions(team, top, !noApply)
             );
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(out));
@@ -757,6 +955,11 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = "--json", description = "Output JSON")
         boolean json;
 
+        @Option(names = "--operator-token-stdin",
+                description = "Read the operator token from the first line of stdin instead of "
+                        + "STEAM_INBOX_OPERATOR_TOKEN (needed only to sign: tell and --withdraw)")
+        boolean operatorTokenStdin;
+
         TaskInboxStore store(CommandSpec spec) {
             SteamCommand root = (SteamCommand) spec.root().userObject();
             return new TaskInboxStore(cwd != null ? cwd : root.common.resolvedWorkspace());
@@ -765,6 +968,50 @@ public final class SteamCommand implements Callable<Integer> {
         boolean json(CommandSpec spec) {
             return json || ((SteamCommand) spec.root().userObject()).common.json;
         }
+
+        /**
+         * Operator proof for signing, from stdin when requested, else from the environment. Returns
+         * {@code null} when none is provided; the store then fails closed. The value is never echoed.
+         */
+        TaskInboxStore.OperatorCredential operator(CommandSpec spec) throws IOException {
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            if (operatorTokenStdin) {
+                return TaskInboxStore.OperatorCredential.of(readTokenLine(root.stdin.get()));
+            }
+            return TaskInboxStore.OperatorCredential.fromEnvironment(root.environment).orElse(null);
+        }
+    }
+
+    /** Reads one bounded line (without echo or logging) for {@code --operator-token-stdin}. */
+    static String readTokenLine(java.io.InputStream in) throws IOException {
+        if (in == null) {
+            throw new IllegalArgumentException("No stdin available for --operator-token-stdin.");
+        }
+        int limit = TaskInboxStore.OperatorCredential.MAX_LENGTH + 2;
+        java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1 && b != '\n') {
+            if (line.size() >= limit) {
+                throw new IllegalArgumentException("Operator token on stdin is too long.");
+            }
+            line.write(b);
+        }
+        return line.toString(java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    /** Bounded, terminal-safe description of an I/O failure; never includes a stack trace. */
+    static String boundedError(String prefix, Exception e) {
+        String detail = e.getMessage() == null || e.getMessage().isBlank()
+                ? e.getClass().getSimpleName() : e.getMessage();
+        String text = TerminalText.sanitize(prefix + ": " + detail);
+        return text.length() > 400 ? text.substring(0, 397) + "..." : text;
+    }
+
+    private static int inboxIoError(CommandSpec spec, String prefix, Exception e) {
+        var err = spec.commandLine().getErr();
+        err.println(boundedError(prefix, e));
+        err.flush();
+        return CommandLine.ExitCode.SOFTWARE;
     }
 
     @Command(name = "tell", mixinStandardHelpOptions = true, description = "Send a directive to a task inbox")
@@ -785,16 +1032,12 @@ public final class SteamCommand implements Callable<Integer> {
             try {
                 runId = store.resolveRunId(options.runId);
                 path = store.inboxPath(runId, taskId);
-                sent = store.append(runId, taskId, String.join(" ", message));
+                sent = store.append(runId, taskId, String.join(" ", message), options.operator(spec));
             } catch (IllegalArgumentException e) {
                 return inboxInputError(spec, e);
-            } catch (IOException e) {
-                var err = spec.commandLine().getErr();
-                err.println(TerminalText.sanitize("Could not deliver the directive: " + e.getMessage()
-                        + ". If it was recorded in the ledger, `steam inbox " + taskId
-                        + "` re-creates the task inbox mirror."));
-                err.flush();
-                return CommandLine.ExitCode.SOFTWARE;
+            } catch (IOException | RuntimeException e) {
+                return inboxIoError(spec, "Could not deliver the directive (if it was recorded in the ledger, `steam inbox "
+                        + taskId + "` re-creates the task inbox mirror)", e);
             }
             var out = spec.commandLine().getOut();
             try {
@@ -803,40 +1046,85 @@ public final class SteamCommand implements Callable<Integer> {
                         "timestampUtc", sent.timestampUtc().toString(), "inboxPath", path.toString()))
                         : TaskInboxText.sent(sent.sequence(), path));
             } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                throw new IllegalStateException(e);
+                return inboxIoError(spec, "Directive #" + sent.sequence() + " was sent but could not be printed", e);
             }
             out.flush();
             return 0;
         }
     }
 
-    @Command(name = "inbox", mixinStandardHelpOptions = true, description = "Show task directives, ACKs and pending counts")
+    @Command(name = "inbox", mixinStandardHelpOptions = true,
+            description = "Show task directives, ACKs and pending counts, or withdraw a pending directive")
     public static final class InboxSubcommand implements Callable<Integer> {
         @Mixin InboxOptions options;
         @Spec CommandSpec spec;
         @Parameters(index = "0", arity = "0..1", paramLabel = "<taskId>")
         String taskId;
 
+        @Option(names = "--withdraw", arity = "2", paramLabel = "<taskId> <seq>",
+                description = "Withdraw a pending, unacknowledged directive (signed; requires operator proof)")
+        List<String> withdraw;
+
         @Override
-        public Integer call() throws IOException {
+        public Integer call() {
             var store = options.store(spec);
-            String runId;
-            List<TaskInboxStore.InboxStatus> statuses;
             try {
-                runId = store.resolveRunId(options.runId);
-                statuses = taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
-                for (var status : statuses) {
-                    try {
-                        store.rematerializeMirror(runId, status.taskId());
-                    } catch (IOException | IllegalArgumentException e) {
-                        var err = spec.commandLine().getErr();
-                        err.println(TerminalText.sanitize("Could not refresh the inbox mirror for "
-                                + status.taskId() + ": " + e.getMessage()));
-                        err.flush();
-                    }
+                if (withdraw != null && !withdraw.isEmpty()) {
+                    return withdraw(store);
                 }
+                return show(store);
             } catch (IllegalArgumentException e) {
                 return inboxInputError(spec, e);
+            } catch (IOException | RuntimeException e) {
+                return inboxIoError(spec, "Could not read the task inbox", e);
+            }
+        }
+
+        private int withdraw(TaskInboxStore store) throws IOException {
+            if (taskId != null) {
+                throw new IllegalArgumentException("Use either `steam inbox [taskId]` or `steam inbox --withdraw <taskId> <seq>`.");
+            }
+            String target = withdraw.get(0);
+            int sequence;
+            try {
+                sequence = Integer.parseInt(withdraw.get(1).strip());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Directive sequence must be a positive number.");
+            }
+            String runId = store.resolveRunId(options.runId);
+            store.inboxPath(runId, target);
+            TaskInboxStore.WithdrawResult result;
+            try {
+                result = store.withdraw(runId, target, sequence, options.operator(spec));
+            } catch (IOException e) {
+                return inboxIoError(spec, "Could not withdraw the directive (if it was recorded in the ledger, `steam inbox "
+                        + target + "` re-creates the task inbox mirror)", e);
+            }
+            var out = spec.commandLine().getOut();
+            if (options.json(spec)) {
+                out.println(JSON.writeValueAsString(Map.of("runId", runId, "taskId", target,
+                        "sequence", result.sequence(), "withdrawn", true,
+                        "alreadyWithdrawn", result.alreadyWithdrawn(),
+                        "timestampUtc", result.timestampUtc().toString())));
+            } else {
+                out.println(TaskInboxText.withdrawn(target, result.sequence(), result.alreadyWithdrawn()));
+            }
+            out.flush();
+            return 0;
+        }
+
+        private int show(TaskInboxStore store) throws IOException {
+            String runId = store.resolveRunId(options.runId);
+            List<TaskInboxStore.InboxStatus> statuses =
+                    taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
+            for (var status : statuses) {
+                try {
+                    store.rematerializeMirror(runId, status.taskId());
+                } catch (IOException | IllegalArgumentException e) {
+                    var err = spec.commandLine().getErr();
+                    err.println(boundedError("Could not refresh the inbox mirror for " + status.taskId(), e));
+                    err.flush();
+                }
             }
             var out = spec.commandLine().getOut();
             if (options.json(spec)) {
@@ -846,13 +1134,16 @@ public final class SteamCommand implements Callable<Integer> {
                         "ackPath", TerminalText.sanitize(status.ackPath().toString()),
                         "messages", status.messages().stream().map(message -> Map.of(
                                 "sequence", message.sequence(), "timestampUtc", message.timestampUtc().toString(),
-                                "instruction", TerminalText.sanitize(message.instruction()))).toList(),
+                                "instruction", TerminalText.sanitize(message.instruction()),
+                                "withdrawn", status.isWithdrawn(message.sequence()))).toList(),
                         "acks", status.acks().values().stream()
                                 .sorted(Comparator.comparingInt(TaskInboxStore.InboxAck::sequence))
                                 .map(ack -> Map.of("sequence", ack.sequence(),
                                         "timestampText", TerminalText.sanitize(ack.timestampText()),
                                         "summary", TerminalText.sanitize(ack.summary()))).toList(),
-                        "pendingCount", status.pending().size())).toList();
+                        "pendingCount", status.pending().size(),
+                        "withdrawnCount", status.withdrawn().size(),
+                        "closed", status.closed())).toList();
                 out.println(JSON.writeValueAsString(Map.of("runId", runId, "tasks", tasks,
                         "pendingCount", statuses.stream().mapToInt(s -> s.pending().size()).sum())));
             } else {
@@ -860,6 +1151,65 @@ public final class SteamCommand implements Callable<Integer> {
             }
             out.flush();
             return 0;
+        }
+    }
+
+    /**
+     * Hidden worker helper: signs and appends an ACK for the owning task's directive. The ACK
+     * capability is read only from the worker environment; no operator token, run key or ledger is
+     * used, and the capability is never accepted from argv or echoed.
+     */
+    @Command(name = "ack", hidden = true, mixinStandardHelpOptions = true,
+            description = "Worker helper: record a signed ACK for a directive in this task's inbox")
+    public static final class AckSubcommand implements Callable<Integer> {
+        private static final int MAX_PATH_CHARS = 4096;
+        private static final int MAX_SUMMARY_ARG_CHARS = 8192;
+
+        @Spec CommandSpec spec;
+
+        @Option(names = "--inbox", required = true, paramLabel = "<inboxPath>",
+                description = "Task inbox path shown in the worker prompt")
+        String inbox;
+
+        @Parameters(index = "0", paramLabel = "<seq>")
+        String sequence;
+
+        @Parameters(index = "1..*", arity = "0..*", paramLabel = "<summary>")
+        List<String> summary = new ArrayList<>();
+
+        @Override
+        public Integer call() {
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            try {
+                if (inbox == null || inbox.isBlank() || inbox.length() > MAX_PATH_CHARS) {
+                    throw new IllegalArgumentException("--inbox must be a task inbox path of at most "
+                            + MAX_PATH_CHARS + " characters.");
+                }
+                int seq;
+                try {
+                    seq = Integer.parseInt(sequence.strip());
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("Directive sequence must be a positive number.");
+                }
+                String text = String.join(" ", summary);
+                if (text.length() > MAX_SUMMARY_ARG_CHARS) text = text.substring(0, MAX_SUMMARY_ARG_CHARS);
+                Path path;
+                try {
+                    path = Path.of(inbox);
+                } catch (java.nio.file.InvalidPathException e) {
+                    throw new IllegalArgumentException("--inbox is not a valid path.");
+                }
+                var ack = TaskInboxStore.writeWorkerAck(path, seq, text,
+                        root.environment.apply(io.speedle.steam.util.ChildEnvironment.INBOX_ACK_SECRET));
+                var out = spec.commandLine().getOut();
+                out.println(TerminalText.sanitize("ACKed directive #" + ack.sequence() + " for " + ack.taskId()));
+                out.flush();
+                return 0;
+            } catch (IllegalArgumentException e) {
+                return inboxInputError(spec, e);
+            } catch (IOException | RuntimeException e) {
+                return inboxIoError(spec, "Could not record the ACK", e);
+            }
         }
     }
 
@@ -889,7 +1239,11 @@ public final class SteamCommand implements Callable<Integer> {
                 store.clearAll();
                 if (!json) System.out.println("已清空所有熔断冷却记录。");
             } else if (clearAgent != null && !clearAgent.isBlank()) {
-                store.clear(clearAgent.trim().toLowerCase(Locale.ROOT));
+                String requested = clearAgent.trim();
+                String resolved = new AgentRegistry(store, null).findSpec(requested)
+                        .map(AgentSpec::id)
+                        .orElse(requested.toLowerCase(Locale.ROOT));
+                store.clear(resolved);
                 if (!json) System.out.println("已解除 [" + clearAgent + "] 的熔断冷却。");
             }
 
@@ -904,7 +1258,8 @@ public final class SteamCommand implements Callable<Integer> {
             } else {
                 for (CooldownEntry e : active) {
                     System.out.printf("- %-8s %-18s 剩余 %4ds  原因: %s%n",
-                            e.agentId(), e.kind(), e.remainingSeconds(now), e.reason());
+                            e.model() == null ? e.agentId() : e.agentId() + "/" + e.model(),
+                            e.kind(), e.remainingSeconds(now), e.reason());
                 }
             }
             return 0;
@@ -919,18 +1274,26 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() {
+            // Validate mutual exclusion (including root flags before `repl`) before loading the team
+            // or entering interactive REPL.
+            CommonOptions.DesignSettings design = common.validateDesignGateFlags();
+            OrchestratorEngine.DesignGateMode designGateMode = design.mode();
+            int maxDesignRounds = design.maxDesignRounds();
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             SteamRepl repl = new SteamRepl(
-                    ws, registry, cooldowns, engine, ui,
-                    common.normalizedAllowedAgents(registry),
+                    ws, team.registry(), cooldowns, engine, ui,
+                    common.normalizedAllowedAgents(team.registry()),
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry)
+                    common.stallTimeout(),
+                    team.config(),
+                    designGateMode,
+                    maxDesignRounds
             );
             return repl.runLoop();
         }
@@ -962,6 +1325,10 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = {"--max-parallel"}, description = "保存最大并行 Worker 数")
         Integer setMaxParallel;
 
+        @Option(names = {"--worker-limit"},
+                description = "按 Agent 保存 Worker 并发上限（可重复，格式 AGENT=N，N >= 1；仍受 maxParallelWorkers 约束）")
+        List<String> workerLimitEntries = new ArrayList<>();
+
         @Option(names = {"--global"}, description = "读写用户级配置（$XDG_CONFIG_HOME/steam/team.json 或 ~/.config/steam/team.json）")
         boolean global;
 
@@ -985,6 +1352,7 @@ public final class SteamCommand implements Callable<Integer> {
                     || !setWorkers.isEmpty()
                     || !setBackups.isEmpty()
                     || setMaxParallel != null
+                    || !workerLimitEntries.isEmpty()
                     || hasRoleUpdates;
 
             if (reset && hasUpdates) {
@@ -1004,6 +1372,7 @@ public final class SteamCommand implements Callable<Integer> {
             } else if (hasUpdates) {
                 Map<String, ModelOptions> coordUpdates = roleOptions.parseCoordinatorOptions(registry);
                 Map<String, ModelOptions> workerUpdates = roleOptions.parseWorkerOptions(registry);
+                Map<String, Integer> limitUpdates = parseWorkerLimits(registry, workerLimitEntries);
                 TeamConfig existing = global
                         ? store.loadGlobal().orElse(TeamConfig.autoDefaults())
                         : store.loadProjectEditBase(ws);
@@ -1028,7 +1397,10 @@ public final class SteamCommand implements Callable<Integer> {
                         nextWorkers,
                         setMaxParallel != null ? setMaxParallel : existing.maxParallelWorkers(),
                         nextCoordOptions,
-                        nextWorkerOptions
+                        nextWorkerOptions,
+                        TeamConfigStore.mergeLimits(
+                                TeamConfigStore.canonicalizeLimits(registry, existing.workerLimits(), "workerLimits"),
+                                limitUpdates)
                 );
                 if (global) {
                     store.saveGlobal(updated);
@@ -1045,29 +1417,26 @@ public final class SteamCommand implements Callable<Integer> {
                     System.out.println("Workers: " + (updated.workers().isEmpty()
                             ? "all healthy CLIs" : String.join(", ", updated.workers())));
                     System.out.println("maxParallelWorkers: " + updated.maxParallelWorkers());
+                    if (!updated.workerLimits().isEmpty()) {
+                        System.out.println("workerLimits: " + formatLimits(updated.workerLimits()));
+                    }
                 }
             }
 
             boolean cliOverride = (coordinator != null && !coordinator.isBlank())
                     || (workers != null && !workers.isEmpty());
-            TeamConfig effective = store.loadEffective(
+            EffectiveTeam effective = store.loadForRouting(
                     ws,
                     coordinator,
                     (workers == null || workers.isEmpty()) ? null : workers,
                     null,
                     Map.of(),
                     Map.of(),
-                    registry
+                    registry,
+                    Set.of()
             );
-            TeamConfig team = new TeamConfig(
-                    CommonOptions.normalizeAgentId(registry, effective.coordinator()),
-                    CommonOptions.normalizeAgentIdList(registry, effective.backupCoordinators()),
-                    CommonOptions.normalizeAgentIdList(registry, effective.workers()),
-                    effective.maxParallelWorkers(),
-                    effective.coordinatorOptions(),
-                    effective.workerOptions()
-            );
-            Map<String, Object> payload = teamPayload(registry, store, ws, team, cliOverride);
+            TeamConfig team = CommonOptions.normalizeTeam(registry, effective.config());
+            Map<String, Object> payload = teamPayload(effective.registry(), store, ws, team, cliOverride);
             if (json) {
                 System.out.println(JSON.writeValueAsString(payload));
             } else if (!reset && !hasUpdates) {
@@ -1087,7 +1456,9 @@ public final class SteamCommand implements Callable<Integer> {
                 boolean cliOverride
         ) {
             long now = Instant.now().getEpochSecond();
-            List<AgentHealth> health = registry.inspectFast();
+            List<AgentHealth> health = registry.inspectFast().stream()
+                    .filter(h -> !registry.requiresExplicitSelection(h.spec().id()))
+                    .toList();
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("source", store.describeSource(ws, cliOverride));
             payload.put("coordinator", team.isAutoCoordinator() ? "auto" : team.coordinator());
@@ -1097,9 +1468,70 @@ public final class SteamCommand implements Callable<Integer> {
             payload.put("maxParallelWorkers", team.maxParallelWorkers());
             payload.put("coordinatorOptions", team.coordinatorOptions());
             payload.put("workerOptions", team.workerOptions());
+            payload.put("workerLimits", team.workerLimits());
+            payload.put("demotedWorkers", demotionRows(new WorkerFailureStore()));
             payload.put("coordinators", coordinatorRows(team, health, now));
-            payload.put("workers", workerRows(team, health, now));
+            payload.put("workers", workerRows(registry, team, health, now));
             return payload;
+        }
+
+        private static Map<String, Integer> parseWorkerLimits(AgentRegistry registry, List<String> entries) {
+            if (entries == null || entries.isEmpty()) {
+                return Map.of();
+            }
+            Map<String, Integer> out = new LinkedHashMap<>();
+            for (String raw : entries) {
+                if (raw == null || raw.isBlank()) {
+                    throw new IllegalArgumentException("--worker-limit requires non-blank AGENT=N");
+                }
+                int eq = raw.indexOf('=');
+                if (eq <= 0 || eq == raw.length() - 1) {
+                    throw new IllegalArgumentException("--worker-limit must use AGENT=N format: " + raw);
+                }
+                String rawAgent = raw.substring(0, eq).trim();
+                String rawValue = raw.substring(eq + 1).trim();
+                if ("auto".equalsIgnoreCase(rawAgent)) {
+                    throw new IllegalArgumentException("--worker-limit does not accept 'auto' as agent ID");
+                }
+                String canonicalId = registry.findSpec(rawAgent)
+                        .orElseThrow(() -> new IllegalArgumentException(
+                                "Unknown agent for --worker-limit: " + rawAgent))
+                        .id()
+                        .toLowerCase(Locale.ROOT);
+                int value;
+                try {
+                    value = Integer.parseInt(rawValue);
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("--worker-limit value must be an integer >= 1: " + raw);
+                }
+                if (value < 1) {
+                    throw new IllegalArgumentException("--worker-limit value must be an integer >= 1: " + raw);
+                }
+                if (out.putIfAbsent(canonicalId, value) != null) {
+                    throw new IllegalArgumentException("Duplicate --worker-limit for agent: " + canonicalId);
+                }
+            }
+            return out;
+        }
+
+        private static String formatLimits(Map<String, Integer> limits) {
+            return limits.entrySet().stream()
+                    .map(e -> e.getKey() + "=" + e.getValue())
+                    .collect(java.util.stream.Collectors.joining(", "));
+        }
+
+        private static List<Map<String, Object>> demotionRows(WorkerFailureStore store) {
+            long now = Instant.now().getEpochSecond();
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (WorkerFailureStore.Demotion d : store.listActive()) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", d.agentId());
+                row.put("failures", d.failures());
+                row.put("window", d.window());
+                row.put("remainingSeconds", d.remainingSeconds(now));
+                rows.add(row);
+            }
+            return rows;
         }
 
         private static List<String> failoverChain(TeamConfig team) {
@@ -1195,7 +1627,8 @@ public final class SteamCommand implements Callable<Integer> {
             return row;
         }
 
-        private static List<Map<String, Object>> workerRows(TeamConfig team, List<AgentHealth> health, long now) {
+        static List<Map<String, Object>> workerRows(
+                AgentRegistry registry, TeamConfig team, List<AgentHealth> health, long now) {
             List<AgentHealth> selected = new ArrayList<>();
             if (team.workers().isEmpty()) {
                 selected.addAll(health);
@@ -1214,6 +1647,8 @@ public final class SteamCommand implements Callable<Integer> {
                 row.put("installed", h.installed());
                 row.put("healthy", h.isHealthy(now));
                 row.put("codeStrength", h.spec().strengthFor(TaskPhase.CODE));
+                row.put("maxConcurrent", TeamConfigStore.workerLimitFor(
+                        registry, team.workerLimits(), h.spec().id()));
                 row.put("planStrength", h.spec().strengthFor(TaskPhase.PLAN));
                 row.put("reviewStrength", h.spec().strengthFor(TaskPhase.REVIEW));
                 putModelEffortFields(row, h.spec(), team.workerOptions().get(h.spec().id()));
@@ -1236,6 +1671,7 @@ public final class SteamCommand implements Callable<Integer> {
             row.put("configuredModel", configuredModel);
             row.put("effectiveModel", effectiveModel);
             row.put("modelSource", modelSource);
+            row.put("fallbackModels", opts == null ? List.<String>of() : opts.fallbackModels());
             row.put("configuredEffort", configuredEffort);
             row.put("effectiveEffort", configuredEffort);
             row.put("effortSource", configuredEffort != null ? "configured" : "cli-default");
@@ -1272,6 +1708,11 @@ public final class SteamCommand implements Callable<Integer> {
                     ? String.join(" -> ", list.stream().map(String::valueOf).toList())
                     : chain));
             System.out.println("maxParallelWorkers: " + payload.get("maxParallelWorkers"));
+            if (payload.get("workerLimits") instanceof Map<?, ?> limits && !limits.isEmpty()) {
+                System.out.println("workerLimits: " + limits.entrySet().stream()
+                        .map(e -> e.getKey() + "=" + e.getValue())
+                        .collect(java.util.stream.Collectors.joining(", ")));
+            }
             System.out.println("Coordinators:");
             Object coordinators = payload.get("coordinators");
             if (!(coordinators instanceof List<?> coordRows) || coordRows.isEmpty()) {
@@ -1305,6 +1746,10 @@ public final class SteamCommand implements Callable<Integer> {
                 }
                 String state = Boolean.TRUE.equals(row.get("healthy")) ? "READY"
                         : (Boolean.TRUE.equals(row.get("installed")) ? "COOLDOWN" : "MISSING");
+                Object demoted = demotedFor(payload, row.get("id"));
+                if (demoted != null) {
+                    state = "DEMOTED";
+                }
                 System.out.printf("  %-12s %-18s %-10s CODE=%-3s PLAN=%-3s REVIEW=%-3s model=%-24s effort=%-14s %s%n",
                         row.get("id"),
                         row.get("displayName"),
@@ -1315,7 +1760,34 @@ public final class SteamCommand implements Callable<Integer> {
                         formatModelDisplay(row),
                         formatEffortDisplay(row),
                         row.get("specialties"));
+                StringBuilder extra = new StringBuilder();
+                if (row.get("maxConcurrent") != null) {
+                    extra.append("max-concurrent=").append(row.get("maxConcurrent"));
+                }
+                if (row.get("fallbackModels") instanceof List<?> fb && !fb.isEmpty()) {
+                    extra.append(extra.length() > 0 ? "  " : "").append("fallback-models=")
+                            .append(String.join(",", fb.stream().map(String::valueOf).toList()));
+                }
+                if (demoted instanceof Map<?, ?> d) {
+                    extra.append(extra.length() > 0 ? "  " : "").append("demoted: ")
+                            .append(d.get("failures")).append(" failures in last ").append(d.get("window"))
+                            .append(" runs, ").append(d.get("remainingSeconds")).append("s remaining");
+                }
+                if (extra.length() > 0) {
+                    System.out.println("      " + extra);
+                }
             }
+        }
+
+        private static Object demotedFor(Map<String, Object> payload, Object id) {
+            if (payload.get("demotedWorkers") instanceof List<?> rows) {
+                for (Object rowObj : rows) {
+                    if (rowObj instanceof Map<?, ?> row && java.util.Objects.equals(row.get("id"), id)) {
+                        return row;
+                    }
+                }
+            }
+            return null;
         }
     }
 

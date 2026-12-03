@@ -13,20 +13,29 @@ public final class TaskInboxText {
         return TerminalText.sanitize("Sent directive #" + sequence + " to " + path);
     }
 
+    public static String withdrawn(String taskId, int sequence, boolean alreadyWithdrawn) {
+        return TerminalText.sanitize((alreadyWithdrawn ? "Directive #" + sequence + " was already withdrawn for "
+                : "Withdrew directive #" + sequence + " for ") + taskId);
+    }
+
     public static String format(String runId, List<InboxStatus> statuses) {
         StringBuilder text = new StringBuilder("Run ").append(runId).append('\n');
         if (statuses.isEmpty()) text.append("No task inboxes (0 pending).\n");
         for (InboxStatus status : statuses) {
-            text.append(status.taskId()).append(" (").append(status.pending().size()).append(" pending) — ")
+            text.append(status.taskId()).append(" (").append(status.pending().size()).append(" pending")
+                    .append(status.withdrawn().isEmpty() ? "" : ", " + status.withdrawn().size() + " withdrawn")
+                    .append(status.closed() ? ", closed" : "").append(") — ")
                     .append(status.inboxPath()).append('\n');
             for (var message : status.messages()) {
                 var ack = status.acks().get(message.sequence());
                 text.append("  ").append(message.sequence()).append(". ").append(message.timestampUtc()).append(' ')
                         .append(message.instruction()).append(" [");
-                if (ack == null) {
-                    text.append("PENDING");
-                } else {
+                if (ack != null) {
                     text.append("ACK ").append(ack.timestampText()).append(' ').append(ack.summary());
+                } else if (status.isWithdrawn(message.sequence())) {
+                    text.append("WITHDRAWN");
+                } else {
+                    text.append("PENDING");
                 }
                 text.append("]\n");
             }

@@ -26,8 +26,22 @@ public record TeamConfig(
         @JsonInclude(JsonInclude.Include.NON_EMPTY)
         Map<String, ModelOptions> coordinatorOptions,
         @JsonInclude(JsonInclude.Include.NON_EMPTY)
-        Map<String, ModelOptions> workerOptions
+        Map<String, ModelOptions> workerOptions,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        Map<String, Integer> workerLimits
 ) {
+    public TeamConfig(
+            String coordinator,
+            List<String> backupCoordinators,
+            List<String> workers,
+            int maxParallelWorkers,
+            Map<String, ModelOptions> coordinatorOptions,
+            Map<String, ModelOptions> workerOptions
+    ) {
+        this(coordinator, backupCoordinators, workers, maxParallelWorkers,
+                coordinatorOptions, workerOptions, Map.of());
+    }
+
     public TeamConfig(
             String coordinator,
             List<String> backupCoordinators,
@@ -46,6 +60,7 @@ public record TeamConfig(
         }
         coordinatorOptions = normalizeOptions(coordinatorOptions, "coordinatorOptions");
         workerOptions = normalizeOptions(workerOptions, "workerOptions");
+        workerLimits = normalizeLimits(workerLimits);
     }
 
     public static TeamConfig autoDefaults() {
@@ -82,6 +97,29 @@ public record TeamConfig(
         }
         out.values().removeIf(ModelOptions::isEmpty);
         return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
+    }
+
+    private static Map<String, Integer> normalizeLimits(Map<String, Integer> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Integer> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> entry : raw.entrySet()) {
+            String key = normalizeId(entry.getKey());
+            if (key == null) {
+                throw new IllegalArgumentException(
+                        "workerLimits contains an invalid agent id: " + entry.getKey());
+            }
+            Integer value = entry.getValue();
+            if (value == null || value < 1) {
+                throw new IllegalArgumentException(
+                        "workerLimits for agent '" + key + "' must be a positive integer (>= 1)");
+            }
+            if (out.putIfAbsent(key, value) != null) {
+                throw new IllegalArgumentException("Duplicate agent id '" + key + "' in workerLimits");
+            }
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     private static List<String> normalizeIds(List<String> raw) {

@@ -30,6 +30,11 @@ public final class MergeQueueStore {
         return locked(List::copyOf);
     }
 
+    /** Read one atomically published snapshot without creating directories or acquiring a file lock. */
+    public List<MergeQueueItem> snapshot() throws IOException {
+        return List.copyOf(read(directory.resolve("merge-queue.json")));
+    }
+
     public void add(MergeQueueItem item) throws IOException {
         locked(items -> {
             if (items.stream().anyMatch(i -> i.id().equals(item.id()) || i.branch().equals(item.branch()))) {
@@ -84,7 +89,7 @@ public final class MergeQueueStore {
         });
     }
 
-    private static MergeQueueItem nextReady(List<MergeQueueItem> items) {
+    public static MergeQueueItem nextReady(List<MergeQueueItem> items) {
         MergeQueueItem first = null;
         for (MergeQueueItem item : items) {
             if (item.held()) continue;
@@ -118,15 +123,21 @@ public final class MergeQueueStore {
         synchronized (JVM_LOCKS.computeIfAbsent(lock, ignored -> new Object())) {
             try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                  FileLock ignored = channel.lock()) {
-                Path file = dir.resolve("merge-queue.json");
-                List<MergeQueueItem> items = Files.notExists(file) ? new ArrayList<>()
-                        : JSON.readValue(file.toFile(), new TypeReference<ArrayList<MergeQueueItem>>() {});
-                if (items == null || items.stream().anyMatch(item -> item == null || item.id() == null
-                        || item.branch() == null || item.baseBranch() == null || item.reviewedHeadSha() == null)) {
-                    throw new IOException("Invalid merge queue: " + file);
-                }
-                return operation.apply(items);
+                return operation.apply(read(dir.resolve("merge-queue.json")));
             }
+        }
+    }
+
+    private static List<MergeQueueItem> read(Path file) throws IOException {
+        try (var input = Files.newInputStream(file)) {
+            List<MergeQueueItem> items = JSON.readValue(input, new TypeReference<ArrayList<MergeQueueItem>>() {});
+            if (items == null || items.stream().anyMatch(item -> item == null || item.id() == null
+                    || item.branch() == null || item.baseBranch() == null || item.reviewedHeadSha() == null)) {
+                throw new IOException("Invalid merge queue: " + file);
+            }
+            return items;
+        } catch (java.nio.file.NoSuchFileException e) {
+            return new ArrayList<>();
         }
     }
 

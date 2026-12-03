@@ -8,6 +8,7 @@ import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -24,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -32,14 +34,26 @@ import java.util.stream.Collectors;
  * Executes LLM CLI subprocesses using Java 21 Virtual Threads for non-blocking concurrent
  * stdin/stdout/stderr streaming, strict timeout enforcement, and descendant cleanup.
  */
-public final class CliRunner {
+public class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final String PROMPT_TOKEN = "{prompt}";
+    private static final ThreadLocal<InboxAccess> PENDING_INBOX = new ThreadLocal<>();
 
     private final AgentRegistry registry;
+    private final Map<String, String> extraBaseEnv;
 
     public CliRunner(AgentRegistry registry) {
+        this(registry, Map.of());
+    }
+
+    /**
+     * Seeds synthetic base environment variables before {@link #prepareEnvironment} scrubbing, so
+     * isolation behavior can be exercised without mutating the JVM process environment.
+     */
+    CliRunner(AgentRegistry registry, Map<String, String> extraBaseEnv) {
         this.registry = registry;
+        this.extraBaseEnv = extraBaseEnv == null || extraBaseEnv.isEmpty()
+                ? Map.of() : Map.copyOf(extraBaseEnv);
     }
 
     public ExecutionResult execute(
@@ -52,25 +66,47 @@ public final class CliRunner {
             Duration timeout,
             Consumer<String> liveLineListener
     ) {
+        return execute(spec, phase, prompt, workingDirectory, allowWrite, modelOverride, timeout, null,
+                liveLineListener);
+    }
+
+    public ExecutionResult execute(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            String modelOverride, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener
+    ) {
         ModelOptions options = modelOverride == null || modelOverride.isBlank()
                 ? ModelOptions.EMPTY : new ModelOptions(modelOverride, null);
-        return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout, liveLineListener);
+        return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                stallTimeout, liveLineListener);
     }
 
     public static void validateOptions(AgentSpec spec, ModelOptions options) {
         ProviderArguments.forOptions(spec, options);
         ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), options);
         ProviderArguments.forTemplate(spec, spec.writeArgs(), options);
+        if (options != null) {
+            for (String fallback : options.fallbackModels()) {
+                ModelOptions single = options.forModel(fallback);
+                ProviderArguments.forOptions(spec, single);
+                ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), single);
+                ProviderArguments.forTemplate(spec, spec.writeArgs(), single);
+            }
+        }
     }
 
     public ExecutionResult executeConfigured(
             AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
             ModelOptions options, Duration timeout, Consumer<String> liveLineListener
     ) {
-        return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
-                liveLineListener, null);
+        return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout, null,
+                liveLineListener);
     }
 
+    /**
+     * Task inbox access for one CODE worker. The {@code ackSecret} is the task-specific ACK capability;
+     * it is delivered only through the reserved {@link ChildEnvironment#INBOX_ACK_SECRET} variable of
+     * the owning task's CODE worker and never appears in argv, prompts, logs or {@link #toString()}.
+     */
     public record InboxAccess(Path inboxPath, Path ackPath, String ackSecret) {
         public InboxAccess(Path inboxPath, Path ackPath) {
             this(inboxPath, ackPath, null);
@@ -84,7 +120,41 @@ public final class CliRunner {
 
     public ExecutionResult executeConfigured(
             AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
-            ModelOptions options, Duration timeout, Consumer<String> liveLineListener, InboxAccess inbox
+            ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener
+    ) {
+        // Consume (never inherit) inbox access handed over by the overload below.
+        InboxAccess inbox = PENDING_INBOX.get();
+        PENDING_INBOX.remove();
+        return executeResolved(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                stallTimeout, liveLineListener, inbox);
+    }
+
+    /**
+     * Same as above with task inbox access. Dispatches through the overridable overload above so
+     * deterministic test runners keep intercepting every execution.
+     */
+    public ExecutionResult executeConfigured(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener,
+            InboxAccess inbox
+    ) {
+        if (inbox == null) {
+            return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                    stallTimeout, liveLineListener);
+        }
+        PENDING_INBOX.set(inbox);
+        try {
+            return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                    stallTimeout, liveLineListener);
+        } finally {
+            PENDING_INBOX.remove();
+        }
+    }
+
+    private ExecutionResult executeResolved(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener,
+            InboxAccess inbox
     ) {
         ProviderArguments selection = ProviderArguments.forOptions(spec, options);
         List<String> template = ProviderArguments.forTemplate(spec,
@@ -106,11 +176,14 @@ public final class CliRunner {
         }
 
         boolean worker = IsolationPolicy.isWorker(phase, allowWrite);
+        // The ACK capability belongs only to the owning task's writeable CODE worker.
+        InboxAccess taskInbox = worker && allowWrite && phase == TaskPhase.CODE ? inbox : null;
         String effectivePrompt = prompt;
         if (worker && prompt != null) {
-            effectivePrompt = IsolationPolicy.guardrailPreamble(spec, inbox) + prompt;
+            effectivePrompt = IsolationPolicy.guardrailPreamble(spec, taskInbox) + prompt;
         }
-        String xdg = System.getenv("XDG_CONFIG_HOME");
+        // Same resolver as TaskInboxStore (steam.config.home, then XDG_CONFIG_HOME, then ~/.config).
+        String xdg = IsolationPolicy.trustedConfigHome();
         List<String> nativeDeny = worker ? nativeDenyArguments(spec, home, xdg) : List.of();
         boolean geminiPolicy = worker && "gemini".equals(IsolationPolicy.key(spec));
         String policyToml = geminiPolicy ? IsolationPolicy.geminiPolicyToml(
@@ -145,10 +218,19 @@ public final class CliRunner {
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
             }
+            if (!extraBaseEnv.isEmpty()) {
+                pb.environment().putAll(extraBaseEnv);
+            }
             prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
-
+            String ackSecret = taskInbox == null ? null : taskInbox.ackSecret();
+            if (ackSecret != null && !ackSecret.isBlank()) {
+                // Set last, after scrubbing and profile injection removed every reserved name.
+                pb.environment().put(ChildEnvironment.INBOX_ACK_SECRET, ackSecret);
+            }
             process = pb.start();
             final Process procRef = process;
+            AtomicLong lastActivityNanos = stallTimeout == null || stallTimeout.isZero() || stallTimeout.isNegative()
+                    ? null : new AtomicLong(System.nanoTime());
 
             stdinWriter = ioPool.submit(() -> {
                 try (OutputStream os = procRef.getOutputStream()) {
@@ -160,18 +242,23 @@ public final class CliRunner {
                 }
             });
 
+            // Captures are shared with the readers so lines already read stay available for
+            // classification even if a join is interrupted or times out before EOF.
+            StreamCapture stdoutCapture = new StreamCapture();
+            StreamCapture stderrCapture = new StreamCapture();
             Future<String> stdoutReader = ioPool.submit(() ->
-                    streamLines(procRef.getInputStream(), line -> {
+                    streamLines(procRef.getInputStream(), lastActivityNanos, stdoutCapture, line -> {
                         if (liveLineListener != null) {
                             liveLineListener.accept("[" + spec.id() + "] " + stripAnsi(line));
                         }
                     }));
 
             Future<String> stderrReader = ioPool.submit(() ->
-                    streamLines(procRef.getErrorStream(), null));
+                    streamLines(procRef.getErrorStream(), lastActivityNanos, stderrCapture, null));
 
             long timeoutMillis = timeout != null ? Math.max(1000L, timeout.toMillis()) : 300_000L;
-            boolean finished = process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS);
+            WaitOutcome outcome = waitForExit(process, timeoutMillis, stallTimeout, lastActivityNanos);
+            boolean finished = outcome == WaitOutcome.EXITED;
             if (!finished) {
                 killProcessTree(process);
                 process.waitFor(3, TimeUnit.SECONDS);
@@ -179,12 +266,26 @@ public final class CliRunner {
 
             // Readers run alongside the process, so the pipe cannot fill and deadlock waitFor.
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
-            String rawOut = stripAnsi(awaitReader(stdoutReader, 15));
-            String rawErr = stripAnsi(awaitReader(stderrReader, 15));
+            // After an interrupt the second join returns its capture at once instead of waiting.
+            String rawOut = stripAnsi(awaitReader(stdoutReader, stdoutCapture, 15));
+            String rawErr = stripAnsi(awaitReader(stderrReader, stderrCapture, 15));
+            boolean interrupted = Thread.currentThread().isInterrupted();
+            if (!finished && interrupted) {
+                return cancelled(spec, phase, startNanos, "Interrupted");
+            }
+            if (outcome == WaitOutcome.STALLED) {
+                rawErr += "Subprocess stalled (no output for " + stallTimeout.toMillis() + " ms)\n";
+            }
             int exitCode = finished ? process.exitValue() : 124;
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
             FailureClassifier.Classification cls = FailureClassifier.classify(exitCode, rawOut, rawErr, !finished);
+            // An interrupt during post-exit pipe drain cancels the run, except when the exited
+            // process reported a cooldown-eligible provider error: that result is kept (with the
+            // interrupt flag still set) so the caller can record the cooldown before stopping.
+            if (interrupted && !cls.kind().isCooldownEligible()) {
+                return cancelled(spec, phase, startNanos, "Interrupted");
+            }
             boolean modelUnavailable = cls.kind() == FailureKind.MODEL_UNAVAILABLE;
             String publicOut = modelUnavailable ? "" : rawOut;
             String publicErr = modelUnavailable ? modelUnavailableMessage(spec, options) : rawErr;
@@ -203,6 +304,12 @@ public final class CliRunner {
         } catch (Exception e) {
             if (process != null) {
                 killProcessTree(process);
+            }
+            if (e instanceof InterruptedException) {
+                // Cancellation is not a provider outage: it must never enter failover or
+                // write a cooldown for an agent that was interrupted before it could run.
+                Thread.currentThread().interrupt();
+                return cancelled(spec, phase, startNanos, "Interrupted");
             }
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             return new ExecutionResult(
@@ -358,8 +465,9 @@ public final class CliRunner {
 
     /**
      * {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent;
-     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing. Neither
-     * path can re-introduce {@code DEEPSEEK_API_KEY}.
+     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing.
+     * Only provider mode flags from the profile affect scrubbing. Neither path can
+     * re-introduce {@code DEEPSEEK_API_KEY}.
      */
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
                                    String home) {
@@ -368,9 +476,14 @@ public final class CliRunner {
         if (workerSpec == null) {
             ChildEnvironment.scrub(env);
         } else {
-            IsolationPolicy.scrubWorkerEnvironment(workerSpec, env);
+            IsolationPolicy.scrubWorkerEnvironment(workerSpec, env,
+                    IsolationPolicy.withProfileProviderMode(profileSpec, env));
         }
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code
+        String extraPath = AgentRegistry.defaultSearchDirs().stream()
+                .map(Path::toString)
+                .collect(Collectors.joining(File.pathSeparator));
+        env.put("PATH", extraPath);
         if (profileSpec != null && !profileSpec.env().isEmpty()) {
             boolean switchesClaudeProfile = profileSpec.env().keySet().stream()
                     .anyMatch(k -> k.equalsIgnoreCase("CLAUDE_CONFIG_DIR"));
@@ -379,43 +492,142 @@ public final class CliRunner {
                 env.keySet().removeIf(k -> CLAUDE_PARENT_AUTH_MARKERS.stream().anyMatch(k::equalsIgnoreCase));
             }
             for (Map.Entry<String, String> e : profileSpec.env().entrySet()) {
+                if (ChildEnvironment.isReserved(e.getKey())) {
+                    // Profiles cannot supply or spoof the intake key or Steam's inbox credentials.
+                    continue;
+                }
+                if ("PATH".equalsIgnoreCase(e.getKey())) {
+                    List<String> dirs = absolutePathEntries(e.getValue(), home);
+                    if (!dirs.isEmpty()) {
+                        String joined = String.join(File.pathSeparator, dirs);
+                        env.keySet().removeIf(k -> k.equalsIgnoreCase("PATH"));
+                        env.put("PATH", extraPath.isEmpty() ? joined : joined + File.pathSeparator + extraPath);
+                    }
+                    continue;
+                }
                 env.keySet().removeIf(k -> k.equalsIgnoreCase(e.getKey()));
                 env.put(e.getKey(), expandHome(e.getValue(), home));
             }
         }
-        String extraPath = AgentRegistry.defaultSearchDirs().stream()
-                .map(Path::toString)
-                .collect(Collectors.joining(File.pathSeparator));
-        env.put("PATH", extraPath);
-        env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));
+        // Unconditional: no pass-through rule, envScrub=OFF or profile entry keeps a reserved name.
+        env.keySet().removeIf(ChildEnvironment::isReserved);
     }
 
-    private static String streamLines(InputStream in, Consumer<String> listener) {
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+    /**
+     * Absolute, de-duplicated entries of a profile {@code PATH}. Blank, relative and malformed
+     * entries are dropped so a profile cannot put the worker's working directory on the search path.
+     */
+    static List<String> absolutePathEntries(String value, String home) {
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> dirs = new java.util.LinkedHashSet<>();
+        for (String segment : value.split(Pattern.quote(File.pathSeparator), -1)) {
+            String entry = expandHome(segment.trim(), home);
+            if (entry == null || entry.isBlank()) {
+                continue;
+            }
+            try {
+                if (Path.of(entry).isAbsolute()) {
+                    dirs.add(entry);
+                }
+            } catch (java.nio.file.InvalidPathException ignored) {
+                // Malformed entries are dropped.
+            }
+        }
+        return List.copyOf(dirs);
+    }
+
+    private enum WaitOutcome { EXITED, TIMEOUT, STALLED }
+
+    private static WaitOutcome waitForExit(Process process, long timeoutMillis, Duration stallTimeout,
+                                          AtomicLong lastActivityNanos) throws InterruptedException {
+        if (lastActivityNanos == null) {
+            return process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS) ? WaitOutcome.EXITED : WaitOutcome.TIMEOUT;
+        }
+        long startedWaiting = System.nanoTime();
+        long hardLimit = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        long stallLimit = stallTimeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) >= 0
+                ? Long.MAX_VALUE : stallTimeout.toNanos();
+        while (process.isAlive()) {
+            long now = System.nanoTime();
+            long hardRemaining = hardLimit - (now - startedWaiting);
+            if (hardRemaining <= 0) return WaitOutcome.TIMEOUT;
+            long idleRemaining = stallLimit - Math.max(0, now - lastActivityNanos.get());
+            if (idleRemaining <= 0) return WaitOutcome.STALLED;
+            if (process.waitFor(Math.min(hardRemaining, idleRemaining), TimeUnit.NANOSECONDS)) {
+                return WaitOutcome.EXITED;
+            }
+        }
+        return WaitOutcome.EXITED;
+    }
+
+    /** Lines read so far from one subprocess stream, shared by its reader task and the joining caller. */
+    static final class StreamCapture {
+        private final StringBuilder text = new StringBuilder();
+
+        synchronized void appendLine(String line) {
+            text.append(line).append('\n');
+        }
+
+        synchronized String snapshot() {
+            return text.toString();
+        }
+    }
+
+    private static String streamLines(InputStream in, AtomicLong lastActivityNanos, StreamCapture capture,
+                                      Consumer<String> listener) {
+        // Count bytes as they arrive, even when a provider streams tokens without a newline.
+        InputStream source = lastActivityNanos == null ? in : new FilterInputStream(in) {
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                int count = in.read(bytes, offset, length);
+                if (count > 0) lastActivityNanos.accumulateAndGet(System.nanoTime(), Math::max);
+                return count;
+            }
+        };
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                sb.append(line).append('\n');
+                capture.appendLine(line);
                 if (listener != null) {
                     listener.accept(line);
                 }
             }
         } catch (Exception ignored) {
         }
-        return sb.toString();
+        return capture.snapshot();
     }
 
-    private static String awaitReader(Future<String> future, int seconds) {
+    /**
+     * Joins a reader for at most {@code seconds}. If the join is interrupted, times out or fails,
+     * the reader is cancelled and the lines it has captured so far are returned, so diagnostics
+     * already read (for example a provider rate-limit message) survive a pending EOF.
+     */
+    static String awaitReader(Future<String> future, StreamCapture capture, int seconds) {
         if (future == null) {
-            return "";
+            return capture == null ? "" : capture.snapshot();
         }
         try {
             String value = future.get(seconds, TimeUnit.SECONDS);
             return value == null ? "" : value;
         } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                // Future.get clears the flag; restore it so the caller still sees the cancellation.
+                Thread.currentThread().interrupt();
+            }
             future.cancel(true);
-            return "";
+            return capture == null ? "" : capture.snapshot();
         }
+    }
+
+    /** Result for a caller-driven cancellation; never failover- or cooldown-eligible. */
+    private static ExecutionResult cancelled(AgentSpec spec, TaskPhase phase, long startNanos, String message) {
+        return new ExecutionResult(
+                spec.id(), spec.vendor(), phase, 130, "", message,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos),
+                FailureKind.CANCELLED, 0L, List.of()
+        );
     }
 
     private static void killProcessTree(Process process) {

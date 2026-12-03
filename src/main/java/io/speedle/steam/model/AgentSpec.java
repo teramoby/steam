@@ -71,8 +71,8 @@ public record AgentSpec(
             if (k == null || k.isBlank()) {
                 throw new IllegalArgumentException("env must not contain blank names");
             }
-            if (k.equalsIgnoreCase("DEEPSEEK_API_KEY")) {
-                throw new IllegalArgumentException("env must not set DEEPSEEK_API_KEY");
+            if (io.speedle.steam.util.ChildEnvironment.isReserved(k)) {
+                throw new IllegalArgumentException("env must not set " + k.toUpperCase(java.util.Locale.ROOT));
             }
             if (k.indexOf('=') >= 0 || hasControl(k)) {
                 throw new IllegalArgumentException("env names must not contain '=' or control characters");

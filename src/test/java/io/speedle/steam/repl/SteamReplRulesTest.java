@@ -97,9 +97,10 @@ class SteamReplRulesTest {
         try {
             var store = new TaskInboxStore(tmp);
             String runId = "test-run";
-            store.startRun(runId, java.util.List.of("task-1", "task-2"));
+            String token = "0123456789abcdef".repeat(4);
+            store.startRun(runId, java.util.List.of("task-1", "task-2"), TaskInboxStore.OperatorCredential.of(token));
             try {
-                verifyInboxSlashCommands(store, runId);
+                verifyInboxSlashCommands(store, runId, token);
             } finally {
                 store.finishRun(runId);
             }
@@ -109,16 +110,22 @@ class SteamReplRulesTest {
         }
     }
 
-    private void verifyInboxSlashCommands(TaskInboxStore store, String runId) throws Exception {
+    private void verifyInboxSlashCommands(TaskInboxStore store, String runId, String token) throws Exception {
+        var unauthRepl = repl(new PromptRulesLoader(tmp.resolve("config")));
+        unauthRepl.environment = name -> null;
+        String denied = drive(unauthRepl, "/tell task-1 Unauthorized change\n/inbox\n");
+        assertThat(denied).doesNotContain("Sent directive")
+                .contains("task-1 (0 pending)", "task-2 (0 pending)");
+        assertThat(store.status(runId, "task-1").pending()).isEmpty();
+
         var repl = repl(new PromptRulesLoader(tmp.resolve("config")));
+        repl.environment = name -> "STEAM_INBOX_OPERATOR_TOKEN".equals(name) ? token : null;
         String out = drive(repl, "/help\n/tell task-1 Keep local changes\n/inbox\n/inbox task-1\n");
         assertThat(out).contains("/tell <taskId>", "/inbox [taskId]", "Sent directive #1",
                 "task-1 (1 pending)", "task-2 (0 pending)", "Keep local changes [PENDING]");
         var status = store.status(runId, "task-1");
         assertThat(status.pending()).hasSize(1);
-        var token = java.util.regex.Pattern.compile("\\[token:([0-9a-f]{16})\\]")
-                .matcher(Files.readString(status.inboxPath())).results().findFirst().orElseThrow().group(1);
-        Files.writeString(status.ackPath(), "ACK 1 " + store.ackSecretFor(runId, "task-1") + " " + token + " 2026-01-01T00:00:00Z retained\n");
+        TaskInboxStore.writeWorkerAck(status.inboxPath(), 1, "retained", store.ackSecretFor(runId, "task-1"));
         assertThat(drive(repl, "/inbox task-1\n")).contains("task-1 (0 pending)", "ACK", "retained")
                 .doesNotContain("task-2");
         assertThat(drive(repl, "/tell typo-task Keep local changes\n/inbox typo-task\n")).doesNotContain("Sent directive");

@@ -30,6 +30,9 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class OrchestratorEngineRulesTest {
     private static final Set<PosixFilePermission> EXECUTABLE =
@@ -151,6 +154,19 @@ class OrchestratorEngineRulesTest {
     }
 
     @Test
+    void reviewCurrentChangesReportsInvalidBaseAsFailure() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo"));
+        initRepo(repo);
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(tempDir.resolve("config")));
+
+        ReviewVerdict verdict = engine.reviewCurrentChanges("nonexistent-ref-typo", options());
+
+        assertThat(verdict.decision()).isEqualTo(ReviewVerdict.Decision.REVISE);
+        assertThat(verdict.summary()).contains("Failed to compute git diff", "nonexistent-ref-typo");
+        assertThat(engine.reviewCurrentChanges("HEAD", options()).isApproved()).isTrue();
+    }
+
+    @Test
     void reviewCurrentChangesIgnoresUntrustedDirtyProjectRules() throws Exception {
         Path repo = tempDir.resolve("repo");
         Files.createDirectories(repo);
@@ -228,8 +244,10 @@ class OrchestratorEngineRulesTest {
         assertThat(prompt).doesNotContain("PROJECT RULES:");
     }
 
-    @Test
-    void reviewCurrentChangesCleanWorktreeDoesNotInjectHeadProjectRules() throws Exception {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"..HEAD", "...HEAD"})
+    void reviewCurrentChangesCleanWorktreeUsesBaseRules(String rangeSuffix) throws Exception {
         Path repo = tempDir.resolve("repo-head-fallback");
         Files.createDirectories(repo);
         initRepo(repo);
@@ -243,6 +261,7 @@ class OrchestratorEngineRulesTest {
         Files.writeString(projectRules, "TRUSTED_PARENT_RULE", StandardCharsets.UTF_8);
         git(repo, "add", ".steam/rules.md");
         git(repo, "commit", "-m", "parent trusted rules");
+        String baseSha = git(repo, "rev-parse", "HEAD").strip();
 
         Files.writeString(projectRules, "POISON_FROM_HEAD_COMMIT", StandardCharsets.UTF_8);
         Files.writeString(repo.resolve("feature.txt"), "ship it\n", StandardCharsets.UTF_8);
@@ -259,7 +278,7 @@ class OrchestratorEngineRulesTest {
         ));
 
         OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
-        engine.reviewCurrentChanges(null, options());
+        engine.reviewCurrentChanges(rangeSuffix == null ? null : baseSha + rangeSuffix, options());
 
         String prompt = Files.readString(capture, StandardCharsets.UTF_8);
         assertThat(prompt).contains("GLOBAL_HEAD_FALLBACK");
@@ -397,6 +416,48 @@ class OrchestratorEngineRulesTest {
         String injectedRules = prompt.substring(0, rulesEnd);
         assertThat(injectedRules).contains("PROJECT RULES:\nTRUSTED_TARGET_RULE");
         assertThat(injectedRules).doesNotContain("POISON_VIA_SYMLINK_TARGET");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reviewCurrentChangesResolvesRulesFromTrustedTree(boolean trustedSymlink) throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-trusted-tree"));
+        initRepo(repo);
+        Path configHome = Files.createDirectories(tempDir.resolve("config-trusted-tree"));
+        Path link = Files.createDirectories(repo.resolve(".steam")).resolve("rules.md");
+        Path docs = Files.createDirectories(repo.resolve("docs"));
+        Files.writeString(docs.resolve("other.md"), "OTHER_DOCUMENT");
+        try {
+            if (trustedSymlink) {
+                Files.writeString(docs.resolve("shared.md"), "TRUSTED_TREE_RULE");
+                Files.createSymbolicLink(docs.resolve("team.md"), Path.of("shared.md"));
+                Files.createSymbolicLink(link, Path.of("../docs/team.md"));
+            } else {
+                Files.writeString(link, "TRUSTED_TREE_RULE");
+            }
+            git(repo, "add", ".steam", "docs");
+            git(repo, "commit", "-m", "trusted rules tree");
+            Files.delete(link);
+            Files.createSymbolicLink(link, Path.of("../docs/other.md"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        git(repo, "add", ".steam");
+        git(repo, "commit", "-m", "change rules path");
+
+        Path capture = tempDir.resolve("review-prompt-trusted-tree.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-trusted-tree-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-tree", "vendor-tree", reviewerBin, Map.of(TaskPhase.REVIEW, 99));
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
+
+        for (String baseRef : new String[] {"HEAD^", null}) {
+            engine.reviewCurrentChanges(baseRef, options());
+            String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+            int rulesEnd = prompt.indexOf("--- END SHARED RULES ---");
+            assertThat(rulesEnd).isGreaterThan(0);
+            assertThat(prompt.substring(0, rulesEnd)).contains("PROJECT RULES:\nTRUSTED_TREE_RULE")
+                    .doesNotContain("OTHER_DOCUMENT");
+        }
     }
 
     @Test

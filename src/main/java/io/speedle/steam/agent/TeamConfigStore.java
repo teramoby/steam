@@ -76,9 +76,10 @@ public final class TeamConfigStore {
 
     /**
      * Returns the config a project-level edit should start from. An existing project file wins as a
-     * unit. Otherwise the user-level roster (coordinator, backups, workers, concurrency) seeds the
-     * new project file so an edit to one field does not reset the inherited roster. Model options
-     * are never copied from the user level; they keep inheriting at load time.
+     * unit. Otherwise the user-level roster and concurrency settings (coordinator, backups, workers,
+     * maxParallelWorkers, workerLimits) seed the new project file so an edit to one field does not
+     * reset the inherited roster or limits. Model options are never copied from the user level;
+     * they keep inheriting at load time.
      */
     public TeamConfig loadProjectEditBase(Path workspace) {
         TeamConfig project = loadProject(workspace).orElse(null);
@@ -90,7 +91,7 @@ public final class TeamConfigStore {
             return TeamConfig.autoDefaults();
         }
         return new TeamConfig(global.coordinator(), global.backupCoordinators(), global.workers(),
-                global.maxParallelWorkers(), Map.of(), Map.of());
+                global.maxParallelWorkers(), Map.of(), Map.of(), global.workerLimits());
     }
 
     public TeamConfig loadEffective(
@@ -135,12 +136,16 @@ public final class TeamConfigStore {
         TeamConfig project = workspace == null ? null : readStrict(projectFile(workspace));
         Map<String, ModelOptions> coordOpts = Map.of();
         Map<String, ModelOptions> workerOpts = Map.of();
+        Map<String, Integer> limits = Map.of();
         if (global != null) {
+            limits = canonicalizeLimits(reg, global.workerLimits(), globalPath + " workerLimits");
             coordOpts = canonicalizeLayer(reg, global.coordinatorOptions(), globalPath + " coordinatorOptions");
             workerOpts = canonicalizeLayer(reg, global.workerOptions(), globalPath + " workerOptions");
         }
         if (project != null) {
             Path projectPath = projectFile(workspace);
+            limits = mergeLimits(limits,
+                    canonicalizeLimits(reg, project.workerLimits(), projectPath + " workerLimits"));
             coordOpts = mergeCanonical(coordOpts,
                     canonicalizeLayer(reg, project.coordinatorOptions(), projectPath + " coordinatorOptions"));
             workerOpts = mergeCanonical(workerOpts,
@@ -204,7 +209,7 @@ public final class TeamConfigStore {
                 canonicalizeId(reg, coordinator),
                 backups.stream().map(id -> canonicalizeId(reg, id)).toList(),
                 workers.stream().map(id -> canonicalizeId(reg, id)).toList(),
-                maxParallel, coordOpts, workerOpts);
+                maxParallel, coordOpts, workerOpts, limits);
         return new EffectiveTeam(config, reg.requiringExplicitSelection(explicitSelectionRequired));
     }
 
@@ -220,6 +225,76 @@ public final class TeamConfigStore {
         }
         rejected.add(canonical);
         return true;
+    }
+
+    /**
+     * Canonicalizes per-worker concurrency caps: known agent ids only, values must be at least 1.
+     */
+    public static Map<String, Integer> canonicalizeLimits(
+            AgentRegistry registry,
+            Map<String, Integer> raw,
+            String context
+    ) {
+        if (raw == null || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Integer> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> entry : raw.entrySet()) {
+            String rawKey = entry.getKey();
+            if (!hasText(rawKey) || "auto".equalsIgnoreCase(rawKey.trim())) {
+                throw new IllegalArgumentException(context + ": invalid agent id '" + rawKey + "'");
+            }
+            AgentSpec spec = registry.findSpec(rawKey.trim())
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            context + ": unknown agent id '" + rawKey.trim() + "'"));
+            Integer value = entry.getValue();
+            if (value == null || value < 1) {
+                throw new IllegalArgumentException(
+                        context + ": limit for agent '" + spec.id() + "' must be a positive integer (>= 1)");
+            }
+            if (out.putIfAbsent(spec.id().toLowerCase(Locale.ROOT), value) != null) {
+                throw new IllegalArgumentException(
+                        context + ": duplicate/conflicting agent entries resolve to '" + spec.id() + "'");
+            }
+        }
+        return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
+    }
+
+    /** Overlays {@code upper} per-worker caps onto {@code lower}. */
+    public static Map<String, Integer> mergeLimits(Map<String, Integer> lower, Map<String, Integer> upper) {
+        if (lower == null || lower.isEmpty()) {
+            return upper == null ? Map.of() : upper;
+        }
+        if (upper == null || upper.isEmpty()) {
+            return lower;
+        }
+        Map<String, Integer> merged = new LinkedHashMap<>(lower);
+        merged.putAll(upper);
+        return Collections.unmodifiableMap(merged);
+    }
+
+    /**
+     * Looks up the cap for one worker by canonical id. Limit keys are stored as lower-cased canonical
+     * agent ids, so a profile id with upper-case letters or an alias still finds its cap.
+     */
+    public static Integer workerLimitFor(AgentRegistry registry, Map<String, Integer> limits, String agentId) {
+        if (limits == null || limits.isEmpty() || !hasText(agentId)) {
+            return null;
+        }
+        String id = agentId.trim();
+        if (registry != null) {
+            id = registry.findSpec(id).map(AgentSpec::id).orElse(id);
+        }
+        Integer exact = limits.get(id.toLowerCase(Locale.ROOT));
+        if (exact != null) {
+            return exact;
+        }
+        for (Map.Entry<String, Integer> entry : limits.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().trim().equalsIgnoreCase(id)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     /**
@@ -302,7 +377,8 @@ public final class TeamConfigStore {
                 base.workers(),
                 base.maxParallelWorkers(),
                 canonicalizeLayer(reg, base.coordinatorOptions(), scope + " coordinatorOptions"),
-                canonicalizeLayer(reg, base.workerOptions(), scope + " workerOptions")
+                canonicalizeLayer(reg, base.workerOptions(), scope + " workerOptions"),
+                canonicalizeLimits(reg, base.workerLimits(), scope + " workerLimits")
         );
     }
 

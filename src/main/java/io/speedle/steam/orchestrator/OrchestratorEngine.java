@@ -4,6 +4,7 @@ import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CliRunner;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.PromptRulesLoader;
+import io.speedle.steam.agent.WorkerFailureStore;
 import io.speedle.steam.git.WorktreeManager;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -49,6 +50,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.BiFunction;
 
 /**
  * Core multi-CLI orchestration engine combining:
@@ -75,6 +77,7 @@ public final class OrchestratorEngine {
     private final WorktreeManager worktreeManager;
     private final ConsoleUi ui;
     private final PromptRulesLoader rulesLoader;
+    private final WorkerFailureStore failureStore;
 
     public OrchestratorEngine(
             Path workspace,
@@ -92,14 +95,39 @@ public final class OrchestratorEngine {
             ConsoleUi ui,
             PromptRulesLoader rulesLoader
     ) {
+        this(workspace, registry, cooldownStore, ui, rulesLoader, defaultFailureStore(cooldownStore));
+    }
+
+    public OrchestratorEngine(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            PromptRulesLoader rulesLoader,
+            WorkerFailureStore failureStore
+    ) {
         this.workspace = workspace.toAbsolutePath().normalize();
         this.registry = registry;
         this.runner = new CliRunner(registry);
-        this.router = new StrengthRouter(registry);
-        this.failover = new FailoverExecutor(router, runner, cooldownStore, ui);
+        this.failureStore = failureStore;
+        this.router = new StrengthRouter(registry, failureStore);
+        this.failover = new FailoverExecutor(router, runner, cooldownStore, ui, failureStore);
         this.worktreeManager = new WorktreeManager();
         this.ui = ui;
         this.rulesLoader = rulesLoader == null ? new PromptRulesLoader() : rulesLoader;
+    }
+
+    /**
+    /**
+     * Keeps worker-failure state beside the cooldown registry so an isolated cooldown store
+     * (tests, alternate config homes) never touches the user-level failure history.
+     */
+    private static WorkerFailureStore defaultFailureStore(CooldownStore cooldownStore) {
+        Path cooldownPath = cooldownStore == null ? null : cooldownStore.storePath();
+        if (cooldownPath == null || cooldownPath.equals(CooldownStore.defaultStorePath())) {
+            return new WorkerFailureStore();
+        }
+        return new WorkerFailureStore(cooldownPath.resolveSibling("worker-failures.json"));
     }
 
     /**
@@ -131,7 +159,8 @@ public final class OrchestratorEngine {
             Map<String, ModelOptions> workerOptions,
             DesignGateMode designGateMode,
             int maxDesignRounds,
-            Duration stallTimeout
+            Duration stallTimeout,
+            Map<String, Integer> workerLimits
     ) {
         public OrchestrationOptions {
             allowedAgents = copySet(allowedAgents);
@@ -141,6 +170,44 @@ public final class OrchestratorEngine {
             workerOptions = copyOptionsMap(workerOptions);
             designGateMode = designGateMode == null ? DesignGateMode.AUTO : designGateMode;
             maxDesignRounds = Math.max(1, maxDesignRounds);
+            Map<String, Integer> positiveLimits = new HashMap<>();
+            if (workerLimits != null) {
+                workerLimits.forEach((worker, limit) -> {
+                    if (limit != null && limit > 0) {
+                        positiveLimits.put(worker, limit);
+                    }
+                });
+            }
+            workerLimits = Map.copyOf(positiveLimits);
+        }
+
+        /** Design gate, stall watchdog and options without per-worker caps. */
+        public OrchestrationOptions(
+                Set<String> allowedAgents, String preferredAgent, boolean enableCrossReview, boolean useWorktrees,
+                boolean directSingleTask, int maxParallel, int maxReviewRounds, int raceCompetitors,
+                boolean applyWinner, Duration stepTimeout, String coordinatorAgent, Set<String> workerAgents,
+                List<String> backupCoordinators, Map<String, ModelOptions> coordinatorOptions,
+                Map<String, ModelOptions> workerOptions, DesignGateMode designGateMode, int maxDesignRounds,
+                Duration stallTimeout
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, coordinatorOptions, workerOptions,
+                    designGateMode, maxDesignRounds, stallTimeout, Map.of());
+        }
+
+        /** Team + model options + per-worker caps; design gate defaults to AUTO / 3, no stall watchdog. */
+        public OrchestrationOptions(
+                Set<String> allowedAgents, String preferredAgent, boolean enableCrossReview, boolean useWorktrees,
+                boolean directSingleTask, int maxParallel, int maxReviewRounds, int raceCompetitors,
+                boolean applyWinner, Duration stepTimeout, String coordinatorAgent, Set<String> workerAgents,
+                List<String> backupCoordinators, Map<String, ModelOptions> coordinatorOptions,
+                Map<String, ModelOptions> workerOptions, Map<String, Integer> workerLimits
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, coordinatorOptions, workerOptions,
+                    DesignGateMode.AUTO, 3, null, workerLimits);
         }
 
         /**
@@ -702,7 +769,7 @@ public final class OrchestratorEngine {
         }
     }
 
-    private List<TaskExecutionRecord> executeDagWaves(
+    List<TaskExecutionRecord> executeDagWaves(
             List<TaskNode> tasks,
             WorktreeManager.GitContext gitCtx,
             String runId,
@@ -752,7 +819,6 @@ public final class OrchestratorEngine {
 
             // Select a conflict-free parallel batch (if git worktrees are disabled, serialize 1 by 1)
             int maxBatch = gitCtx != null ? Math.max(1, opts.maxParallel()) : 1;
-            List<TaskNode> waveBatch = selectDisjointBatch(ready, maxBatch);
             String waveBaseSha = gitCtx != null ? worktreeManager.currentHeadSha(gitCtx.repoRoot()) : "";
 
             // Distribute parallel tasks across distinct healthy Workers when the user didn't pin one.
@@ -761,6 +827,12 @@ public final class OrchestratorEngine {
                     new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", codeAllowed, null, null, null,
                             List.of(), explicitSelections(opts))
             );
+            List<WaveSlot> waveSlots = selectWaveBatch(
+                    ready, maxBatch, opts.workerLimits(),
+                    (task, slot) -> preferredCoder(task, opts, healthyCoders, slot));
+            if (waveSlots.isEmpty()) {
+                throw new IllegalStateException("No tasks selected for a wave with " + ready.size() + " ready tasks");
+            }
 
             record WaveItemOutcome(TaskNode node, TaskExecutionRecord record, WorktreeManager.WorktreeHandle handle) {}
             List<WaveItemOutcome> waveOutcomes = new ArrayList<>();
@@ -769,9 +841,9 @@ public final class OrchestratorEngine {
 
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<Callable<WaveItemOutcome>> callables = new ArrayList<>();
-                for (int idx = 0; idx < waveBatch.size(); idx++) {
-                    final TaskNode node = waveBatch.get(idx);
-                    final String assignedPrefer = preferredCoder(node, opts, healthyCoders, idx);
+                for (WaveSlot slot : waveSlots) {
+                    final TaskNode node = slot.node();
+                    final String assignedPrefer = slot.worker();
                     callables.add(() -> {
                         WorktreeManager.WorktreeHandle handle = null;
                         if (gitCtx != null) {
@@ -917,7 +989,8 @@ public final class OrchestratorEngine {
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
-                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.stallTimeout(), opts.workerOptions());
+                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.stallTimeout(),
+                    opts.workerOptions(), opts.workerLimits());
             combinedTrail.addAll(codeRes.failoverTrail());
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();
@@ -1311,26 +1384,45 @@ public final class OrchestratorEngine {
         }
     }
 
-    private static List<TaskNode> selectDisjointBatch(List<TaskNode> ready, int maxParallel) {
-        List<TaskNode> selected = new ArrayList<>();
+    /** A task selected for one wave together with the worker it is routed to first ({@code null} = router's choice). */
+    record WaveSlot(TaskNode node, String worker) {}
+
+    /**
+     * Selects a conflict-free batch for one wave. The batch never exceeds {@code maxParallel} tasks
+     * and respects positive per-worker limits. Tasks
+     * that do not fit stay ready and are scheduled in a later wave.
+     */
+    static List<WaveSlot> selectWaveBatch(
+            List<TaskNode> ready,
+            int maxParallel,
+            Map<String, Integer> workerLimits,
+            BiFunction<TaskNode, Integer, String> assign
+    ) {
+        Map<String, Integer> limits = workerLimits == null ? Map.of() : workerLimits;
+        List<WaveSlot> selected = new ArrayList<>();
+        Map<String, Integer> perWorker = new HashMap<>();
         Set<String> claimedFiles = new HashSet<>();
         for (TaskNode candidate : ready) {
             if (selected.size() >= maxParallel) {
                 break;
             }
-            if (selected.isEmpty()) {
-                selected.add(candidate);
-                claimedFiles.addAll(candidate.targetFiles());
-                continue;
-            }
-            // Only co-schedule tasks when both declare non-overlapping targetFiles, or when targetFiles are disjoint
-            if (!candidate.targetFiles().isEmpty() && !claimedFiles.isEmpty()) {
-                boolean overlaps = candidate.targetFiles().stream().anyMatch(claimedFiles::contains);
-                if (!overlaps) {
-                    selected.add(candidate);
-                    claimedFiles.addAll(candidate.targetFiles());
+            if (!selected.isEmpty()) {
+                // Only co-schedule tasks when both declare non-overlapping targetFiles.
+                if (candidate.targetFiles().isEmpty() || claimedFiles.isEmpty()
+                        || candidate.targetFiles().stream().anyMatch(claimedFiles::contains)) {
+                    continue;
                 }
             }
+            String worker = assign.apply(candidate, selected.size());
+            Integer limit = worker == null ? null : limits.get(worker.toLowerCase(Locale.ROOT));
+            if (limit != null && limit > 0 && perWorker.getOrDefault(worker.toLowerCase(Locale.ROOT), 0) >= limit) {
+                continue;
+            }
+            if (worker != null) {
+                perWorker.merge(worker.toLowerCase(Locale.ROOT), 1, Integer::sum);
+            }
+            selected.add(new WaveSlot(candidate, worker));
+            claimedFiles.addAll(candidate.targetFiles());
         }
         return selected;
     }
@@ -1650,13 +1742,19 @@ public final class OrchestratorEngine {
         }
         String assigned = node.assignedWorker() == null ? null : canonicalAgentId(node.assignedWorker());
         if (assigned != null && (pool.isEmpty() || containsId(pool, assigned))) {
-            boolean healthy = healthyCoders.stream().anyMatch(s -> s.spec().id().equalsIgnoreCase(assigned));
-            if (healthy) {
+            boolean hasAlternative = healthyCoders.stream().anyMatch(s -> !s.demoted());
+            boolean usable = healthyCoders.stream().anyMatch(s -> s.spec().id().equalsIgnoreCase(assigned)
+                    && (!s.demoted() || !hasAlternative));
+            if (usable) {
                 return assigned;
             }
         }
-        if (!healthyCoders.isEmpty()) {
-            return healthyCoders.get(Math.floorMod(index, healthyCoders.size())).spec().id();
+        // Demoted workers only receive work when no other healthy worker is left.
+        List<StrengthRouter.ScoredAgent> pickFrom = healthyCoders.stream().anyMatch(s -> !s.demoted())
+                ? healthyCoders.stream().filter(s -> !s.demoted()).toList()
+                : healthyCoders;
+        if (!pickFrom.isEmpty()) {
+            return pickFrom.get(Math.floorMod(index, pickFrom.size())).spec().id();
         }
         return null;
     }

@@ -38,7 +38,7 @@
 
 ### 在 REPL 中保存团队
 
-交互会话中的 `/coordinator <id|auto>` 与 `/workers <id,...|auto>` 会把修改写入项目的 `.steam/team.json`，下次启动自动恢复，无需再次设置。未知的 Agent ID 会被拒绝；写入失败时会提示错误，当前会话的团队保持不变。只写入被修改的字段：备用 Coordinator、`maxParallelWorkers` 与各角色的 model / effort 保持原值，单次参数（如 `--workers`、`--worker-model`）不会被保存。项目尚无 `team.json` 时，新文件以用户级的角色名单为起点，model / effort 映射不会被复制，仍从用户级继承。`steam team` 遵循同样规则，只改某个 Worker 设置不会重置继承来的名单。用户级默认值请使用 `steam team --global`。
+交互会话中的 `/coordinator <id|auto>` 与 `/workers <id,...|auto>` 会把修改写入项目的 `.steam/team.json`，下次启动自动恢复，无需再次设置。未知的 Agent ID 会被拒绝；写入失败时会提示错误，当前会话的团队保持不变。只写入被修改的字段：备用 Coordinator、`maxParallelWorkers`、`workerLimits` 与各角色的 model / effort 保持原值，单次参数（如 `--workers`、`--worker-model`）不会被保存。项目尚无 `team.json` 时，新文件以用户级的角色名单与并发设置（含 `workerLimits`）为起点，model / effort 映射不会被复制，仍从用户级继承。`steam team` 遵循同样规则，只改某个 Worker 设置不会重置继承来的名单。用户级默认值请使用 `steam team --global`。
 
 ### 按角色配置模型与推理强度（Model / Effort）
 
@@ -62,6 +62,13 @@
 自定义 `AgentSpec` 可通过可选的 `effort` 字段声明参数格式（例如 `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`），未声明时沿用默认行为。
 
 别名（`kiro-cli` -> `kiro`、`cursor-agent` / `cursor-cli` -> `cursor`、`claude-code` -> `claude`）会自动归一化为规范 ID。同一配置层内重复指定同一规范 ID 的同一字段会被拒绝。
+
+### 并发上限、模型备选链与失败降级
+
+- **Worker 并发上限**：`steam team --worker-limit AGENT=N`（可重复，`N >= 1`）把 `workerLimits` 写入 `team.json`。每个波次对该 Worker 的任务数不超过 `N`，总数也不超过 `maxParallelWorkers`。
+- **模型备选链**：在 `workerOptions` / `coordinatorOptions` 中设置 `fallbackModels`，或使用 `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models AGENT=M1,M2`。遇到限流或配额错误时，仅对该 `(agent, model)` 记录冷却，并在同一 CLI 内换用下一个模型；只有备选链全部耗尽才切换到其他 CLI。
+- **临时错误重试**：超时与网络错误会在同一 Agent 和模型上最多重试 2 次。`CODE` 重试时提示词会要求 Worker 先查看 `git status` 与 `git log`，从已有 Worktree 进度继续。鉴权、模型无效、限流与配额错误不会在同一模型上重试。
+- **失败降级**：某 Agent 最近 5 次 `CODE` 中失败 3 次，会写入 `worker-failures.json` 并降级 10 分钟（可用 `STEAM_WORKER_FAILURE_WINDOW`、`STEAM_WORKER_FAILURE_THRESHOLD`、`STEAM_WORKER_DEMOTION_SECONDS` 调整）。降级的 Worker 最后才被选用，`steam team` 会显示当前降级状态。
 
 ## 对话式入口（可选 DeepSeek）
 

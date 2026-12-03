@@ -83,6 +83,14 @@ public class CliRunner {
         ProviderArguments.forOptions(spec, options);
         ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), options);
         ProviderArguments.forTemplate(spec, spec.writeArgs(), options);
+        if (options != null) {
+            for (String fallback : options.fallbackModels()) {
+                ModelOptions single = options.forModel(fallback);
+                ProviderArguments.forOptions(spec, single);
+                ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), single);
+                ProviderArguments.forTemplate(spec, spec.writeArgs(), single);
+            }
+        }
     }
 
     public ExecutionResult executeConfigured(
@@ -176,15 +184,19 @@ public class CliRunner {
                 }
             });
 
+            // Captures are shared with the readers so lines already read stay available for
+            // classification even if a join is interrupted or times out before EOF.
+            StreamCapture stdoutCapture = new StreamCapture();
+            StreamCapture stderrCapture = new StreamCapture();
             Future<String> stdoutReader = ioPool.submit(() ->
-                    streamLines(procRef.getInputStream(), lastActivityNanos, line -> {
+                    streamLines(procRef.getInputStream(), lastActivityNanos, stdoutCapture, line -> {
                         if (liveLineListener != null) {
                             liveLineListener.accept("[" + spec.id() + "] " + stripAnsi(line));
                         }
                     }));
 
             Future<String> stderrReader = ioPool.submit(() ->
-                    streamLines(procRef.getErrorStream(), lastActivityNanos, null));
+                    streamLines(procRef.getErrorStream(), lastActivityNanos, stderrCapture, null));
 
             long timeoutMillis = timeout != null ? Math.max(1000L, timeout.toMillis()) : 300_000L;
             WaitOutcome outcome = waitForExit(process, timeoutMillis, stallTimeout, lastActivityNanos);
@@ -196,11 +208,11 @@ public class CliRunner {
 
             // Readers run alongside the process, so the pipe cannot fill and deadlock waitFor.
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
-            String rawOut = stripAnsi(awaitReader(stdoutReader, 15));
-            String rawErr = stripAnsi(awaitReader(stderrReader, 15));
-            // Preserve the result of an exited process so failover can record a provider cooldown
-            // before honoring an interrupt that arrived during pipe drain.
-            if (!finished && Thread.currentThread().isInterrupted()) {
+            // After an interrupt the second join returns its capture at once instead of waiting.
+            String rawOut = stripAnsi(awaitReader(stdoutReader, stdoutCapture, 15));
+            String rawErr = stripAnsi(awaitReader(stderrReader, stderrCapture, 15));
+            boolean interrupted = Thread.currentThread().isInterrupted();
+            if (!finished && interrupted) {
                 return cancelled(spec, phase, startNanos, "Interrupted");
             }
             if (outcome == WaitOutcome.STALLED) {
@@ -210,6 +222,12 @@ public class CliRunner {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
             FailureClassifier.Classification cls = FailureClassifier.classify(exitCode, rawOut, rawErr, !finished);
+            // An interrupt during post-exit pipe drain cancels the run, except when the exited
+            // process reported a cooldown-eligible provider error: that result is kept (with the
+            // interrupt flag still set) so the caller can record the cooldown before stopping.
+            if (interrupted && !cls.kind().isCooldownEligible()) {
+                return cancelled(spec, phase, startNanos, "Interrupted");
+            }
             boolean modelUnavailable = cls.kind() == FailureKind.MODEL_UNAVAILABLE;
             String publicOut = modelUnavailable ? "" : rawOut;
             String publicErr = modelUnavailable ? modelUnavailableMessage(spec, options) : rawErr;
@@ -481,7 +499,21 @@ public class CliRunner {
         return WaitOutcome.EXITED;
     }
 
-    private static String streamLines(InputStream in, AtomicLong lastActivityNanos, Consumer<String> listener) {
+    /** Lines read so far from one subprocess stream, shared by its reader task and the joining caller. */
+    static final class StreamCapture {
+        private final StringBuilder text = new StringBuilder();
+
+        synchronized void appendLine(String line) {
+            text.append(line).append('\n');
+        }
+
+        synchronized String snapshot() {
+            return text.toString();
+        }
+    }
+
+    private static String streamLines(InputStream in, AtomicLong lastActivityNanos, StreamCapture capture,
+                                      Consumer<String> listener) {
         // Count bytes as they arrive, even when a provider streams tokens without a newline.
         InputStream source = lastActivityNanos == null ? in : new FilterInputStream(in) {
             @Override
@@ -491,35 +523,38 @@ public class CliRunner {
                 return count;
             }
         };
-        StringBuilder sb = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                sb.append(line).append('\n');
+                capture.appendLine(line);
                 if (listener != null) {
                     listener.accept(line);
                 }
             }
         } catch (Exception ignored) {
         }
-        return sb.toString();
+        return capture.snapshot();
     }
 
-    private static String awaitReader(Future<String> future, int seconds) {
+    /**
+     * Joins a reader for at most {@code seconds}. If the join is interrupted, times out or fails,
+     * the reader is cancelled and the lines it has captured so far are returned, so diagnostics
+     * already read (for example a provider rate-limit message) survive a pending EOF.
+     */
+    static String awaitReader(Future<String> future, StreamCapture capture, int seconds) {
         if (future == null) {
-            return "";
+            return capture == null ? "" : capture.snapshot();
         }
         try {
             String value = future.get(seconds, TimeUnit.SECONDS);
             return value == null ? "" : value;
-        } catch (InterruptedException e) {
-            // Future.get clears the flag; restore it so the caller still sees the cancellation.
-            Thread.currentThread().interrupt();
-            future.cancel(true);
-            return "";
         } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                // Future.get clears the flag; restore it so the caller still sees the cancellation.
+                Thread.currentThread().interrupt();
+            }
             future.cancel(true);
-            return "";
+            return capture == null ? "" : capture.snapshot();
         }
     }
 

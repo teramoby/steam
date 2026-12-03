@@ -37,7 +37,7 @@ Configuration precedence: **CLI flags** (`--coordinator` / `--workers` / `--coor
 ```
 ### Saving the team from the REPL
 
-In the interactive session, `/coordinator <id|auto>` and `/workers <id,...|auto>` save the change to the project's `.steam/team.json` and the next launch restores it without any prompt. Unknown agent ids are rejected. If the write fails, an error is shown and the current session team stays unchanged. Only the edited field is written: backups, `maxParallelWorkers` and per-role model/effort stay as saved, and one-shot flags (such as `--workers` or `--worker-model`) are never persisted. When the project has no `team.json`, the new file starts from the user-level roster; model/effort maps are not copied and keep inheriting from the user level. `steam team` follows the same rule, so changing only a worker setting does not reset an inherited roster. Use `steam team --global` for user-wide defaults.
+In the interactive session, `/coordinator <id|auto>` and `/workers <id,...|auto>` save the change to the project's `.steam/team.json` and the next launch restores it without any prompt. Unknown agent ids are rejected. If the write fails, an error is shown and the current session team stays unchanged. Only the edited field is written: backups, `maxParallelWorkers`, `workerLimits` and per-role model/effort stay as saved, and one-shot flags (such as `--workers` or `--worker-model`) are never persisted. When the project has no `team.json`, the new file starts from the user-level roster and concurrency settings (including `workerLimits`); model/effort maps are not copied and keep inheriting from the user level. `steam team` follows the same rule, so changing only a worker setting does not reset an inherited roster. Use `steam team --global` for user-wide defaults.
 
 
 ### Per-role Model and Effort Options
@@ -62,6 +62,13 @@ Adapter model and effort support is summarized below. Available models and effor
 Custom `AgentSpec` definitions may declare an optional `effort` object (such as `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`). Existing specs without `effort` keep their previous defaults.
 
 Aliases (`kiro-cli` -> `kiro`, `cursor-agent` / `cursor-cli` -> `cursor`, `claude-code` -> `claude`) canonicalize to the same agent ID. Duplicate fields for the same canonical ID within one layer are rejected.
+
+### Concurrency caps, model fallback chains and failure demotion
+
+- **Per-worker caps**: `steam team --worker-limit AGENT=N` (repeatable, `N >= 1`) saves `workerLimits` in `team.json`. A wave never runs more than `N` tasks on that worker, nor more than `maxParallelWorkers` in total.
+- **Model fallback chains**: set `fallbackModels` under `workerOptions` / `coordinatorOptions`, or pass `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models AGENT=M1,M2`. On a rate limit or quota error, steam cools down that `(agent, model)` pair and tries the next model on the same CLI. It fails over to another CLI only when every model is exhausted.
+- **Transient retry**: timeouts and network errors are retried up to twice on the same agent and model. In `CODE`, the retry prompt tells the worker to check `git status` and `git log` and continue from the existing worktree. Auth, invalid-model, rate-limit and quota errors are never retried on the same model.
+- **Failure demotion**: 3 failed `CODE` runs within an agent's last 5 are persisted in `worker-failures.json` and demote that worker for 10 minutes (`STEAM_WORKER_FAILURE_WINDOW`, `STEAM_WORKER_FAILURE_THRESHOLD`, `STEAM_WORKER_DEMOTION_SECONDS`). Demoted workers are used last. `steam team` shows active demotions.
 
 ## Conversational Intake (optional DeepSeek)
 

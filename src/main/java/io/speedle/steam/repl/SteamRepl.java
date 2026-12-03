@@ -88,6 +88,7 @@ public final class SteamRepl {
     private final LinkedHashSet<String> workerAgents;
     private final Map<String, ModelOptions> coordinatorOptions;
     private final Map<String, ModelOptions> workerOptions;
+    private final Map<String, Integer> workerLimits;
     private final OrchestratorEngine.DesignGateMode designGateMode;
     private final int maxDesignRounds;
 
@@ -316,6 +317,7 @@ public final class SteamRepl {
         this.maxParallelWorkers = Math.max(1, effective.maxParallelWorkers());
         this.coordinatorOptions = effective.coordinatorOptions();
         this.workerOptions = effective.workerOptions();
+        this.workerLimits = effective.workerLimits();
         this.designGateMode = designGateMode == null
                 ? OrchestratorEngine.DesignGateMode.AUTO
                 : designGateMode;
@@ -719,7 +721,8 @@ public final class SteamRepl {
                 workerOptions,
                 designGateMode,
                 maxDesignRounds,
-                stallTimeout
+                stallTimeout,
+                workerLimits
         );
     }
 
@@ -877,7 +880,8 @@ public final class SteamRepl {
                     workers != null ? workers : base.workers(),
                     base.maxParallelWorkers(),
                     base.coordinatorOptions(),
-                    base.workerOptions());
+                    base.workerOptions(),
+                    base.workerLimits());
             teamStore.saveProject(workspace, updated);
             return true;
         } catch (java.io.IOException | RuntimeException e) {

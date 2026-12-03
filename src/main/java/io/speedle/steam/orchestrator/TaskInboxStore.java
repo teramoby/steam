@@ -27,10 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
@@ -182,12 +180,6 @@ public final class TaskInboxStore {
                         + " visible ASCII characters (for example 64 hex digits from a secure random source).");
             }
             return new OperatorCredential(token);
-        }
-
-        /** The {@link ChildEnvironment#INBOX_OPERATOR_TOKEN} value, when set and not blank. */
-        public static Optional<OperatorCredential> fromEnvironment(Function<String, String> environment) {
-            String raw = environment == null ? null : environment.apply(ChildEnvironment.INBOX_OPERATOR_TOKEN);
-            return raw == null || raw.isBlank() ? Optional.empty() : Optional.of(of(raw));
         }
 
         /** A fresh in-process credential (256 bits) that is never shown or persisted. */
@@ -613,12 +605,13 @@ public final class TaskInboxStore {
             stored = readRequiredFile(verifierPath).strip();
         } catch (NoSuchFileException e) {
             throw new IllegalArgumentException("Operator signing is not enabled for run " + runId
-                    + ": start the run with " + ChildEnvironment.INBOX_OPERATOR_TOKEN
-                    + " set, or use the REPL session that started it.");
+                    + ": start the run with `steam run --operator-token-stdin`, or use the REPL session that "
+                    + "started it.");
         }
         if (operator == null) {
-            throw new IllegalArgumentException("Operator proof required: provide " + ChildEnvironment.INBOX_OPERATOR_TOKEN
-                    + " or --operator-token-stdin for run " + runId + ".");
+            throw new IllegalArgumentException("Operator proof required: pipe the token with "
+                    + "--operator-token-stdin for run " + runId + " (" + ChildEnvironment.INBOX_OPERATOR_TOKEN
+                    + " is no longer accepted).");
         }
         byte[] expected;
         try {

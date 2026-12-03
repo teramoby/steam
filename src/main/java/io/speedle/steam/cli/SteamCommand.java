@@ -539,10 +539,13 @@ public final class SteamCommand implements Callable<Integer> {
     @Mixin
     CommonOptions common = new CommonOptions();
 
-    /** Environment lookup for the operator token; replaceable in tests (never logged). */
+    /**
+     * Environment lookup for the worker ACK helper's {@code STEAM_INBOX_ACK_SECRET}; replaceable in
+     * tests (never logged). Operator authority is never taken from the environment.
+     */
     java.util.function.Function<String, String> environment = System::getenv;
 
-    /** Source for {@code --operator-token-stdin}; replaceable in tests. */
+    /** Source for {@code --operator-token-stdin} (tell, inbox --withdraw, run); replaceable in tests. */
     java.util.function.Supplier<java.io.InputStream> stdin = () -> System.in;
 
     @Parameters(arity = "0..*", description = "直接输入自然语言任务（留空则进入交互式 REPL 会话）")
@@ -710,12 +713,25 @@ public final class SteamCommand implements Callable<Integer> {
         @Mixin
         CommonOptions common = new CommonOptions();
 
+        @Spec
+        CommandSpec spec;
+
+        @Option(names = "--operator-token-stdin",
+                description = "Read this run's task-inbox operator token from the first line of stdin "
+                        + "(32-1024 visible ASCII characters), so other terminals can sign `steam tell` and "
+                        + "`steam inbox --withdraw` by piping the same token. Pipe it from a trusted secret "
+                        + "store; never pass it in argv. Stdin is consumed and closed before any agent starts. "
+                        + "Without this flag the run uses a fresh in-memory credential.")
+        boolean operatorTokenStdin;
+
         @Parameters(arity = "1..*", description = "任务目标描述")
         List<String> words;
 
         @Override
         public Integer call() throws Exception {
             common.validateDesignGateFlags();
+            // Read and close stdin before loading the team or starting any coordinator/worker process.
+            TaskInboxStore.OperatorCredential operator = operatorTokenStdin ? readRunOperator() : null;
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -723,13 +739,41 @@ public final class SteamCommand implements Callable<Integer> {
             OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             String goal = String.join(" ", words).trim();
             OrchestratorEngine.RunOutcome out = engine.run(
-                    goal, List.of(), common.toEngineOptions(team, 2, true));
+                    goal, List.of(), common.toEngineOptions(team, 2, true), null, operator);
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(out));
             } else {
                 System.out.println(out.finalAnswer());
             }
             return out.allSucceeded() ? 0 : 1;
+        }
+
+        /**
+         * Reads one bounded token line from stdin and closes stdin. An invalid, short or oversized
+         * token is a usage error raised before any orchestration; messages never contain the value.
+         */
+        TaskInboxStore.OperatorCredential readRunOperator() {
+            java.io.InputStream in = spec != null && spec.root().userObject() instanceof SteamCommand root
+                    ? root.stdin.get() : System.in;
+            try {
+                try {
+                    return TaskInboxStore.OperatorCredential.of(readTokenLine(in));
+                } finally {
+                    if (in != null) {
+                        in.close();
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                throw runUsageError(e.getMessage());
+            } catch (IOException e) {
+                throw runUsageError("Could not read the operator token from stdin.");
+            }
+        }
+
+        private RuntimeException runUsageError(String message) {
+            return spec != null && spec.commandLine() != null
+                    ? new CommandLine.ParameterException(spec.commandLine(), message)
+                    : new IllegalArgumentException(message);
         }
     }
 
@@ -956,8 +1000,9 @@ public final class SteamCommand implements Callable<Integer> {
         boolean json;
 
         @Option(names = "--operator-token-stdin",
-                description = "Read the operator token from the first line of stdin instead of "
-                        + "STEAM_INBOX_OPERATOR_TOKEN (needed only to sign: tell and --withdraw)")
+                description = "Read the operator token from the first line of stdin (required to sign: "
+                        + "tell and --withdraw). Pipe it from a trusted secret store; never pass it in argv. "
+                        + "STEAM_INBOX_OPERATOR_TOKEN is no longer accepted.")
         boolean operatorTokenStdin;
 
         TaskInboxStore store(CommandSpec spec) {
@@ -970,15 +1015,16 @@ public final class SteamCommand implements Callable<Integer> {
         }
 
         /**
-         * Operator proof for signing, from stdin when requested, else from the environment. Returns
-         * {@code null} when none is provided; the store then fails closed. The value is never echoed.
+         * Operator proof for signing, only from stdin when {@code --operator-token-stdin} is given.
+         * Returns {@code null} otherwise; the store then fails closed. The environment is never read
+         * and the value is never echoed.
          */
         TaskInboxStore.OperatorCredential operator(CommandSpec spec) throws IOException {
-            SteamCommand root = (SteamCommand) spec.root().userObject();
-            if (operatorTokenStdin) {
-                return TaskInboxStore.OperatorCredential.of(readTokenLine(root.stdin.get()));
+            if (!operatorTokenStdin) {
+                return null;
             }
-            return TaskInboxStore.OperatorCredential.fromEnvironment(root.environment).orElse(null);
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            return TaskInboxStore.OperatorCredential.of(readTokenLine(root.stdin.get()));
         }
     }
 

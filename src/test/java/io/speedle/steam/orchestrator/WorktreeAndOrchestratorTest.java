@@ -842,6 +842,65 @@ class WorktreeAndOrchestratorTest {
         assertThat(git(repo, "ls-files")).contains("module_b.txt");
     }
 
+    @Test
+    void explicitRunOperatorCredentialSignsOnlyWithTheSameToken() throws Exception {
+        Path repo = Files.createDirectory(tempDir.resolve("explicit-operator-repo"));
+        initRepo(repo);
+        Path waiting = tempDir.resolve("op-waiting");
+        Path release = tempDir.resolve("op-release");
+        Path coder = writeExecutable(tempDir.resolve("op-coder"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                touch "%s"
+                until test -f "%s"; do sleep 0.05; done
+                echo implemented
+                """.formatted(waiting, release));
+        Path reviewer = writeExecutable(tempDir.resolve("op-reviewer"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo '{"decision":"APPROVE","summary":"Reviewed","issues":[]}'
+                """);
+        AgentSpec alpha = agent("alpha", "vendor-a", coder, Map.of(TaskPhase.CODE, 99));
+        AgentSpec beta = agent("beta", "vendor-b", reviewer, Map.of(TaskPhase.REVIEW, 99));
+        var engine = engine(repo, tempDir.resolve("op-cooldowns.json"), alpha, beta);
+        var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, true, true,
+                1, 1, 2, true, Duration.ofSeconds(10));
+        // Synthetic, test-only tokens; never real secrets.
+        String token = "op-" + "c3".repeat(20);
+        String other = "op-" + "d4".repeat(20);
+        var store = new TaskInboxStore(repo, tempDir.resolve("inbox-keys"));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var future = pool.submit(() -> engine.run("Implement result", List.of(), opts, null,
+                    TaskInboxStore.OperatorCredential.of(token)));
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (Files.notExists(waiting) && !future.isDone() && System.nanoTime() < deadline) {
+                    Thread.sleep(20);
+                }
+                assertThat(waiting).exists();
+                String liveRun = store.resolveRunId(null);
+                Throwable wrong = org.assertj.core.api.Assertions.catchThrowable(() -> store.append(liveRun,
+                        "task-1", "wrong token", TaskInboxStore.OperatorCredential.of(other)));
+                assertThat(wrong).isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("Operator authorization failed");
+                assertThat(wrong.getMessage()).doesNotContain(token, other);
+                Throwable missing = org.assertj.core.api.Assertions.catchThrowable(
+                        () -> store.append(liveRun, "task-1", "no token", null));
+                assertThat(missing).hasMessageContaining("Operator proof required");
+                // Another terminal holding the same piped token can sign and withdraw.
+                var sent = store.append(liveRun, "task-1", "From another terminal",
+                        TaskInboxStore.OperatorCredential.of(token));
+                assertThat(sent.sequence()).isEqualTo(1);
+                assertThat(store.withdraw(liveRun, "task-1", 1, TaskInboxStore.OperatorCredential.of(token))
+                        .alreadyWithdrawn()).isFalse();
+            } finally {
+                Files.createFile(release);
+            }
+            var outcome = future.get(15, TimeUnit.SECONDS);
+            assertThat(outcome.finalAnswer()).contains("0 pending, 1 withdrawn").doesNotContain(token);
+        }
+    }
+
     private static String raceScript(String id) {
         return """
                 #!/bin/sh

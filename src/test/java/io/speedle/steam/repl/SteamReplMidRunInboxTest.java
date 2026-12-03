@@ -105,8 +105,8 @@ class SteamReplMidRunInboxTest {
             returned.set(true);
             return new OrchestratorEngine.RunOutcome("EXECUTE", "claude", "finished " + goal, List.of(), true);
         });
-        // This REPL holds no operator token; only the in-process credential of its own run can sign.
-        repl.environment = name -> null;
+        // This REPL holds no operator token and reads none from the environment; only the
+        // in-process credential of its own run can sign.
 
         PipedWriter in = new PipedWriter();
         BufferedReader reader = new BufferedReader(new PipedReader(in));
@@ -144,15 +144,12 @@ class SteamReplMidRunInboxTest {
             assertThat(returned).as("run still blocked").isFalse();
             assertThat(store.status(runId, "task-1").pending()).isEmpty();
 
-            // Unauthorized REPL paths in this process: no run of its own, no token or a wrong token.
-            for (String token : new String[] {null, "w".repeat(40)}) {
-                SteamRepl outsider = new SteamRepl(tmp, ui, loader, (goal, history2, opts, onRegistered) -> {
-                    throw new AssertionError("outsider must not start a run");
-                });
-                outsider.environment = name -> "STEAM_INBOX_OPERATOR_TOKEN".equals(name) ? token : null;
-                outsider.runLines(new BufferedReader(new StringReader(
-                        "/tell task-1 Unauthorized change\n/withdraw task-1 1\n")), new ArrayList<>());
-            }
+            // Unauthorized REPL path in this process: no run of its own and no environment fallback.
+            SteamRepl outsider = new SteamRepl(tmp, ui, loader, (goal, history2, opts, onRegistered) -> {
+                throw new AssertionError("outsider must not start a run");
+            });
+            outsider.runLines(new BufferedReader(new StringReader(
+                    "/tell task-1 Unauthorized change\n/withdraw task-1 1\n")), new ArrayList<>());
             assertThat(uiErr.toString(StandardCharsets.UTF_8)).contains("Operator proof required");
             assertThat(store.status(otherRun, "task-1").messages()).isEmpty();
             assertThat(store.status(runId, "task-1").messages()).hasSize(1);
@@ -179,7 +176,7 @@ class SteamReplMidRunInboxTest {
     void pipedInboxCommandReportsRunThatEndsWithoutInboxAndNeverAddressesAnotherRun() throws Exception {
         var store = new TaskInboxStore(tmp);
         String token = "o".repeat(40);
-        // A token that would authorize the latest run on disk if the REPL ever fell back to it.
+        // A token that would authorize the latest run on disk if anything ever fell back to it.
         store.startRun("other-run", List.of("task-1"), TaskInboxStore.OperatorCredential.of(token));
         CountDownLatch release = new CountDownLatch(1);
         SteamRepl repl = new SteamRepl(tmp, new ConsoleUi(new PrintStream(uiErr, true, StandardCharsets.UTF_8),
@@ -188,7 +185,6 @@ class SteamReplMidRunInboxTest {
                     release.await(WAIT_SECONDS, TimeUnit.SECONDS);
                     return new OrchestratorEngine.RunOutcome("EXECUTE", "claude", "no inbox", List.of(), true);
                 });
-        repl.environment = name -> "STEAM_INBOX_OPERATOR_TOKEN".equals(name) ? token : null;
         Thread input = Thread.ofPlatform().start(() -> repl.runLines(new BufferedReader(
                 new StringReader("/run ship it\ny\n/tell task-1 Lost\n")), new ArrayList<>()));
         try {

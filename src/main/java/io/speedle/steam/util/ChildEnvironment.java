@@ -16,8 +16,9 @@ public final class ChildEnvironment {
     public static final String PASS_ENV_VARIABLE = "STEAM_PASS_ENV";
 
     /**
-     * Operator credential that authorizes {@code steam tell} / {@code steam inbox --withdraw}. It is
-     * read only by the Steam process itself and is never passed to any child process.
+     * Legacy operator-token variable. It no longer grants any authority (a same-UID worker may be able
+     * to read the parent's initial environment), but it stays reserved: it is still scrubbed from every
+     * child process and no profile or pass-through rule may supply it.
      */
     public static final String INBOX_OPERATOR_TOKEN = "STEAM_INBOX_OPERATOR_TOKEN";
 

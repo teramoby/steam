@@ -414,10 +414,11 @@ class TaskInboxStoreTest {
             assertThat(error).isInstanceOf(IllegalArgumentException.class);
             if (!weak.isEmpty()) assertThat(error.getMessage()).doesNotContain(weak);
         }
-        assertThat(OperatorCredential.fromEnvironment(Map.<String, String>of()::get)).isEmpty();
-        assertThat(OperatorCredential.fromEnvironment(
-                Map.of("STEAM_INBOX_OPERATOR_TOKEN", "  " + "t".repeat(40) + "\n")::get))
-                .hasValueSatisfying(c -> assertThat(c.value()).isEqualTo("t".repeat(40)));
+        assertThat(OperatorCredential.of("  " + "t".repeat(40) + "\n").value()).isEqualTo("t".repeat(40));
+        Throwable tooLong = org.assertj.core.api.Assertions.catchThrowable(
+                () -> OperatorCredential.of("L".repeat(OperatorCredential.MAX_LENGTH + 1)));
+        assertThat(tooLong).isInstanceOf(IllegalArgumentException.class);
+        assertThat(tooLong.getMessage()).doesNotContain("L".repeat(64));
     }
 
     @Test

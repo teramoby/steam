@@ -147,8 +147,6 @@ public final class SteamRepl {
     private final Map<String, Integer> workerLimits;
     private final OrchestratorEngine.DesignGateMode designGateMode;
     private final int maxDesignRounds;
-    /** Environment lookup for an explicitly provided operator token; replaceable in tests. */
-    java.util.function.Function<String, String> environment = System::getenv;
 
     public SteamRepl(
             Path workspace,
@@ -1163,17 +1161,14 @@ public final class SteamRepl {
 
     /**
      * Operator proof for signing in the REPL. For this REPL's active run it is that run's in-process
-     * credential, bound to its run ID. Otherwise: an explicitly provided {@code STEAM_INBOX_OPERATOR_TOKEN},
-     * then the in-process authorization of a run that this REPL's engine started. A REPL never
-     * gains authority over a run started elsewhere; the store fails closed when this returns null.
+     * credential, bound to its run ID. Otherwise it is the in-process authorization of a run that this
+     * REPL's engine started and that is still active. The REPL never reads an operator token from the
+     * environment, so it never gains authority over a run started elsewhere; the store fails closed
+     * when this returns null.
      */
     private TaskInboxStore.OperatorCredential operatorFor(String runId, Registration active) {
         if (active != null) {
             return active.runId().equals(runId) ? active.operator() : null;
-        }
-        var explicit = TaskInboxStore.OperatorCredential.fromEnvironment(environment);
-        if (explicit.isPresent()) {
-            return explicit.get();
         }
         return engine == null ? null : engine.inProcessOperatorAuthorization(runId).orElse(null);
     }
@@ -1188,9 +1183,11 @@ public final class SteamRepl {
                   /run <目标>          不经 DeepSeek，经明确确认后交给 Coordinator 规划并执行
                   /race <难题或需求>   多 CLI 并行在独立 Worktree 竞速实现，由独立裁判择优合入
                   /review [baseRef]    对当前工作区未提交变更或指定基准运行独立代码审查
-                  /tell <taskId> <消息>  向最近一次运行的任务发送指令（需要 STEAM_INBOX_OPERATOR_TOKEN，或本 REPL 启动的运行）
-                  /withdraw <taskId> <seq>  撤回尚未 ACK 的指令（同样需要操作员授权）
+                  /tell <taskId> <消息>  向本 REPL 启动的运行中的任务发送指令（仅限本会话启动的运行；不读取环境变量令牌）
+                  /withdraw <taskId> <seq>  撤回尚未 ACK 的指令（同样仅限本会话启动的运行）
                   /inbox [taskId]      查看最近一次运行的指令、ACK、撤回状态和待确认数量（只读，无需授权）
+                                       其他终端启动的运行请使用 steam tell / steam inbox --withdraw 加 --operator-token-stdin。
+                                       / Other runs: use steam tell or steam inbox --withdraw with --operator-token-stdin.
                                        本 REPL 的运行在后台执行；运行期间 /tell、/withdraw、/inbox 指向该运行，
                                        其余命令需等待运行结束。 / While this REPL's run is active, these address that run.
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态

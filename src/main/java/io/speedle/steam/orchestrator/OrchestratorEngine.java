@@ -498,8 +498,18 @@ public final class OrchestratorEngine {
      */
     public RunOutcome run(String goal, List<String> history, OrchestrationOptions opts,
                           RunRegistrationListener listener) {
+        return run(goal, history, opts, listener, null);
+    }
+
+    /**
+     * Runs {@code goal} with an explicitly supplied operator credential for this run's task inbox
+     * (for example from {@code steam run --operator-token-stdin}). A null {@code operator} keeps the
+     * default: a fresh per-run in-memory credential. The credential is never read from the environment.
+     */
+    public RunOutcome run(String goal, List<String> history, OrchestrationOptions opts,
+                          RunRegistrationListener listener, TaskInboxStore.OperatorCredential operator) {
         // Snapshot once per run and pass explicitly — never store on the engine instance.
-        return runWithRulesSnapshot(goal, history, opts, rulesLoader.load(workspace), listener);
+        return runWithRulesSnapshot(goal, history, opts, rulesLoader.load(workspace), listener, operator);
     }
 
     private RunOutcome runWithRulesSnapshot(
@@ -508,7 +518,7 @@ public final class OrchestratorEngine {
             OrchestrationOptions opts,
             PromptRulesLoader.LoadedRules rules
     ) {
-        return runWithRulesSnapshot(goal, history, opts, rules, null);
+        return runWithRulesSnapshot(goal, history, opts, rules, null, null);
     }
 
     private RunOutcome runWithRulesSnapshot(
@@ -516,7 +526,8 @@ public final class OrchestratorEngine {
             List<String> history,
             OrchestrationOptions opts,
             PromptRulesLoader.LoadedRules rules,
-            RunRegistrationListener listener
+            RunRegistrationListener listener,
+            TaskInboxStore.OperatorCredential explicitOperator
     ) {
         if (!opts.directSingleTask() && isLikelyPureQuestion(goal)) {
             ui.step("triage", "识别为只读探查/提问，直接路由至最擅长的探查 CLI");
@@ -563,7 +574,7 @@ public final class OrchestratorEngine {
             return new RunOutcome("ANSWER", plannerId, reply == null ? "" : reply, List.of(), true);
         }
 
-        String runId = startTaskInbox(taskPlan.tasks());
+        String runId = startTaskInbox(taskPlan.tasks(), explicitOperator);
         try {
             if (runId != null && listener != null) {
                 TaskInboxStore.OperatorCredential operator = runOperators.get(runId);
@@ -598,23 +609,14 @@ public final class OrchestratorEngine {
     }
 
     /**
-     * Operator credential for a new run: the strong {@code STEAM_INBOX_OPERATOR_TOKEN} from this
-     * process environment when set (so other terminals holding it can sign), otherwise a fresh
-     * in-process credential that only this engine holds. The value is never printed.
+     * Starts the run's task inbox with {@code explicitOperator} when the caller supplied one (never
+     * from the environment: a same-UID worker can read the parent's initial environment on some
+     * platforms), otherwise with a fresh per-run in-memory credential that only this engine holds.
      */
-    private TaskInboxStore.OperatorCredential runOperatorCredential() {
-        try {
-            return TaskInboxStore.OperatorCredential.fromEnvironment(System::getenv)
-                    .orElseGet(TaskInboxStore.OperatorCredential::generate);
-        } catch (IllegalArgumentException e) {
-            ui.warn("inbox", e.getMessage() + " Ignoring it; only this process can sign directives for this run.");
-            return TaskInboxStore.OperatorCredential.generate();
-        }
-    }
-
-    private String startTaskInbox(List<TaskNode> tasks) {
+    private String startTaskInbox(List<TaskNode> tasks, TaskInboxStore.OperatorCredential explicitOperator) {
         List<String> taskIds = tasks.stream().map(TaskNode::id).toList();
-        TaskInboxStore.OperatorCredential operator = runOperatorCredential();
+        TaskInboxStore.OperatorCredential operator = explicitOperator != null
+                ? explicitOperator : TaskInboxStore.OperatorCredential.generate();
         for (int attempt = 0; attempt < 8; attempt++) {
             String runId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
             try {

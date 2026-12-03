@@ -240,9 +240,10 @@ steam cooldowns
 steam cooldowns --clear
 
 # During a run, send or withdraw a task directive from another terminal and check ACKs
-# (signing needs the operator token; see "Task inbox and operator token" below)
-steam tell task-1 "Keep the old configuration format compatible"
-steam inbox --withdraw task-1 2
+# (signing needs the operator token piped on stdin; see "Task inbox and operator token" below)
+your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<goal>"
+your-secret-tool read steam-operator-token | steam tell --operator-token-stdin task-1 "Keep the old configuration format compatible"
+your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
 steam inbox
 steam inbox task-1 --run RUN_ID --json
 
@@ -259,26 +260,29 @@ If Cursor CLI reports `Error: Authentication required. Please run 'cursor agent 
 
 `steam tell`, `steam inbox --withdraw <taskId> <seq>` and the REPL's `/tell` and `/withdraw` sign entries into a task inbox and require operator proof. `steam inbox` and `/inbox` are read-only and need no proof.
 
-1. Before starting a run, generate a strong random token and keep it only in your shell environment. Do not put it in the repository, a chat, command-line arguments or logs. These commands do not echo the token or write its value into shell history:
+1. By default (`steam "<goal>"`, `steam run` without `--operator-token-stdin`, and every REPL run), Steam generates a per-run credential that exists only in that process's memory. Only the REPL session that started the run can sign for it with `/tell` and `/withdraw`; other terminals and other REPLs cannot.
+2. To let other terminals sign, pass a token explicitly on stdin when you start the run. The token is 32 to 1024 visible ASCII characters. Generate it from a secure random source straight into a secret store you trust, then pipe it from there. Do not put it in the repository, a chat, command-line arguments, environment variables or logs:
 
    ```sh
-   STEAM_INBOX_OPERATOR_TOKEN="$(openssl rand -hex 32)"
-   export STEAM_INBOX_OPERATOR_TOKEN
-   steam run "<goal>"
+   openssl rand -hex 32 | your-secret-tool store steam-operator-token
+   your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<goal>"
    ```
 
-   Steam stores only a per-run verifier of the token in the owner-only ledger directory and deletes it when the run ends. Without the variable, Steam generates a credential that exists only in that process's memory: only the REPL that started the run can sign for it, and no other terminal can.
-2. To sign from another terminal, provide the same token, either as the same environment variable or on stdin from your secret store. Steam never accepts the token as a command-line argument:
+   `your-secret-tool` stands for your own secret-store command. Steam reads only the first, length-bounded line of stdin and closes stdin before it loads the team or starts any coordinator or worker process. A short, oversized or malformed token is a usage error: Steam exits before orchestrating, and the error never contains the token. Steam stores only a per-run verifier of the token in the owner-only ledger directory and deletes it when the run ends.
+3. To sign from another terminal, pipe the same token on stdin. Steam never accepts the token as a command-line argument:
 
    ```sh
    your-secret-tool read steam-operator-token | steam tell --operator-token-stdin task-1 "Keep the old format"
+   your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
    ```
 
-   `your-secret-tool` stands for your own secret-store command. A missing or mismatched token is rejected.
-3. While a task is still running, withdraw a directive its worker cannot ACK with `steam inbox --withdraw task-1 2`. A withdrawal is a signed ledger record. Repeating it is harmless, sequence numbers are never reused, and ACKed directives cannot be withdrawn. An authorized repeat signs nothing new but regenerates an inbox mirror that an earlier attempt failed to write. If a directive or withdrawal is recorded but its mirror write fails, the error names the persisted sequence; do not resend it. `steam inbox` shows `WITHDRAWN`, withdrawal counts and the `closed` state.
-4. Before integrating a task, Steam checks under the task lock that nothing is pending, durably closes that task's inbox, and only then merges. If the close fails, Steam does not merge and keeps the branch and worktree. Appends and withdrawals after the close are rejected.
+   A missing or mismatched token is rejected.
+4. While a task is still running, withdraw a directive its worker cannot ACK (as above). A withdrawal is a signed ledger record. Repeating it is harmless, sequence numbers are never reused, and ACKed directives cannot be withdrawn. An authorized repeat signs nothing new but regenerates an inbox mirror that an earlier attempt failed to write. If a directive or withdrawal is recorded but its mirror write fails, the error names the persisted sequence; do not resend it. `steam inbox` shows `WITHDRAWN`, withdrawal counts and the `closed` state.
+5. Before integrating a task, Steam checks under the task lock that nothing is pending, durably closes that task's inbox, and only then merges. If the close fails, Steam does not merge and keeps the branch and worktree. Appends and withdrawals after the close are rejected.
 
-Every child process loses the operator token and the worker ACK capability (`STEAM_INBOX_ACK_SECRET`), unconditionally. The ACK capability reaches only the owning task's CODE worker, through that environment variable; the prompt contains only the variable name. Profile `env`, `passEnv` and `STEAM_PASS_ENV` cannot set or keep either variable. Workers record ACKs with the hidden helper `steam ack --inbox <inboxPath> <seq> <summary>`. It reads the owning task's capability from that variable and writes a per-message HMAC proof bound to the run, task, sequence, directive token, timestamp and summary; the capability itself is never written to the ACK file. Hand-written lines, lines that copy a raw capability and lines signed with another task's capability do not count. See [architecture](docs/architecture.md#mid-run-task-inbox).
+**Migration:** the `STEAM_INBOX_OPERATOR_TOKEN` environment variable no longer grants any authority. On Linux and similar platforms, a worker running as the same user may be able to read the parent process's initial environment, so removing the variable from child environments is not enough to protect it. Steam no longer reads it when a run starts, and `steam tell`, `steam inbox --withdraw` and the REPL never sign with it. Remove it from your shell startup files and environment, and switch to `steam run --operator-token-stdin` and the `--operator-token-stdin` pipes above. Steam still treats the name as reserved: it is removed from every child process, and profiles and pass-through rules cannot set it.
+
+A token read from stdin stays in Steam's process memory and never reaches a child process's environment, argv or prompt. Every child process loses the reserved `STEAM_INBOX_OPERATOR_TOKEN` variable and the worker ACK capability (`STEAM_INBOX_ACK_SECRET`), unconditionally. The ACK capability reaches only the owning task's CODE worker, through that environment variable; the prompt contains only the variable name. Profile `env`, `passEnv` and `STEAM_PASS_ENV` cannot set or keep either variable. Workers record ACKs with the hidden helper `steam ack --inbox <inboxPath> <seq> <summary>`. It reads the owning task's capability from that variable and writes a per-message HMAC proof bound to the run, task, sequence, directive token, timestamp and summary; the capability itself is never written to the ACK file. Hand-written lines, lines that copy a raw capability and lines signed with another task's capability do not count. See [architecture](docs/architecture.md#mid-run-task-inbox).
 
 ## Serial merge queue
 

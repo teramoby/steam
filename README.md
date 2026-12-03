@@ -236,9 +236,10 @@ steam rules --json
 steam cooldowns
 steam cooldowns --clear
 
-# 执行期间，在另一终端给任务补充、撤回指令并查看确认状态（签名需要操作员令牌，见下文）
-steam tell task-1 "保留旧配置兼容性"
-steam inbox --withdraw task-1 2
+# 执行期间，在另一终端给任务补充、撤回指令并查看确认状态（签名需要经 stdin 传入操作员令牌，见下文）
+your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<目标>"
+your-secret-tool read steam-operator-token | steam tell --operator-token-stdin task-1 "保留旧配置兼容性"
+your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
 steam inbox
 steam inbox task-1 --run RUN_ID --json
 
@@ -255,26 +256,29 @@ source <(steam completion)
 
 `steam tell`、`steam inbox --withdraw <taskId> <seq>` 以及 REPL 的 `/tell`、`/withdraw` 会签名写入任务收件箱，必须提供操作员凭据；`steam inbox` 与 `/inbox` 只读查看，无需凭据。
 
-1. 启动运行前，在本机生成一个强随机令牌并只放进当前 Shell 的环境变量（不要写进仓库、聊天、命令行参数或日志；下面的命令不会回显令牌，也不会写入 Shell 历史）：
+1. 默认情况下（`steam "<目标>"`、不带 `--operator-token-stdin` 的 `steam run`，以及所有 REPL 运行），Steam 为每次运行生成仅存在于本进程内存中的凭据：只有启动该运行的 REPL 会话能用 `/tell`、`/withdraw` 签名，其他终端和其他 REPL 都无法签名。
+2. 若需要让其他终端签名，请在启动运行时显式经 stdin 传入令牌。令牌为 32 到 1024 个可见 ASCII 字符，建议用安全随机源生成后直接存入你信任的密钥存储，再通过管道读取（不要写进仓库、聊天、命令行参数、环境变量或日志）：
 
    ```sh
-   STEAM_INBOX_OPERATOR_TOKEN="$(openssl rand -hex 32)"
-   export STEAM_INBOX_OPERATOR_TOKEN
-   steam run "<目标>"
+   openssl rand -hex 32 | your-secret-tool store steam-operator-token
+   your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<目标>"
    ```
 
-   Steam 只在仅属主可读的账本目录中保存该令牌的每次运行校验值，并在运行结束时删除。未设置令牌时，Steam 会生成仅存在于本进程内存中的凭据：只有启动该运行的 REPL 能对它签名，其他终端无法签名。
-2. 在另一终端签名时，需要同一个令牌。可以导出同名环境变量，或从密钥存储经 stdin 传入（Steam 不接受命令行参数形式的令牌）：
+   `your-secret-tool` 代表你自己的密钥存储命令。Steam 只读取 stdin 的第一行（有长度上限），读完即关闭 stdin，然后才加载团队并启动 Coordinator / Worker 进程。令牌过短、过长或含非法字符时，Steam 以用法错误退出，不会开始编排，错误信息也不包含令牌。Steam 只在仅属主可读的账本目录中保存该令牌的每次运行校验值，并在运行结束时删除。
+3. 在另一终端签名时，同样经 stdin 传入同一个令牌（Steam 不接受命令行参数形式的令牌）：
 
    ```sh
    your-secret-tool read steam-operator-token | steam tell --operator-token-stdin task-1 "保留旧配置兼容性"
+   your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
    ```
 
-   `your-secret-tool` 代表你自己的密钥存储命令。令牌缺失或不匹配时 Steam 拒绝签名。
-3. Worker 无法 ACK 的指令，可在任务仍在运行时撤回：`steam inbox --withdraw task-1 2`。撤回会写入一条签名记录，可重复执行，不会复用序号；已 ACK 的指令不能撤回。重复撤回不会再次签名，但会重建此前写入失败的收件箱镜像；记录已写入账本而镜像写入失败时，错误信息会给出已持久化的序号，请勿重发。`steam inbox` 会显示 `WITHDRAWN`、撤回数量与 `closed` 状态。
-4. 任务合入前，Steam 在任务锁内确认没有待处理指令，并先持久化关闭该任务收件箱，再执行合并；关闭失败时不合并，并保留分支与 Worktree。关闭后的追加和撤回都会被拒绝。
+   令牌缺失或不匹配时 Steam 拒绝签名。
+4. Worker 无法 ACK 的指令，可在任务仍在运行时撤回（见上例）。撤回会写入一条签名记录，可重复执行，不会复用序号；已 ACK 的指令不能撤回。重复撤回不会再次签名，但会重建此前写入失败的收件箱镜像；记录已写入账本而镜像写入失败时，错误信息会给出已持久化的序号，请勿重发。`steam inbox` 会显示 `WITHDRAWN`、撤回数量与 `closed` 状态。
+5. 任务合入前，Steam 在任务锁内确认没有待处理指令，并先持久化关闭该任务收件箱，再执行合并；关闭失败时不合并，并保留分支与 Worktree。关闭后的追加和撤回都会被拒绝。
 
-令牌与 Worker 的 ACK 凭据（`STEAM_INBOX_ACK_SECRET`，只通过所属任务 CODE Worker 的环境变量传递，提示词中只出现变量名）对任何子进程都会无条件移除，Profile 的 `env`、`passEnv` 与 `STEAM_PASS_ENV` 都不能设置或保留它们。Worker 通过隐藏的辅助命令 `steam ack --inbox <收件箱路径> <序号> <摘要>` 记录 ACK：该命令只从环境变量读取所属任务的 ACK 凭据，并写入绑定运行、任务、序号、指令令牌、时间戳与摘要的逐条 HMAC 证明，凭据本身不会写入 ACK 文件；手写、复制原始凭据或使用其他任务凭据的 ACK 行一律无效。详见 [architecture](docs/architecture.md#mid-run-task-inbox)。
+**迁移说明：** `STEAM_INBOX_OPERATOR_TOKEN` 环境变量不再授予任何权限。在 Linux 等平台上，同一用户运行的 Worker 可能读取父进程的初始环境，仅清理子进程环境并不足以保护它。Steam 启动运行时不再读取它，`steam tell`、`steam inbox --withdraw` 与 REPL 也不会用它签名。请从 Shell 启动文件和环境中移除该变量，改用上面的 `steam run --operator-token-stdin` 与 `--operator-token-stdin` 管道方式。Steam 仍会把该变量名视为保留名，从所有子进程中移除，并拒绝 Profile 或透传规则设置它。
+
+经 stdin 读取的令牌只保存在 Steam 进程内存中，不会进入任何子进程的环境、argv 或提示词。保留变量名 `STEAM_INBOX_OPERATOR_TOKEN` 与 Worker 的 ACK 凭据（`STEAM_INBOX_ACK_SECRET`，只通过所属任务 CODE Worker 的环境变量传递，提示词中只出现变量名）对任何子进程都会无条件移除，Profile 的 `env`、`passEnv` 与 `STEAM_PASS_ENV` 都不能设置或保留它们。Worker 通过隐藏的辅助命令 `steam ack --inbox <收件箱路径> <序号> <摘要>` 记录 ACK：该命令只从环境变量读取所属任务的 ACK 凭据，并写入绑定运行、任务、序号、指令令牌、时间戳与摘要的逐条 HMAC 证明，凭据本身不会写入 ACK 文件；手写、复制原始凭据或使用其他任务凭据的 ACK 行一律无效。详见 [architecture](docs/architecture.md#mid-run-task-inbox)。
 
 ## 串行合并队列
 

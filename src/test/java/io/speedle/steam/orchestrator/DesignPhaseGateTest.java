@@ -933,6 +933,76 @@ class DesignPhaseGateTest {
     }
 
     @Test
+    void designFailoverToOnlyRemainingReviewerSkipsInAutoButHaltsInRequire() throws Exception {
+        Path autoRepo = tempDir.resolve("failover-auto-repo");
+        Files.createDirectories(autoRepo);
+        initRepo(autoRepo);
+        Path autoDesignLog = newLog("failover-auto-design.log");
+        Path autoReviewLog = newLog("failover-auto-review.log");
+        Path autoCodeLog = newLog("failover-auto-code.log");
+
+        AgentSpec autoAlpha = agent("alpha", "vendor-a",
+                writeExecutable(tempDir.resolve("failover-auto-alpha-cli"),
+                        failoverDesignScript("ALPHA", autoDesignLog, autoReviewLog, autoCodeLog, true)),
+                Map.of(TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec autoBeta = agent("beta", "vendor-b",
+                writeExecutable(tempDir.resolve("failover-auto-beta-cli"),
+                        failoverDesignScript("BETA", autoDesignLog, autoReviewLog, autoCodeLog, false)),
+                Map.of(TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine autoEngine = engine(autoRepo, tempDir.resolve("failover-auto-cd.json"), autoAlpha, autoBeta);
+        OrchestratorEngine.RunOutcome autoOutcome =
+                autoEngine.run("Failover design", List.of(), options(DesignGateMode.AUTO, 3, false));
+
+        assertThat(autoOutcome.allSucceeded()).isTrue();
+        assertDesignGateStatus(autoOutcome, DesignGateStatus.SKIPPED_NO_REVIEWER);
+        OrchestratorEngine.TaskExecutionRecord autoRec = autoOutcome.taskRecords().getFirst();
+        assertThat(autoRec.approved()).isTrue();
+        assertThat(autoRec.haltedBeforeCode()).isFalse();
+        assertThat(Files.readString(autoDesignLog, StandardCharsets.UTF_8).trim().lines().toList())
+                .containsExactly("ALPHA_DESIGN", "BETA_DESIGN");
+        // AUTO must not run a self-review after the designer failover.
+        assertThat(Files.readString(autoReviewLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(Files.readString(autoCodeLog, StandardCharsets.UTF_8).trim()).isEqualTo("BETA_CODE");
+        assertThat(autoRepo.resolve("failover.txt")).content(StandardCharsets.UTF_8).isEqualTo("implemented\n");
+
+        // REQUIRE keeps failing closed when DESIGN failover lands on the only remaining reviewer.
+        Path requireRepo = tempDir.resolve("failover-require-repo");
+        Files.createDirectories(requireRepo);
+        initRepo(requireRepo);
+        Path requireDesignLog = newLog("failover-require-design.log");
+        Path requireReviewLog = newLog("failover-require-review.log");
+        Path requireCodeLog = newLog("failover-require-code.log");
+
+        AgentSpec requireAlpha = agent("alpha", "vendor-a",
+                writeExecutable(tempDir.resolve("failover-require-alpha-cli"),
+                        failoverDesignScript("ALPHA", requireDesignLog, requireReviewLog, requireCodeLog, true)),
+                Map.of(TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec requireBeta = agent("beta", "vendor-b",
+                writeExecutable(tempDir.resolve("failover-require-beta-cli"),
+                        failoverDesignScript("BETA", requireDesignLog, requireReviewLog, requireCodeLog, false)),
+                Map.of(TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine requireEngine =
+                engine(requireRepo, tempDir.resolve("failover-require-cd.json"), requireAlpha, requireBeta);
+        OrchestratorEngine.RunOutcome requireOutcome =
+                requireEngine.run("Failover design", List.of(), options(DesignGateMode.REQUIRE, 3));
+
+        assertThat(requireOutcome.allSucceeded()).isFalse();
+        assertDesignGateStatus(requireOutcome, DesignGateStatus.HALTED);
+        OrchestratorEngine.TaskExecutionRecord requireRec = requireOutcome.taskRecords().getFirst();
+        assertThat(requireRec.approved()).isFalse();
+        assertThat(requireRec.haltedBeforeCode()).isTrue();
+        assertThat(requireRec.summary()).contains("独立设计审查者").contains("--skip-design");
+        assertThat(Files.readString(requireDesignLog, StandardCharsets.UTF_8).trim().lines().toList())
+                .containsExactly("ALPHA_DESIGN", "BETA_DESIGN");
+        assertThat(Files.readString(requireReviewLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(Files.readString(requireCodeLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(requireRepo.resolve("failover.txt")).doesNotExist();
+        assertThat(git(requireRepo, "branch", "--list", "steam/*")).isBlank();
+    }
+
+    @Test
     void failedCodeWithUncommittedEditsPreservesWorktreeWhileDesignHaltRemovesBranch() throws Exception {
         Path designRepo = tempDir.resolve("design-halt-cleanup-repo");
         Files.createDirectories(designRepo);
@@ -1145,6 +1215,56 @@ class DesignPhaseGateTest {
         Files.writeString(path, body);
         Files.setPosixFilePermissions(path, EXECUTABLE);
         return path;
+    }
+
+    private Path newLog(String name) throws IOException {
+        Path log = tempDir.resolve(name);
+        Files.writeString(log, "");
+        return log;
+    }
+
+    /**
+     * Script for the DESIGN-failover scenario: the first-ranked designer can be made to fail with
+     * a rate limit so DESIGN fails over to the second agent, which is then the only reviewer left.
+     */
+    private static String failoverDesignScript(
+            String label, Path designLog, Path reviewLog, Path codeLog, boolean designFails) {
+        String log = designLog.toAbsolutePath().toString();
+        String designStep = designFails
+                ? "  printf '" + label + "_DESIGN\\n' >> '" + log + "'\n"
+                        + "  printf '429 Too Many Requests\\n' >&2\n"
+                        + "  exit 1\n"
+                : "  printf '" + label + "_DESIGN\\n' >> '" + log + "'\n"
+                        + "  printf '%s\\n' 'APPROACH: create failover.txt'\n"
+                        + "  exit 0\n";
+        return """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"complex","directResponse":null,"tasks":[{"id":"failover","title":"Failover design","description":"Create failover.txt","acceptance":"failover.txt exists","dependsOn":[],"targetFiles":["failover.txt"],"preferredSpecialty":"architecture","assignedWorker":null,"requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                __DESIGN_STEP__fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '__REVIEW_LABEL__\\n' >> '__REVIEW_LOG__'
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"unexpected self review","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '__CODE_LABEL__\\n' >> '__CODE_LOG__'
+                  printf '%s\\n' 'implemented' > failover.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """
+                .replace("__DESIGN_STEP__", designStep)
+                .replace("__REVIEW_LABEL__", label + "_REVIEW")
+                .replace("__CODE_LABEL__", label + "_CODE")
+                .replace("__REVIEW_LOG__", reviewLog.toAbsolutePath().toString())
+                .replace("__CODE_LOG__", codeLog.toAbsolutePath().toString());
     }
 
     private static String git(Path cwd, String... args) throws Exception {

@@ -36,17 +36,21 @@ public final class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final String PROMPT_TOKEN = "{prompt}";
 
-    /**
-     * Test-only overlay merged into the child {@link ProcessBuilder} environment before
-     * {@link #prepareEnvironment} so isolation scrubbing can be exercised end-to-end without
-     * mutating the JVM process environment (blocked by the module system).
-     */
-    static final ThreadLocal<Map<String, String>> TEST_ENV_OVERLAY = new ThreadLocal<>();
-
     private final AgentRegistry registry;
+    private final Map<String, String> extraBaseEnv;
 
     public CliRunner(AgentRegistry registry) {
+        this(registry, Map.of());
+    }
+
+    /**
+     * Seeds synthetic base environment variables before {@link #prepareEnvironment} scrubbing, so
+     * isolation behavior can be exercised without mutating the JVM process environment.
+     */
+    CliRunner(AgentRegistry registry, Map<String, String> extraBaseEnv) {
         this.registry = registry;
+        this.extraBaseEnv = extraBaseEnv == null || extraBaseEnv.isEmpty()
+                ? Map.of() : Map.copyOf(extraBaseEnv);
     }
 
     public ExecutionResult execute(
@@ -133,9 +137,8 @@ public final class CliRunner {
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
             }
-            Map<String, String> testOverlay = TEST_ENV_OVERLAY.get();
-            if (testOverlay != null && !testOverlay.isEmpty()) {
-                pb.environment().putAll(testOverlay);
+            if (!extraBaseEnv.isEmpty()) {
+                pb.environment().putAll(extraBaseEnv);
             }
             prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
 

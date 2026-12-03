@@ -132,19 +132,13 @@ class WorkerIsolationArgvTest {
                 new CooldownStore(tempDir.resolve("design-env-cd.json")),
                 BuiltInAgents.defaults(),
                 List.of(binDir));
-        CliRunner designRunner = new CliRunner(designRegistry);
-        AgentSpec claude = designRegistry.findSpec("claude").orElseThrow();
-
-        CliRunner.TEST_ENV_OVERLAY.set(java.util.Map.of(
+        CliRunner designRunner = new CliRunner(designRegistry, java.util.Map.of(
                 "GH_TOKEN", "synthetic-not-a-secret",
                 "AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret"));
-        ExecutionResult r;
-        try {
-            r = designRunner.executeConfigured(claude, TaskPhase.DESIGN, "do the task", workDir, false,
-                    ModelOptions.EMPTY, TIMEOUT, null);
-        } finally {
-            CliRunner.TEST_ENV_OVERLAY.remove();
-        }
+        AgentSpec claude = designRegistry.findSpec("claude").orElseThrow();
+
+        ExecutionResult r = designRunner.executeConfigured(claude, TaskPhase.DESIGN, "do the task", workDir, false,
+                ModelOptions.EMPTY, TIMEOUT, null);
 
         assertThat(r.isSuccess()).as("stderr=%s", r.stderr()).isTrue();
         List<String> argv = args(r.stdout());

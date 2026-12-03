@@ -19,10 +19,14 @@ import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
 import io.speedle.steam.util.JsonExtractor;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -939,7 +943,12 @@ public final class OrchestratorEngine {
                 DesignGateOutcome designOutcome = runDesignApprovalLoop(
                         node, execDir, assignedPrefer, opts, rules, runId);
                 combinedTrail.addAll(designOutcome.trail());
-                if (!designOutcome.approved()) {
+                if (designOutcome.skippedNoReviewer()) {
+                    // AUTO only: DESIGN failover picked an author whose only reviewer would be
+                    // itself (or every other reviewer is cooling down). Continue to CODE like
+                    // the pre-check skip instead of dead-ending; REQUIRE stays HALTED below.
+                    designGateStatus = DesignGateStatus.SKIPPED_NO_REVIEWER;
+                } else if (!designOutcome.approved()) {
                     return new TaskExecutionRecord(
                             node.id(), node.title(),
                             designOutcome.authorAgentId(),
@@ -947,11 +956,12 @@ public final class OrchestratorEngine {
                             false, false, designOutcome.rounds(), combinedTrail,
                             designOutcome.summary(), true, DesignGateStatus.HALTED
                     );
+                } else {
+                    approvedDesign = designOutcome.designDocument();
+                    designGateStatus = DesignGateStatus.APPROVED;
+                    lastAuthor = designOutcome.authorAgentId();
+                    lastAuthorVendor = designOutcome.authorVendor();
                 }
-                approvedDesign = designOutcome.designDocument();
-                designGateStatus = DesignGateStatus.APPROVED;
-                lastAuthor = designOutcome.authorAgentId();
-                lastAuthorVendor = designOutcome.authorVendor();
             }
         }
 
@@ -1088,6 +1098,19 @@ public final class OrchestratorEngine {
 
     /**
      * True when {@link #reviewCriteriaFor} ranks at least one healthy REVIEW candidate whose id
+     * differs from {@code authorId} (independent reviewer).
+     */
+    private boolean hasIndependentReviewer(StrengthRouter.RoutingCriteria reviewCriteria, String authorId) {
+        for (StrengthRouter.ScoredAgent candidate : router.rankCandidates(reviewCriteria)) {
+            if (authorId == null || authorId.isBlank() || !authorId.equalsIgnoreCase(candidate.spec().id())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True when {@link #reviewCriteriaFor} ranks at least one healthy REVIEW candidate whose id
      * differs from {@code designer} (independent design reviewer).
      */
     private boolean hasIndependentDesignReviewer(String hint, OrchestrationOptions opts, AgentSpec designer) {
@@ -1096,12 +1119,7 @@ public final class OrchestratorEngine {
         }
         StrengthRouter.RoutingCriteria reviewCriteria =
                 reviewCriteriaFor(hint, opts, designer.id(), designer.vendor());
-        for (StrengthRouter.ScoredAgent candidate : router.rankCandidates(reviewCriteria)) {
-            if (!designer.id().equalsIgnoreCase(candidate.spec().id())) {
-                return true;
-            }
-        }
-        return false;
+        return hasIndependentReviewer(reviewCriteria, designer.id());
     }
 
     private record DesignGateOutcome(
@@ -1112,7 +1130,8 @@ public final class OrchestratorEngine {
             String authorAgentId,
             String authorVendor,
             String reviewerAgentId,
-            int rounds
+            int rounds,
+            boolean skippedNoReviewer
     ) {}
 
     private DesignGateOutcome runDesignApprovalLoop(
@@ -1123,6 +1142,9 @@ public final class OrchestratorEngine {
             PromptRulesLoader.LoadedRules rules,
             String runId
     ) {
+        DesignGateMode mode = opts == null || opts.designGateMode() == null
+                ? DesignGateMode.AUTO
+                : opts.designGateMode();
         int maxRounds = Math.max(1, opts.maxDesignRounds());
         List<String> designFeedback = new ArrayList<>();
         List<String> trail = new ArrayList<>();
@@ -1149,7 +1171,7 @@ public final class OrchestratorEngine {
                 String message = "设计阶段执行失败 (" + designRes.failureKind() + ")，未进入编码";
                 ui.warn(ConsoleUi.formatAgentPhase(lastAuthor.isBlank() ? "design" : lastAuthor, TaskPhase.DESIGN),
                         "任务 [" + node.id() + "] " + message);
-                return new DesignGateOutcome(false, "", message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                return new DesignGateOutcome(false, "", message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round, false);
             }
 
             lastDesign = designRes.stdout() == null ? "" : designRes.stdout().strip();
@@ -1157,7 +1179,7 @@ public final class OrchestratorEngine {
                 String message = "设计输出为空，未进入编码";
                 ui.warn(ConsoleUi.formatAgentPhase(lastAuthor.isBlank() ? "design" : lastAuthor, TaskPhase.DESIGN),
                         "任务 [" + node.id() + "] " + message);
-                return new DesignGateOutcome(false, "", message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                return new DesignGateOutcome(false, "", message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round, false);
             }
             try {
                 persistDesignProposal(runId, node.id(), lastDesign);
@@ -1166,9 +1188,23 @@ public final class OrchestratorEngine {
                         + e.getMessage());
             }
 
+            StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
+            if (!hasIndependentReviewer(reviewCriteria, lastAuthor)) {
+                // DESIGN failover may land on an author whose only remaining REVIEW candidate is
+                // itself. The pre-check cannot predict that, so AUTO skips the gate and continues
+                // to CODE; REQUIRE still fails closed without invoking a self-review.
+                String message = "设计者 [" + (lastAuthor.isBlank() ? "unknown" : lastAuthor)
+                        + "] 没有可用的独立设计审查者"
+                        + (mode == DesignGateMode.AUTO
+                                ? "，已跳过设计门控并继续 CODE"
+                                : "，--require-design 要求独立审查，未进入编码"
+                                        + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）");
+                ui.warn("review", "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, lastDesign, message, trail,
+                        lastAuthor, lastAuthorVendor, "", round, mode == DesignGateMode.AUTO);
+            }
             String designReviewPrompt = buildDesignReviewPrompt(
                     node.title() + "\n" + node.description(), node.acceptance(), lastDesign, rules);
-            StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
             ExecutionResult revRes = failover.executeWithFailover(
                     reviewCriteria, designReviewPrompt, execDir, false, opts.stepTimeout(), opts.coordinatorOptions());
             trail.addAll(revRes.failoverTrail());
@@ -1178,13 +1214,17 @@ public final class OrchestratorEngine {
                 String message = "设计审查进程失败 (" + revRes.failureKind() + ")，未进入编码";
                 ui.warn(ConsoleUi.formatAgentPhase(lastReviewer.isBlank() ? "review" : lastReviewer, TaskPhase.REVIEW),
                         "任务 [" + node.id() + "] " + message);
-                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round, false);
             }
             if (lastReviewer.isBlank() || lastReviewer.equalsIgnoreCase(lastAuthor)) {
-                String message = "设计审查者与设计作者相同，不属于独立审查，未进入编码"
-                        + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）";
+                boolean autoSkip = mode == DesignGateMode.AUTO;
+                String message = autoSkip
+                        ? "设计审查者与设计作者相同，无可用的独立审查者，已跳过设计门控并继续 CODE"
+                        : "设计审查者与设计作者相同，不属于独立审查，未进入编码"
+                                + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）";
                 ui.warn("review", "任务 [" + node.id() + "] " + message);
-                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                return new DesignGateOutcome(false, lastDesign, message, trail,
+                        lastAuthor, lastAuthorVendor, lastReviewer, round, autoSkip);
             }
 
             ReviewVerdict verdict;
@@ -1194,7 +1234,7 @@ public final class OrchestratorEngine {
                 String message = "设计审查输出无效: " + e.getMessage() + "，未进入编码";
                 ui.warn(ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW),
                         "任务 [" + node.id() + "] " + message);
-                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round, false);
             }
 
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
@@ -1204,7 +1244,7 @@ public final class OrchestratorEngine {
                 return new DesignGateOutcome(
                         true, lastDesign,
                         verdict.summary().isBlank() ? "设计审查通过" : verdict.summary(),
-                        trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                        trail, lastAuthor, lastAuthorVendor, lastReviewer, round, false);
             }
 
             ui.warn(reviewBadge, "第 " + round + " 轮设计审查要求修订: " + verdict.summary());
@@ -1217,13 +1257,15 @@ public final class OrchestratorEngine {
 
         String exhausted = "达到最大设计修订轮次 (" + maxRounds + ")，未进入编码";
         ui.warn("design", "任务 [" + node.id() + "] " + exhausted);
-        return new DesignGateOutcome(false, lastDesign, exhausted, trail, lastAuthor, lastAuthorVendor, lastReviewer, maxRounds);
+        return new DesignGateOutcome(false, lastDesign, exhausted, trail, lastAuthor, lastAuthorVendor, lastReviewer, maxRounds, false);
     }
 
     /**
      * Persists a design proposal under {@code <workspace>/.steam/runs/<runId>/<task>.design.md}.
-     * Rejects symlinked {@code .steam} / {@code runs} / run-dir / target file paths and requires the
-     * resolved run directory to stay inside the real workspace.
+     * Rejects symlinked {@code .steam} / {@code runs} / run-dir paths, requires the resolved run
+     * directory to stay inside the real workspace, and opens the target file with
+     * {@link LinkOption#NOFOLLOW_LINKS} so a symlink swapped in after the check cannot redirect
+     * the write.
      */
     void persistDesignProposal(String runId, String taskId, String designText) throws IOException {
         String safeRunId = sanitizePathSegment(runId, "run");
@@ -1247,13 +1289,21 @@ public final class OrchestratorEngine {
             throw new IOException("拒绝写入工作区外的设计产物目录: " + realRunDir);
         }
 
-        Path designFile = runDir.resolve(safeTaskId + ".design.md").normalize();
-        if (!designFile.startsWith(runDir)) {
-            throw new IOException("拒绝写入任务设计文件路径: " + designFile);
+        Path designFile = realRunDir.resolve(safeTaskId + ".design.md");
+        byte[] bytes = (designText == null ? "" : designText).getBytes(StandardCharsets.UTF_8);
+        // NOFOLLOW_LINKS makes the open itself fail when the target is a symlink, closing the
+        // check-then-write race between an attacker replacing the file and this write.
+        Set<OpenOption> options = Set.of(
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS);
+        try (SeekableByteChannel channel = Files.newByteChannel(designFile, options)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
+            }
         }
-        rejectIfSymbolicLink(designFile, "design file");
-        Files.writeString(designFile, designText == null ? "" : designText, StandardCharsets.UTF_8);
-        rejectIfSymbolicLink(designFile, "design file");
     }
 
     private static void ensureWritableRealDirectory(Path dir, String label) throws IOException {

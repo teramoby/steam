@@ -118,7 +118,7 @@ Worker（`CODE` 与只读 `DESIGN` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、
 6. **Git Worktree 隔离 + Coordinator 审查**
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
 7. **结构化 Worker 退出协议 + 卡死环路升级**
-   - Worker 必须以 stdout 最后一行 `STEAM_STATUS: READY: …` / `STEAM_STATUS: QUESTION: …` / `STEAM_STATUS: BLOCKED: …` / `STEAM_STATUS: FAILED: …` 结束（以最后一个标记为准）。`CODE` 的写权限限定在任务 Worktree 内，因此 Steam 不会要求 Worker 把状态文件写到其他位置。`QUESTION` 由 Coordinator 在临时 scratch 目录只读澄清后同 Worktree 续跑（每任务最多 2 轮），多行回答最多保留 8,000 个字符原样交给 Worker，空白回答会停止任务；`BLOCKED`/`FAILED` 或重复相同审查意见时，仅在 Coordinator 返回非空引导时做一次诊断重试，若仍重复或引导为空则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。`steam race` 只会提交、评审或采纳 `READY` 的参赛方案。无状态头且 exit 0 的旧 Worker 仍视为 `READY`。
+   - Worker 必须以 stdout 最后一行 `STEAM_STATUS: READY: …` / `STEAM_STATUS: QUESTION: …` / `STEAM_STATUS: BLOCKED: …` / `STEAM_STATUS: FAILED: …` 结束（以最后一个标记为准）。`CODE` 的写权限限定在任务 Worktree 内，因此 Steam 不会要求 Worker 把状态文件写到其他位置。`QUESTION` 由 Coordinator 在临时 scratch 目录只读澄清后同 Worktree 续跑（每任务最多 2 轮），多行回答最多保留 8,000 个字符原样交给 Worker，空白回答会停止任务；`BLOCKED`/`FAILED` 或重复相同审查意见时，仅在 Coordinator 返回非空引导时做一次诊断重试，若仍重复或引导为空则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。`steam race` 只会提交、评审或采纳 `READY` 的参赛方案。格式错误的显式 `STEAM_STATUS` 标记即便退出码为 `0` 也会判定为 `FAILED`。不含 `STEAM_STATUS` 标记且首行没有裸状态的传统零退出码输出仍会判定为 `READY`。
 8. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
 9. **统一的 stderr 徽章（`agent:phase`）**

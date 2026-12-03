@@ -35,6 +35,7 @@ public final class PatrolInspector {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Duration GIT_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration GH_TIMEOUT = Duration.ofSeconds(10);
+    private static final int MAX_GITHUB_PRS = 100;
     private static final int OUTPUT_LIMIT = 2 * 1024 * 1024;
     private static final Set<String> FAILED_CHECKS =
             Set.of("FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE");
@@ -187,9 +188,17 @@ public final class PatrolInspector {
     private void inspectGithub(Path repo, List<PatrolFinding> findings) throws InterruptedException {
         try {
             JsonNode prs = JSON.readTree(command.run(repo, GH_TIMEOUT, List.of("gh", "pr", "list", "--state", "open",
+                    "--limit", String.valueOf(MAX_GITHUB_PRS + 1),
                     "--json", "number,title,headRefName,mergeable,isDraft,statusCheckRollup")));
             if (prs == null || !prs.isArray()) throw new IOException("Unexpected GitHub response");
-            for (JsonNode pr : prs) {
+            if (prs.size() > MAX_GITHUB_PRS) {
+                add(findings, WARN, "github", "Open PR coverage",
+                        "GitHub PR inspection was truncated at " + MAX_GITHUB_PRS
+                                + " open PRs. Additional open PRs were not checked.",
+                        "Use gh pr list --state open with a larger --limit to inspect remaining PRs");
+            }
+            for (int i = 0; i < Math.min(prs.size(), MAX_GITHUB_PRS); i++) {
+                JsonNode pr = prs.get(i);
                 String subject = "#" + pr.path("number").asText() + " " + pr.path("title").asText();
                 if (pr.path("mergeable").asText().equals("CONFLICTING")) {
                     add(findings, pr.path("isDraft").asBoolean() ? WARN : CRITICAL, "github", subject,

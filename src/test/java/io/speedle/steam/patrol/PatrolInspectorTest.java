@@ -164,7 +164,32 @@ class PatrolInspectorTest {
         assertThat(inspector.inspect(true).findings()).extracting(PatrolFinding::message)
                 .containsExactly("Merge conflicts", "Failing checks");
         assertThat(commands).containsExactly(List.of("gh", "pr", "list", "--state", "open",
+                "--limit", "101",
                 "--json", "number,title,headRefName,mergeable,isDraft,statusCheckRollup"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {100, 101})
+    void warnsWhenOpenPrsExceedInspectionLimit(int count) throws Exception {
+        var prs = new ObjectMapper().createArrayNode();
+        for (int number = 1; number <= count; number++) {
+            prs.addObject().put("number", number).put("title", "PR " + number)
+                    .put("mergeable", "MERGEABLE").put("isDraft", false).putArray("statusCheckRollup");
+        }
+        var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK, (cwd, timeout, argv) -> {
+            if (argv.getFirst().equals("git")) return argv.get(2).equals("rev-parse") ? repo.toString() : "";
+            return prs.toString();
+        });
+
+        var findings = inspector.inspect(true).findings();
+        if (count == 100) {
+            assertThat(findings).isEmpty();
+        } else {
+            assertThat(findings).containsExactly(new PatrolFinding(PatrolFinding.Severity.WARN,
+                    "github", "Open PR coverage",
+                    "GitHub PR inspection was truncated at 100 open PRs. Additional open PRs were not checked.",
+                    "Use gh pr list --state open with a larger --limit to inspect remaining PRs"));
+        }
     }
 
     @Test

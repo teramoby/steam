@@ -184,11 +184,9 @@ public class CliRunner {
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
             String rawOut = stripAnsi(awaitReader(stdoutReader, 15));
             String rawErr = stripAnsi(awaitReader(stderrReader, 15));
-            // Preserve an already-completed exit-0 result if interrupt only arrived during pipe drain
-            // (e.g. a grandchild still holds stdout). Keep the interrupt flag so the caller stops
-            // before starting any subsequent step; still CANCELLED when wait/execution was interrupted
-            // before normal exit-0 completion.
-            if ((!finished || process.exitValue() != 0) && Thread.currentThread().isInterrupted()) {
+            // Preserve the result of an exited process so failover can record a provider cooldown
+            // before honoring an interrupt that arrived during pipe drain.
+            if (!finished && Thread.currentThread().isInterrupted()) {
                 return cancelled(spec, phase, startNanos, "Interrupted");
             }
             if (outcome == WaitOutcome.STALLED) {

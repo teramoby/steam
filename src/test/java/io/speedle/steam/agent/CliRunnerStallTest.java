@@ -10,14 +10,17 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class CliRunnerStallTest {
@@ -86,59 +89,64 @@ class CliRunnerStallTest {
         awaitProcessGone(pid);
     }
 
-    @Test
-    void exitZeroResultIsPreservedWhenInterruptedDuringPipeDrain() throws Exception {
-        // Shell exits 0 after writing output, but a background child keeps stdout open so
-        // awaitReader blocks in the teardown window where a late interrupt can arrive.
+    @ParameterizedTest
+    @CsvSource({"0, NONE", "1, RATE_LIMITED"})
+    void exitedProcessKeepsItsResultWhenInterruptedDuringPipeDrain(int exitCode, FailureKind kind) throws Exception {
         var agent = new AgentSpec("shell", "Shell", "local", "/bin/sh",
                 List.of("-c", """
+                        exit_code=%d
+                        if [ "$exit_code" -ne 0 ]; then
+                            echo 'rate limit exceeded' >&2
+                        fi
+                        exec 2>&-
                         echo done
-                        echo $$ > "$PWD/exit0.pid"
-                        touch "$PWD/exit0.marker"
-                        sleep 30 &
-                        echo $! > "$PWD/exit0.child.pid"
-                        exit 0
-                        """),
+                        exit "$exit_code"
+                        """.formatted(exitCode)),
                 List.of(), List.of(), null, null, Map.of(), List.of(), true);
-        var registry = new AgentRegistry(new CooldownStore(workspace.resolve("cooldowns-exit0.json")),
+        var registry = new AgentRegistry(new CooldownStore(workspace.resolve("cooldowns.json")),
                 List.of(agent), List.of());
         var result = new AtomicReference<ExecutionResult>();
         var interruptedAfterReturn = new AtomicBoolean();
+        // Hold the stdout reader in teardown while stderr closes with the provider diagnostic.
+        var releaseStdout = new CountDownLatch(1);
         Thread thread = Thread.ofVirtual().start(() -> {
             result.set(new CliRunner(registry).execute(agent, TaskPhase.EXPLORE, null, workspace,
-                    false, null, Duration.ofSeconds(30), null, null));
+                    false, null, Duration.ofSeconds(30), null, line -> {
+                        try {
+                            releaseStdout.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }));
             interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
         });
 
-        awaitMarker(workspace.resolve("exit0.marker"));
-        long pid = awaitPid(workspace.resolve("exit0.pid"));
-        awaitProcessGone(pid);
-        // Shell has exited 0; interrupt during the bounded pipe-drain join (child holds stdout).
-        thread.interrupt();
-        thread.join(Duration.ofSeconds(10));
+        try {
+            awaitPipeDrain(thread);
+            thread.interrupt();
+            thread.join(Duration.ofSeconds(10));
+        } finally {
+            releaseStdout.countDown();
+        }
 
         assertThat(thread.isAlive()).isFalse();
         ExecutionResult completed = result.get();
-        // Pipe drain may return empty buffers when interrupted mid-join; the important contract is
-        // that an already-completed exit-0 process is not rewritten as CANCELLED.
-        assertThat(completed.exitCode()).isZero();
-        assertThat(completed.failureKind()).isNotEqualTo(FailureKind.CANCELLED);
-        assertThat(completed.isSuccess()).isTrue();
+        assertThat(completed.exitCode()).isEqualTo(exitCode);
+        assertThat(completed.failureKind()).isEqualTo(kind);
+        assertThat(completed.suggestedCooldownSec()).isEqualTo(kind.defaultCooldownSeconds());
         assertThat(interruptedAfterReturn).isTrue();
-        long childPid = awaitPid(workspace.resolve("exit0.child.pid"));
-        ProcessHandle.of(childPid).ifPresent(ProcessHandle::destroyForcibly);
-        awaitProcessGone(childPid);
     }
 
-    private static void awaitMarker(Path marker) throws Exception {
+    private static void awaitPipeDrain(Thread thread) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (System.nanoTime() < deadline) {
-            if (Files.exists(marker)) {
+        while (thread.isAlive() && System.nanoTime() < deadline) {
+            if (Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+                    frame.getClassName().equals(CliRunner.class.getName()) && frame.getMethodName().equals("awaitReader"))) {
                 return;
             }
             Thread.sleep(20);
         }
-        throw new AssertionError("marker was not created: " + marker);
+        throw new AssertionError("CLI runner did not enter pipe drain");
     }
 
     private static long awaitPid(Path pidFile) throws Exception {

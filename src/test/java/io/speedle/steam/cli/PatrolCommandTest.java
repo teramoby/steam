@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.TeamConfigStore.EffectiveTeam;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.model.TeamConfig;
 import io.speedle.steam.patrol.PatrolFinding;
 import io.speedle.steam.patrol.PatrolReport;
 import java.io.PrintWriter;
@@ -135,11 +137,12 @@ class PatrolCommandTest {
     void workerStallFlagIsOptInAndReachesEngineOptions() {
         var root = new CommandLine(new SteamCommand());
         var registry = new AgentRegistry(store(), List.of(), List.of());
+        var team = new EffectiveTeam(TeamConfig.autoDefaults(), registry);
         var run = (SteamCommand.RunSubcommand) root.getSubcommands().get("run").getCommand();
         run.common.cwd = workspace;
-        assertThat(run.common.toEngineOptions(registry, 2, true).stallTimeout()).isNull();
+        assertThat(run.common.toEngineOptions(team, 2, true).stallTimeout()).isNull();
         root.parseArgs("run", "--stall-timeout", "17", "goal");
-        assertThat(run.common.toEngineOptions(registry, 2, true).stallTimeout()).isEqualTo(Duration.ofSeconds(17));
+        assertThat(run.common.toEngineOptions(team, 2, true).stallTimeout()).isEqualTo(Duration.ofSeconds(17));
     }
 
     private CooldownStore store() {

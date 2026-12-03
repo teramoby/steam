@@ -108,7 +108,7 @@ Then `steam team --set-coordinator claude-a --set-backups claude-b` (or list bot
 
 ## Isolation
 
-Worker invocations (`CODE` phase with write access) run with a reduced environment and a deny list. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), the read-only Worker `DESIGN` phase, version checks and `--probe` keep the previous environment and receive no deny arguments, so `git diff`, `git log` and `gh pr view` keep working.
+Worker invocations (`CODE` with write access, and the read-only `DESIGN` phase) run with a reduced environment and a deny list. `DESIGN` still uses `readOnlyArgs` (no file edits) while scrubbing host credentials and applying deny/guardrails so a design worker cannot read `$GH_TOKEN` / `$AWS_*` into `.design.md`. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), version checks and `--probe` keep the previous environment and receive no deny arguments, so `git diff`, `git log` and `gh pr view` keep working.
 
 **Environment.** A worker does not inherit common host credentials (with two opt-in exceptions: `claude` keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy): `GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `ARK_API_KEY`, `SSH_AUTH_SOCK`, `AWS_*`, `AZURE_*`, `GCP_*`, `CF_*`, `CLOUDFLARE_*` and any name containing a `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` or `CREDENTIAL` word. `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, `JAVA_HOME`, `XDG_*` and other toolchain variables are kept. `DEEPSEEK_API_KEY` is removed for every child process and cannot be re-enabled.
 

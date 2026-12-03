@@ -1601,10 +1601,27 @@ public final class OrchestratorEngine {
         if (design == null) {
             return "";
         }
-        if (design.length() <= MAX_DESIGN_INJECTION_CHARS) {
-            return design;
+        String text = neutralizeApprovedDesignFenceMarkers(design);
+        if (text.length() <= MAX_DESIGN_INJECTION_CHARS) {
+            return text;
         }
-        return design.substring(0, MAX_DESIGN_INJECTION_CHARS) + "\n...[truncated]\n";
+        return text.substring(0, MAX_DESIGN_INJECTION_CHARS) + "\n...[truncated]\n";
+    }
+
+    /**
+     * Neutralizes approved-design fence markers so a design body cannot spoof an early end
+     * of the injected block (same pattern as {@link PromptRulesLoader}).
+     */
+    static String neutralizeApprovedDesignFenceMarkers(String text) {
+        if (text == null || text.isEmpty()) {
+            return text == null ? "" : text;
+        }
+        if (!text.contains("BEGIN APPROVED DESIGN") && !text.contains("END APPROVED DESIGN")) {
+            return text;
+        }
+        return text
+                .replace(BEGIN_APPROVED_DESIGN, "= = = = = BEGIN APPROVED DESIGN = = = = =")
+                .replace(END_APPROVED_DESIGN, "= = = = = END APPROVED DESIGN = = = = =");
     }
 
     /**

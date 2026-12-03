@@ -90,9 +90,14 @@ public final class IsolationPolicy {
         return List.copyOf(out);
     }
 
-    /** Whether worker-mode isolation applies to this invocation. */
+    /**
+     * Whether worker-mode isolation applies to this invocation.
+     * Covers writeable {@code CODE} and read-only {@code DESIGN} so design proposals
+     * cannot inherit host credentials into {@code .design.md}.
+     */
     public static boolean isWorker(io.speedle.steam.model.TaskPhase phase, boolean allowWrite) {
-        return allowWrite && phase == io.speedle.steam.model.TaskPhase.CODE;
+        return (allowWrite && phase == io.speedle.steam.model.TaskPhase.CODE)
+                || phase == io.speedle.steam.model.TaskPhase.DESIGN;
     }
 
     /** Baseline plus the spec's own entries; an explicit empty list disables the rules. */

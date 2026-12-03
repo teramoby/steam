@@ -98,13 +98,39 @@ class WorkerIsolationArgvTest {
     void coordinatorAndReadOnlyInvocationsKeepTodaysArgv() {
         for (String id : List.of("claude", "agy", "gemini", "codex", "kiro", "cursor", "dsh")) {
             AgentSpec spec = spec(id);
-            for (TaskPhase phase : List.of(TaskPhase.PLAN, TaskPhase.DESIGN, TaskPhase.REVIEW, TaskPhase.EXPLORE, TaskPhase.JUDGE)) {
+            for (TaskPhase phase : List.of(TaskPhase.PLAN, TaskPhase.REVIEW, TaskPhase.EXPLORE, TaskPhase.JUDGE)) {
                 ExecutionResult r = run(spec, phase, false);
                 assertThat(args(r.stdout())).as(id).noneMatch(a -> a.startsWith("--disallowedTools")
                         || a.equals("--settings") || a.equals("--policy"));
                 assertThat(r.stdout()).as(id).doesNotContain("STEAM WORKER GUARDRAILS");
             }
         }
+    }
+
+    @Test
+    void designPhaseScrubsCredentialsAndUsesReadOnlyArgs() {
+        assertThat(IsolationPolicy.isWorker(TaskPhase.DESIGN, false)).isTrue();
+        assertThat(IsolationPolicy.isWorker(TaskPhase.CODE, false)).isFalse();
+        assertThat(IsolationPolicy.isWorker(TaskPhase.PLAN, false)).isFalse();
+
+        AgentSpec claude = spec("claude");
+        ExecutionResult r = run(claude, TaskPhase.DESIGN, false);
+        List<String> argv = args(r.stdout());
+        // DESIGN must stay on readOnlyArgs (plan mode), never writeArgs.
+        assertThat(argv).contains("--permission-mode", "plan");
+        assertThat(argv).doesNotContain("--allowedTools");
+        assertThat(argv.stream().filter(a -> a.startsWith("--disallowedTools=")).count()).isEqualTo(1);
+        assertThat(r.stdout()).contains("STEAM WORKER GUARDRAILS");
+
+        java.util.Map<String, String> env = new java.util.HashMap<>();
+        env.put("GH_TOKEN", "synthetic-not-a-secret");
+        env.put("AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret");
+        env.put("PATH", "/usr/bin");
+        env.put("HOME", "/tmp");
+        AgentSpec workerSpec = IsolationPolicy.isWorker(TaskPhase.DESIGN, false) ? claude : null;
+        CliRunner.prepareEnvironment(env, workerSpec);
+        assertThat(env).doesNotContainKeys("GH_TOKEN", "AWS_SECRET_ACCESS_KEY");
+        assertThat(env.get("PATH")).isNotBlank();
     }
 
     @Test

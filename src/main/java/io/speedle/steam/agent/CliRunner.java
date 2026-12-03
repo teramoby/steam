@@ -80,7 +80,11 @@ public final class CliRunner {
         ProviderArguments selection = ProviderArguments.forOptions(spec, options);
         List<String> template = ProviderArguments.forTemplate(spec,
                 allowWrite ? spec.writeArgs() : spec.readOnlyArgs(), options);
-        int dshInsertAt = selection.dshConfig().isEmpty() ? 0 : 1 + DshOverlay.insertionPoint(template);
+        String home = System.getProperty("user.home");
+        List<String> extraArgs = expandExtraArgs(spec, home);
+        int dshPoint = selection.dshConfig().isEmpty() ? 0 : DshOverlay.insertionPoint(template);
+        int dshInsertAt = selection.dshConfig().isEmpty() ? 0
+                : 1 + dshPoint + (dshPoint > firstOptionIndex(template) ? extraArgs.size() : 0);
         Optional<Path> resolved = registry.resolveExecutable(spec);
         if (resolved.isEmpty()) {
             return new ExecutionResult(
@@ -97,7 +101,6 @@ public final class CliRunner {
         if (worker && prompt != null) {
             effectivePrompt = IsolationPolicy.guardrailPreamble(spec, inbox) + prompt;
         }
-        String home = System.getProperty("user.home");
         String xdg = System.getenv("XDG_CONFIG_HOME");
         List<String> nativeDeny = worker ? nativeDenyArguments(spec, home, xdg) : List.of();
         boolean geminiPolicy = worker && "gemini".equals(IsolationPolicy.key(spec));
@@ -106,9 +109,10 @@ public final class CliRunner {
                 home, xdg) : null;
 
         boolean usesPromptArg = template.contains(PROMPT_TOKEN);
-        List<String> cmd = buildCommand(resolved.get(), template, selection.tokens(), nativeDeny,
+        List<String> cmd = buildCommand(resolved.get(), template, extraArgs, selection.tokens(), nativeDeny,
                 effectivePrompt);
-        int denyInsertAt = 1 + firstOptionIndex(template) + selection.tokens().size() + nativeDeny.size();
+        int denyInsertAt = 1 + firstOptionIndex(template) + extraArgs.size() + selection.tokens().size()
+                + nativeDeny.size();
         final String stdinPrompt = effectivePrompt;
 
         long startNanos = System.nanoTime();
@@ -132,7 +136,7 @@ public final class CliRunner {
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
             }
-            prepareEnvironment(pb.environment(), worker ? spec : null);
+            prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
 
             process = pb.start();
             final Process procRef = process;
@@ -259,15 +263,24 @@ public final class CliRunner {
         }
     }
 
-    /** Assembles argv: executable, optional subcommand, provider tokens, deny tokens, template. */
     static List<String> buildCommand(Path executable, List<String> template, List<String> providerTokens,
                                      List<String> denyTokens, String prompt) {
+        return buildCommand(executable, template, List.of(), providerTokens, denyTokens, prompt);
+    }
+
+    /**
+     * Assembles argv: executable, optional subcommand, profile extra args, provider tokens, deny
+     * tokens, template.
+     */
+    static List<String> buildCommand(Path executable, List<String> template, List<String> extraArgs,
+                                     List<String> providerTokens, List<String> denyTokens, String prompt) {
         List<String> cmd = new ArrayList<>();
         cmd.add(executable.toString());
         int firstOption = firstOptionIndex(template);
         if (firstOption == 1) {
             cmd.add(template.getFirst()); // e.g. codex exec or kiro chat
         }
+        cmd.addAll(extraArgs);
         cmd.addAll(providerTokens);
         cmd.addAll(denyTokens);
         for (String arg : template.subList(firstOption, template.size())) {
@@ -304,8 +317,43 @@ public final class CliRunner {
         prepareEnvironment(env, null);
     }
 
-    /** {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent. */
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec) {
+        prepareEnvironment(env, workerSpec, null, System.getProperty("user.home"));
+    }
+
+    private static final List<String> CLAUDE_PARENT_AUTH_MARKERS = List.of(
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID");
+
+    /** Expands a leading {@code ~/} (or a bare {@code ~}) to {@code home}; other text is unchanged. */
+    static String expandHome(String value, String home) {
+        if (value == null || home == null || home.isBlank()) {
+            return value;
+        }
+        if (value.equals("~")) {
+            return home;
+        }
+        if (value.startsWith("~/")) {
+            return (home.endsWith("/") ? home.substring(0, home.length() - 1) : home) + value.substring(1);
+        }
+        return value;
+    }
+
+    static List<String> expandExtraArgs(AgentSpec spec, String home) {
+        List<String> out = new ArrayList<>();
+        for (String arg : spec.extraArgs()) {
+            out.add(expandHome(arg, home));
+        }
+        return out;
+    }
+
+    /**
+     * {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent;
+     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing. Neither
+     * path can re-introduce {@code DEEPSEEK_API_KEY}.
+     */
+    static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
+                                   String home) {
         env.put("GIT_TERMINAL_PROMPT", "0");
         env.put("NO_COLOR", "1");
         if (workerSpec == null) {
@@ -314,10 +362,23 @@ public final class CliRunner {
             IsolationPolicy.scrubWorkerEnvironment(workerSpec, env);
         }
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code
+        if (profileSpec != null && !profileSpec.env().isEmpty()) {
+            boolean switchesClaudeProfile = profileSpec.env().keySet().stream()
+                    .anyMatch(k -> k.equalsIgnoreCase("CLAUDE_CONFIG_DIR"));
+            if (switchesClaudeProfile) {
+                // The target profile must use its own login, not credentials inherited from the parent.
+                env.keySet().removeIf(k -> CLAUDE_PARENT_AUTH_MARKERS.stream().anyMatch(k::equalsIgnoreCase));
+            }
+            for (Map.Entry<String, String> e : profileSpec.env().entrySet()) {
+                env.keySet().removeIf(k -> k.equalsIgnoreCase(e.getKey()));
+                env.put(e.getKey(), expandHome(e.getValue(), home));
+            }
+        }
         String extraPath = AgentRegistry.defaultSearchDirs().stream()
                 .map(Path::toString)
                 .collect(Collectors.joining(File.pathSeparator));
         env.put("PATH", extraPath);
+        env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));
     }
 
     private static String streamLines(InputStream in, Consumer<String> listener) {

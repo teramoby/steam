@@ -20,12 +20,13 @@ Shared engineering rules are optional Markdown files loaded by `PromptRulesLoade
 
 | Package | Contents |
 | --- | --- |
-| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
+| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
 | `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
 | `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
 | `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
+| `merge` | `MergeQueueStore`, `MergeTrainExecutor`, and `MergeChecksConfig`: persistent queue state, serial integration, and queue-head check configuration. |
 | `history` | `RunHistoryStore` appends run records to `<repo>/.steam/history.jsonl`. |
 | `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`. |
 
@@ -62,7 +63,13 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 
 Executable DAG runs publish their ID in `<workspace>/.steam/runs/latest-run.txt` once task IDs are available. From another terminal in the same workspace, `steam tell <taskId> <message>` adds a numbered directive, and `steam inbox [taskId]` shows directives, acknowledgments and pending counts. Both accept `--run <runId>` and `--json`; `/tell` and `/inbox` use the latest run in the REPL. `steam race` does not use task inboxes.
 
-The task inbox is `<runId>/<taskId>.inbox.md` under `.steam/runs/`. A JVM mutex and file lock serialize writes, and atomic replacement lets readers see only whole snapshots. Workers check the file at task, commit and finish checkpoints. Newer directives override earlier task requirements, not worker guardrails. Workers append `ACK <seq> <UTC-ISO> <summary>` to `<taskId>.inbox-ack.md`, or report exact ACK lines in stdout if the sandbox denies the write. Steam follows a completed CODE round with a bounded revision when directives remain pending; it never interrupts a running worker to deliver one. A task with unresolved directives is not integrated, and the run summary reports ACK and pending counts.
+The task inbox is `<runId>/<taskId>.inbox.md` under `.steam/runs/`. Steam registers task inboxes before execution and rejects unknown runs or tasks. A JVM mutex and file lock serialize writes with the final pending check and branch merge, and atomic replacement lets readers see only whole snapshots. Workers check the file at task, commit and finish checkpoints. Newer directives override earlier task requirements, not worker guardrails. Workers copy each directive's token into `ACK <seq> <token> <UTC-ISO> <summary>` in `<taskId>.inbox-ack.md`. Steam ignores stdout ACKs; if a sandbox blocks writing the file, the directive stays pending. Steam schedules bounded follow-up rounds without interrupting a running worker. Unresolved directives block integration, and tasks with directives require independent review even if there is no diff. The run summary reports ACK and pending counts.
+
+## Serial merge queue
+
+`io.speedle.steam.merge` is a local, opt-in integration path for already-reviewed branches. `.steam/merge-queue.json` preserves arrival order; a separate file lock serializes queue operations across processes in the same checkout. A run holds that lock from selection until the item is removed or held, so checks execute only at the queue head.
+
+The train pins the reviewed source and target SHAs and merges the target into a temporary worktree. It requires the same stable patch ID before and after a refresh and then runs the integration checkout's `.steam/checks.json` as direct argv commands with bounded diagnostics and timeouts. The result records refresh equivalence and the exact verified SHA. Integration fast-forwards the checked-out target (or compare-and-swaps its ref when not checked out); a target that moves during checks is held rather than merged without verification. The reviewed source branch is not updated.
 
 ## Safety notes
 

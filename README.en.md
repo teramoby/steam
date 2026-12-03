@@ -242,11 +242,55 @@ source <(steam completion)
 
 If Cursor CLI reports `Error: Authentication required. Please run 'cursor agent login' first.`, Steam records `AUTH_REQUIRED` and tries the next healthy CLI.
 
+## Serial merge queue
+
+From the integration checkout, use `steam queue add <branch> [--base main] [--priority] [--summary "..."]` after reviewing the local branch. Use `steam queue list [--json]`, `hold <id> [--reason "..."]`, `release <id>`, `priority <id> [--clear]`, and `remove <id>` under `steam queue`. Ready priority items run first; held items keep their place without blocking others.
+
+`steam queue run [--all] [--json]` verifies one ready item at a time and fast-forwards the local base. It refreshes in a temporary worktree without changing the source branch and holds items on head drift, refresh conflicts, changed patches, or failed checks. Review a changed branch again, then remove and re-add it. Optional `.steam/checks.json` contains argv arrays, for example `{"checks":[["mvn","-B","test"]]}`. Checks have a 10-minute timeout each and run local project code; use a trusted checkout, since worktree isolation is not a sandbox.
+
 ## Custom CLIs
 
 Register a local CLI, or override built-in arguments, in `~/.config/steam/agents.json`; the project's `.steam/agents.json` can only add deny rules for existing agents, and unknown ids are skipped with a warning. The built-in agent ID remains `cursor`, while its executable is `cursor-agent`. Both `cursor-cli` and `cursor-agent` aliases resolve to `cursor`.
 
 See the [custom CLI registration example](CONTRIBUTING.md#add-a-custom-cli-worker).
+
+### Multiple accounts and profiles
+
+Register several entries that share one `executable` in the user-level `~/.config/steam/agents.json`. Each entry has its own `id` and its own quota cooldown, and appears separately in `steam agents` and `steam team`. The optional `env` field (environment variables for that agent's process; values starting with `~/` expand to the home directory; `DEEPSEEK_API_KEY` is rejected) and `extraArgs` field (inserted after the subcommand and before the model and template arguments, for example `["--settings", "~/.claude/settings.json.alt"]`) select the profile. When `env` sets `CLAUDE_CONFIG_DIR`, inherited Claude login-token variables are removed first. Steam never reads those settings files or prints `env` values, and `env` and `extraArgs` in the project-level `.steam/agents.json` are ignored.
+
+```json
+[
+  {
+    "id": "claude-a",
+    "enabled": true,
+    "displayName": "Claude Code (account A)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}
+  },
+  {
+    "id": "claude-b",
+    "enabled": true,
+    "displayName": "Claude Code (account B)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}
+  }
+]
+```
+
+
+When `claude-a` hits a 429 or `usage_limit_reached`, only `claude-a` cools down and failover moves to `claude-b` with the same prompt:
+
+```bash
+steam team --set-coordinator claude-a --set-backups claude-b
+```
 
 ## Pull-request review
 

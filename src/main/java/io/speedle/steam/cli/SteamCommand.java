@@ -69,6 +69,7 @@ import picocli.CommandLine.Spec;
                 SteamCommand.TellSubcommand.class,
                 SteamCommand.InboxSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
+                QueueCommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
                 CommandLine.HelpCommand.class

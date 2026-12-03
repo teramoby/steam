@@ -270,7 +270,14 @@ public final class AgentRegistry {
                 index++;
                 AgentSpec spec;
                 try {
-                    spec = MAPPER.treeToValue(node, AgentSpec.class);
+                    JsonNode bind = node;
+                    if (projectLevel && node.isObject()) {
+                        com.fasterxml.jackson.databind.node.ObjectNode copy =
+                                ((com.fasterxml.jackson.databind.node.ObjectNode) node).deepCopy();
+                        copy.remove(java.util.List.of("env", "extraArgs", "passEnv", "envScrub"));
+                        bind = copy;
+                    }
+                    spec = MAPPER.treeToValue(bind, AgentSpec.class);
                 } catch (Exception e) {
                     System.err.println("steam: ignoring invalid entry " + index + " in " + file);
                     continue;

@@ -113,7 +113,92 @@ class DesignGateCliOptionsTest {
                 Arguments.of("root goal", List.of("--require-design", "--skip-design", "do it")),
                 Arguments.of("repl", List.of("repl", "--require-design", "--skip-design")),
                 Arguments.of("chat alias", List.of("chat", "--skip-design", "--require-design")),
-                Arguments.of("run", List.of("run", "--require-design", "--skip-design", "do it")));
+                Arguments.of("run", List.of("run", "--require-design", "--skip-design", "do it")),
+                Arguments.of("root require + run skip", List.of("--require-design", "run", "--skip-design", "do it")),
+                Arguments.of("root skip + run require", List.of("--skip-design", "run", "--require-design", "do it")),
+                Arguments.of("root require + repl skip", List.of("--require-design", "repl", "--skip-design")),
+                Arguments.of("root skip + chat require", List.of("--skip-design", "chat", "--require-design")),
+                Arguments.of("root both + run", List.of("--require-design", "--skip-design", "run", "do it")),
+                Arguments.of("root both + repl", List.of("--require-design", "--skip-design", "repl")));
+    }
+
+    @Test
+    void rootDesignFlagsBeforeRunAreResolvedWithSubcommandFlags() {
+        assertThat(runCommon("--require-design", "--max-design-rounds=5", "run", "goal").resolvedDesignSettings())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.REQUIRE, 5));
+        assertThat(runCommon("--skip-design", "run", "goal").resolvedDesignSettings())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.SKIP, 3));
+        assertThat(runCommon("--max-design-rounds=5", "run", "--require-design", "goal").resolvedDesignSettings())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.REQUIRE, 5));
+        // Explicit subcommand value wins, even when it equals the default.
+        assertThat(runCommon("--max-design-rounds=5", "run", "--max-design-rounds=3", "goal").resolvedMaxDesignRounds())
+                .isEqualTo(3);
+        assertThat(runCommon("--max-design-rounds=5", "run", "--max-design-rounds=7", "goal").resolvedMaxDesignRounds())
+                .isEqualTo(7);
+        // Redundant same flag on both levels is not a conflict.
+        assertThat(runCommon("--require-design", "run", "--require-design", "goal").resolvedDesignGateMode())
+                .isEqualTo(DesignGateMode.REQUIRE);
+        assertThat(runCommon("run", "goal").resolvedDesignSettings())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.AUTO, 3));
+
+        SteamCommand.CommonOptions split = runCommon("--require-design", "run", "--skip-design", "goal");
+        assertThatThrownBy(split::resolvedDesignSettings)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("mutually exclusive");
+        assertThatThrownBy(split::validateDesignGateFlags)
+                .isInstanceOf(CommandLine.ParameterException.class)
+                .hasMessageContaining("mutually exclusive");
+    }
+
+    @Test
+    void rootDesignFlagsBeforeRunReachEngineOptions() {
+        CooldownStore store = new CooldownStore(tempDir.resolve("cli-cd.json"));
+        AgentRegistry registry = new AgentRegistry(store, List.of(), List.of(tempDir));
+        SteamCommand.CommonOptions common = runCommon(
+                "--skip-design", "--max-design-rounds=4", "run", "-C", tempDir.toString(), "goal");
+        assertThat(common.validateDesignGateFlags())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.SKIP, 4));
+        OrchestratorEngine.OrchestrationOptions opts = common.toEngineOptions(common.loadTeam(registry), 2, true);
+        assertThat(opts.designGateMode()).isEqualTo(DesignGateMode.SKIP);
+        assertThat(opts.maxDesignRounds()).isEqualTo(4);
+    }
+
+    @Test
+    void rootDesignFlagsBeforeReplAndChatAreResolvedWithSubcommandFlags() {
+        assertThat(replCommon("--skip-design", "repl").resolvedDesignSettings())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.SKIP, 3));
+        assertThat(replCommon("--max-design-rounds=4", "chat", "--require-design").resolvedDesignSettings())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.REQUIRE, 4));
+        assertThat(replCommon("--require-design", "--max-design-rounds=6", "repl", "--max-design-rounds=3")
+                .validateDesignGateFlags())
+                .isEqualTo(new SteamCommand.CommonOptions.DesignSettings(DesignGateMode.REQUIRE, 3));
+        assertThat(replCommon("repl", "--max-design-rounds=2").resolvedMaxDesignRounds()).isEqualTo(2);
+
+        SteamCommand.CommonOptions split = replCommon("--skip-design", "chat", "--require-design");
+        assertThatThrownBy(split::validateDesignGateFlags)
+                .isInstanceOf(CommandLine.ParameterException.class)
+                .hasMessageContaining("mutually exclusive");
+    }
+
+    private static SteamCommand.CommonOptions runCommon(String... args) {
+        Object leaf = parseLeaf(args);
+        assertThat(leaf).isInstanceOf(SteamCommand.RunSubcommand.class);
+        return ((SteamCommand.RunSubcommand) leaf).common;
+    }
+
+    private static SteamCommand.CommonOptions replCommon(String... args) {
+        Object leaf = parseLeaf(args);
+        assertThat(leaf).isInstanceOf(SteamCommand.ReplSubcommand.class);
+        return ((SteamCommand.ReplSubcommand) leaf).common;
+    }
+
+    private static Object parseLeaf(String... args) {
+        CommandLine.ParseResult parsed = new CommandLine(new SteamCommand()).parseArgs(args);
+        assertThat(parsed.errors()).as(String.join(" ", args)).isEmpty();
+        while (parsed.hasSubcommand()) {
+            parsed = parsed.subcommand();
+        }
+        return parsed.commandSpec().userObject();
     }
 
     @ParameterizedTest(name = "{0}")
@@ -139,7 +224,10 @@ class DesignGateCliOptionsTest {
                 Arguments.of("review --require-design", List.of("review", "--require-design")),
                 Arguments.of("race --skip-design", List.of("race", "--skip-design", "goal")),
                 Arguments.of("root flag before ask", List.of("--require-design", "ask", "question")),
-                Arguments.of("root flag before plan", List.of("--max-design-rounds=2", "plan", "goal")));
+                Arguments.of("root flag before plan", List.of("--max-design-rounds=2", "plan", "goal")),
+                Arguments.of("root flag before review", List.of("--skip-design", "review")),
+                Arguments.of("root default-valued rounds before race",
+                        List.of("--max-design-rounds=3", "race", "goal")));
     }
 
     @Test
@@ -163,8 +251,12 @@ class DesignGateCliOptionsTest {
     private String[] withWorkspace(List<String> args) {
         List<String> full = new ArrayList<>();
         int insertAt = 0;
-        if (!args.isEmpty() && SUBCOMMANDS.contains(args.getFirst())) {
-            insertAt = 1;
+        for (int i = 0; i < args.size(); i++) {
+            if (SUBCOMMANDS.contains(args.get(i))) {
+                // Give the workspace to the subcommand so it never touches the process cwd.
+                insertAt = i + 1;
+                break;
+            }
         }
         full.addAll(args);
         full.add(insertAt, tempDir.toString());

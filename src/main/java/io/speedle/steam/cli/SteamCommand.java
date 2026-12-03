@@ -345,35 +345,61 @@ public final class SteamCommand implements Callable<Integer> {
             );
         }
 
+        /** Effective design-gate settings after merging root-level and subcommand-level flags. */
+        record DesignSettings(OrchestratorEngine.DesignGateMode mode, int maxDesignRounds) {}
+
+        /**
+         * Resolves the effective design-gate settings for this command, merging flags given on the
+         * root command before a subcommand (e.g. {@code steam --require-design run ...}) with flags
+         * given after it. {@code --require-design} / {@code --skip-design} are mutually exclusive
+         * even when split across levels. An explicit subcommand {@code --max-design-rounds} wins,
+         * then an explicit root value, then the default.
+         *
+         * @throws IllegalArgumentException when require and skip are both requested
+         */
+        DesignSettings resolvedDesignSettings() {
+            CommonOptions root = rootCommonOptions();
+            boolean require = requireDesign || (root != null && root.requireDesign);
+            boolean skip = skipDesign || (root != null && root.skipDesign);
+            if (require && skip) {
+                throw new IllegalArgumentException(DESIGN_FLAGS_EXCLUSIVE_MESSAGE);
+            }
+            OrchestratorEngine.DesignGateMode mode = require
+                    ? OrchestratorEngine.DesignGateMode.REQUIRE
+                    : skip ? OrchestratorEngine.DesignGateMode.SKIP : OrchestratorEngine.DesignGateMode.AUTO;
+            int rounds;
+            if (maxDesignRoundsExplicit()) {
+                rounds = maxDesignRounds;
+            } else if (root != null && root.maxDesignRoundsExplicit()) {
+                rounds = root.maxDesignRounds;
+            } else {
+                rounds = DEFAULT_MAX_DESIGN_ROUNDS;
+            }
+            return new DesignSettings(mode, Math.max(1, rounds));
+        }
+
         /**
          * Resolves the design-gate override. Validates mutual exclusion of
          * {@code --require-design} / {@code --skip-design} before REPL or engine entry.
          */
         OrchestratorEngine.DesignGateMode resolvedDesignGateMode() {
-            if (requireDesign && skipDesign) {
-                throw new IllegalArgumentException(DESIGN_FLAGS_EXCLUSIVE_MESSAGE);
-            }
-            if (requireDesign) {
-                return OrchestratorEngine.DesignGateMode.REQUIRE;
-            }
-            if (skipDesign) {
-                return OrchestratorEngine.DesignGateMode.SKIP;
-            }
-            return OrchestratorEngine.DesignGateMode.AUTO;
+            return resolvedDesignSettings().mode();
         }
 
         int resolvedMaxDesignRounds() {
-            return Math.max(1, maxDesignRounds);
+            return resolvedDesignSettings().maxDesignRounds();
         }
 
         /**
          * Validates design-gate flags on an entrypoint that executes tasks (root goal, {@code run},
-         * {@code repl}). Reports conflicts as a Picocli usage error (exit code 2) instead of an
-         * uncaught exception.
+         * {@code repl}), including root flags given before the subcommand. Reports conflicts as a
+         * Picocli usage error (exit code 2) instead of an uncaught exception.
          */
-        void validateDesignGateFlags() {
-            if (requireDesign && skipDesign) {
-                throw usageError(DESIGN_FLAGS_EXCLUSIVE_MESSAGE);
+        DesignSettings validateDesignGateFlags() {
+            try {
+                return resolvedDesignSettings();
+            } catch (IllegalArgumentException e) {
+                throw usageError(e.getMessage());
             }
         }
 
@@ -391,7 +417,15 @@ public final class SteamCommand implements Callable<Integer> {
         }
 
         private boolean designGateFlagsUsed() {
-            if (requireDesign || skipDesign || maxDesignRounds != DEFAULT_MAX_DESIGN_ROUNDS) {
+            return requireDesign || skipDesign || maxDesignRoundsExplicit();
+        }
+
+        /**
+         * True when {@code --max-design-rounds} was given on this command level (including an
+         * explicit value equal to the default) or set programmatically to a non-default value.
+         */
+        private boolean maxDesignRoundsExplicit() {
+            if (maxDesignRounds != DEFAULT_MAX_DESIGN_ROUNDS) {
                 return true;
             }
             if (mixeeSpec == null || mixeeSpec.commandLine() == null) {
@@ -414,7 +448,7 @@ public final class SteamCommand implements Callable<Integer> {
         }
 
         OrchestratorEngine.OrchestrationOptions toEngineOptions(EffectiveTeam effective, int raceTop, boolean applyWinner) {
-            OrchestratorEngine.DesignGateMode designMode = resolvedDesignGateMode();
+            DesignSettings design = resolvedDesignSettings();
             TeamConfig team = effective.config();
             return new OrchestratorEngine.OrchestrationOptions(
                     normalizedAllowedAgents(effective.registry()),
@@ -432,8 +466,8 @@ public final class SteamCommand implements Callable<Integer> {
                     team.backupCoordinators(),
                     team.coordinatorOptions(),
                     team.workerOptions(),
-                    designMode,
-                    resolvedMaxDesignRounds(),
+                    design.mode(),
+                    design.maxDesignRounds(),
                     stallTimeout()
             );
         }
@@ -469,9 +503,9 @@ public final class SteamCommand implements Callable<Integer> {
     @Override
     public Integer call() throws Exception {
         // Validate design-flag mutual exclusion before loading the team, entering REPL or a one-shot run.
-        common.validateDesignGateFlags();
-        OrchestratorEngine.DesignGateMode designGateMode = common.resolvedDesignGateMode();
-        int maxDesignRounds = common.resolvedMaxDesignRounds();
+        CommonOptions.DesignSettings design = common.validateDesignGateFlags();
+        OrchestratorEngine.DesignGateMode designGateMode = design.mode();
+        int maxDesignRounds = design.maxDesignRounds();
 
         Path ws = common.resolvedWorkspace();
         CooldownStore cooldowns = new CooldownStore();
@@ -912,10 +946,11 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() {
-            // Validate mutual exclusion before loading the team or entering interactive REPL.
-            common.validateDesignGateFlags();
-            OrchestratorEngine.DesignGateMode designGateMode = common.resolvedDesignGateMode();
-            int maxDesignRounds = common.resolvedMaxDesignRounds();
+            // Validate mutual exclusion (including root flags before `repl`) before loading the team
+            // or entering interactive REPL.
+            CommonOptions.DesignSettings design = common.validateDesignGateFlags();
+            OrchestratorEngine.DesignGateMode designGateMode = design.mode();
+            int maxDesignRounds = design.maxDesignRounds();
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));

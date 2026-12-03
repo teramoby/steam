@@ -20,12 +20,13 @@ Shared engineering rules are optional Markdown files loaded by `PromptRulesLoade
 
 | Package | Contents |
 | --- | --- |
-| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
+| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
 | `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
 | `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
 | `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
+| `merge` | `MergeQueueStore`, `MergeTrainExecutor`, and `MergeChecksConfig`: persistent queue state, serial integration, and queue-head check configuration. |
 | `history` | `RunHistoryStore` appends run records to `<repo>/.steam/history.jsonl`. |
 | `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`. |
 

@@ -18,6 +18,8 @@ import io.speedle.steam.router.FailoverExecutor;
 import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
 import io.speedle.steam.util.JsonExtractor;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -344,12 +346,33 @@ public final class OrchestratorEngine {
     }
 
     /**
-     * Loads rules for {@code steam review}. When {@code .steam/rules.md} is part of the reviewed
-     * diff, skips the untrusted workspace file and prefers the trusted {@code baseRef}/HEAD blob
-     * (or global rules only when no trusted project blob exists).
+     * Loads rules for {@code steam review}. Never lets the revision under review steer REVIEW via
+     * its own {@code .steam/rules.md}: dirty/untracked workspace rules are replaced with the
+     * trusted {@code baseRef}/HEAD blob, and the clean-worktree {@code HEAD} fallback loads from
+     * {@code HEAD^} only (never {@code HEAD}).
      */
     private PromptRulesLoader.LoadedRules loadRulesForReview(Path repoRoot, String baseRef) {
-        final String projectRel = ".steam/rules.md";
+        Optional<String> projectRelOpt = projectRulesRepoRelativePath(repoRoot);
+        if (projectRelOpt.isEmpty()) {
+            // Cannot safely map workspace project rules into this repo — fail closed.
+            return rulesLoader.load(workspace, false, null);
+        }
+        String projectRel = projectRelOpt.get();
+
+        boolean reviewingHeadFallback = (baseRef == null || baseRef.isBlank())
+                && !worktreeManager.hasUncommittedChanges(repoRoot);
+        if (reviewingHeadFallback) {
+            // workspaceDiff fell back to reviewing HEAD itself — never load HEAD's project rules.
+            if (!worktreeManager.hasParentCommit(repoRoot)) {
+                return rulesLoader.load(workspace, false, null);
+            }
+            Optional<String> parentBody = worktreeManager.showFileAtRef(repoRoot, "HEAD^", projectRel);
+            if (parentBody.isPresent()) {
+                return rulesLoader.load(workspace, false, parentBody.get());
+            }
+            return rulesLoader.load(workspace, false, null);
+        }
+
         if (!worktreeManager.isPathDirtyRelativeTo(repoRoot, baseRef, projectRel)) {
             return rulesLoader.load(workspace);
         }
@@ -359,6 +382,62 @@ public final class OrchestratorEngine {
             return rulesLoader.load(workspace, false, trustedBody.get());
         }
         return rulesLoader.load(workspace, false, null);
+    }
+
+    /**
+     * Repo-relative path (forward slashes) of the project rules file {@link PromptRulesLoader}
+     * would read for {@link #workspace}. Empty when the path cannot be safely contained in
+     * {@code repoRoot}.
+     */
+    private Optional<String> projectRulesRepoRelativePath(Path repoRoot) {
+        if (repoRoot == null) {
+            return Optional.empty();
+        }
+        try {
+            Path absRepo = repoRoot.toAbsolutePath().normalize();
+            Path realRepo;
+            try {
+                realRepo = absRepo.toRealPath();
+            } catch (IOException e) {
+                realRepo = absRepo;
+            }
+            Path rulesFile = rulesLoader.projectFile(workspace).toAbsolutePath().normalize();
+            Path relBase = absRepo;
+            Path candidate = rulesFile;
+            if (!candidate.startsWith(absRepo)) {
+                // Workspace may be reached via a different symlink path — compare real paths when
+                // the rules file (or its parent chain) exists.
+                Path probe = rulesFile;
+                while (probe != null && !Files.exists(probe)) {
+                    probe = probe.getParent();
+                }
+                if (probe == null) {
+                    return Optional.empty();
+                }
+                Path realProbe = probe.toRealPath();
+                if (!realProbe.startsWith(realRepo)) {
+                    return Optional.empty();
+                }
+                // Rebuild rules path under realRepo using the relative suffix from the existing ancestor.
+                Path realRules = realProbe;
+                if (!rulesFile.equals(probe)) {
+                    Path suffix = probe.relativize(rulesFile);
+                    realRules = realProbe.resolve(suffix).normalize();
+                }
+                if (!realRules.startsWith(realRepo)) {
+                    return Optional.empty();
+                }
+                relBase = realRepo;
+                candidate = realRules;
+            }
+            String rel = relBase.relativize(candidate).toString().replace('\\', '/');
+            if (rel.isBlank() || rel.startsWith("../") || rel.equals("..") || rel.startsWith("/")) {
+                return Optional.empty();
+            }
+            return Optional.of(rel);
+        } catch (IOException | SecurityException | IllegalArgumentException e) {
+            return Optional.empty();
+        }
     }
 
     /**

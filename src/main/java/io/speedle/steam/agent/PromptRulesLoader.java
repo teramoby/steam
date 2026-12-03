@@ -31,8 +31,11 @@ public final class PromptRulesLoader {
     public static final String BEGIN_SHARED_RULES_MARKER = "--- BEGIN SHARED RULES ---";
     public static final String END_SHARED_RULES_MARKER = "--- END SHARED RULES ---";
 
-    /** Cap for counting characters in oversized files without loading the whole file into memory. */
-    private static final int CHAR_COUNT_SCAN_LIMIT = 1_000_000;
+    /**
+     * Cap for counting characters in oversized files without loading the whole file into memory.
+     * Also used by callers that bound trusted Git blob reads ({@code * 4} for UTF-8 worst case).
+     */
+    public static final int CHAR_COUNT_SCAN_LIMIT = 1_000_000;
 
     private final Path configHome;
     private final int maxTotalChars;

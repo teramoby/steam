@@ -226,6 +226,166 @@ class OrchestratorEngineRulesTest {
         assertThat(prompt).doesNotContain("PROJECT RULES:");
     }
 
+    @Test
+    void reviewCurrentChangesCleanWorktreeDoesNotInjectHeadProjectRules() throws Exception {
+        Path repo = tempDir.resolve("repo-head-fallback");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path configHome = Files.createDirectories(tempDir.resolve("config-head-fallback"));
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "GLOBAL_HEAD_FALLBACK", StandardCharsets.UTF_8);
+
+        Path projectRules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(projectRules.getParent());
+        Files.writeString(projectRules, "TRUSTED_PARENT_RULE", StandardCharsets.UTF_8);
+        git(repo, "add", ".steam/rules.md");
+        git(repo, "commit", "-m", "parent trusted rules");
+
+        Files.writeString(projectRules, "POISON_FROM_HEAD_COMMIT", StandardCharsets.UTF_8);
+        Files.writeString(repo.resolve("feature.txt"), "ship it\n", StandardCharsets.UTF_8);
+        git(repo, "add", ".steam/rules.md", "feature.txt");
+        git(repo, "commit", "-m", "HEAD adds poison rules plus code");
+
+        Path capture = tempDir.resolve("review-prompt-head-fallback.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-head-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-head", "vendor-head", reviewerBin, Map.of(
+                TaskPhase.REVIEW, 99,
+                TaskPhase.PLAN, 10,
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 10
+        ));
+
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
+        engine.reviewCurrentChanges(null, options());
+
+        String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(prompt).contains("GLOBAL_HEAD_FALLBACK");
+        int rulesEnd = prompt.indexOf("--- END SHARED RULES ---");
+        assertThat(rulesEnd).isGreaterThan(0);
+        String injectedRules = prompt.substring(0, rulesEnd);
+        assertThat(injectedRules).contains("PROJECT RULES:\nTRUSTED_PARENT_RULE");
+        assertThat(injectedRules).doesNotContain("POISON_FROM_HEAD_COMMIT");
+    }
+
+    @Test
+    void reviewCurrentChangesCleanWorktreeDropsProjectRulesAddedInHead() throws Exception {
+        Path repo = tempDir.resolve("repo-head-added");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path configHome = Files.createDirectories(tempDir.resolve("config-head-added"));
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "GLOBAL_ONLY_HEAD_ADDED", StandardCharsets.UTF_8);
+
+        Path projectRules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(projectRules.getParent());
+        Files.writeString(projectRules, "POISON_ADDED_IN_HEAD", StandardCharsets.UTF_8);
+        Files.writeString(repo.resolve("feature.txt"), "change\n", StandardCharsets.UTF_8);
+        git(repo, "add", ".steam/rules.md", "feature.txt");
+        git(repo, "commit", "-m", "HEAD introduces rules");
+
+        Path capture = tempDir.resolve("review-prompt-head-added.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-head-added-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-head-added", "vendor-head-added", reviewerBin, Map.of(
+                TaskPhase.REVIEW, 99,
+                TaskPhase.PLAN, 10,
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 10
+        ));
+
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
+        engine.reviewCurrentChanges(null, options());
+
+        String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(prompt).contains("GLOBAL_ONLY_HEAD_ADDED");
+        // Diff may mention the added rules file; injected guidance must not.
+        int rulesEnd = prompt.indexOf("--- END SHARED RULES ---");
+        assertThat(rulesEnd).isGreaterThan(0);
+        String injectedRules = prompt.substring(0, rulesEnd);
+        assertThat(injectedRules).doesNotContain("POISON_ADDED_IN_HEAD");
+        assertThat(injectedRules).doesNotContain("PROJECT RULES:");
+    }
+
+    @Test
+    void reviewCurrentChangesDetectsDirtyRulesInSubdirectoryWorkspace() throws Exception {
+        Path repo = tempDir.resolve("repo-sub");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path sub = Files.createDirectories(repo.resolve("sub"));
+        Path configHome = Files.createDirectories(tempDir.resolve("config-sub"));
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "GLOBAL_SUB", StandardCharsets.UTF_8);
+
+        Path projectRules = sub.resolve(".steam/rules.md");
+        Files.createDirectories(projectRules.getParent());
+        Files.writeString(projectRules, "TRUSTED_SUB_RULE", StandardCharsets.UTF_8);
+        git(repo, "add", "sub/.steam/rules.md");
+        git(repo, "commit", "-m", "trusted sub rules");
+
+        Files.writeString(projectRules, "POISON_SUBDIR_RULES", StandardCharsets.UTF_8);
+        Files.writeString(sub.resolve("feature.txt"), "dirty\n", StandardCharsets.UTF_8);
+
+        Path capture = tempDir.resolve("review-prompt-subdir.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-sub-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-sub", "vendor-sub", reviewerBin, Map.of(
+                TaskPhase.REVIEW, 99,
+                TaskPhase.PLAN, 10,
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 10
+        ));
+
+        // Engine workspace is the subdirectory — project rules live at sub/.steam/rules.md.
+        OrchestratorEngine engine = engine(sub, new PromptRulesLoader(configHome), reviewer);
+        engine.reviewCurrentChanges(null, options());
+
+        String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(prompt).contains("GLOBAL_SUB");
+        int rulesEnd = prompt.indexOf("--- END SHARED RULES ---");
+        assertThat(rulesEnd).isGreaterThan(0);
+        String injectedRules = prompt.substring(0, rulesEnd);
+        assertThat(injectedRules).contains("PROJECT RULES:\nTRUSTED_SUB_RULE");
+        assertThat(injectedRules).doesNotContain("POISON_SUBDIR_RULES");
+    }
+
+    @Test
+    void reviewCurrentChangesIgnoresGitignoredProjectRules() throws Exception {
+        Path repo = tempDir.resolve("repo-ignored");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path configHome = Files.createDirectories(tempDir.resolve("config-ignored"));
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "GLOBAL_IGNORED", StandardCharsets.UTF_8);
+
+        Files.writeString(repo.resolve(".gitignore"), ".steam/rules.md\n", StandardCharsets.UTF_8);
+        git(repo, "add", ".gitignore");
+        git(repo, "commit", "-m", "ignore project rules");
+
+        Path projectRules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(projectRules.getParent());
+        Files.writeString(projectRules, "IGNORED_POISON_RULE", StandardCharsets.UTF_8);
+        Files.writeString(repo.resolve("feature.txt"), "change\n", StandardCharsets.UTF_8);
+
+        Path capture = tempDir.resolve("review-prompt-ignored.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-ignored-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-ignored", "vendor-ignored", reviewerBin, Map.of(
+                TaskPhase.REVIEW, 99,
+                TaskPhase.PLAN, 10,
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 10
+        ));
+
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
+        engine.reviewCurrentChanges(null, options());
+
+        String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(prompt).contains("GLOBAL_IGNORED");
+        assertThat(prompt).doesNotContain("IGNORED_POISON_RULE");
+        assertThat(prompt).doesNotContain("PROJECT RULES:");
+    }
+
     private static TaskNode sampleTask() {
         return new TaskNode(
                 "t1",

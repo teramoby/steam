@@ -3,6 +3,7 @@ package io.speedle.steam.git;
 import io.speedle.steam.util.ChildEnvironment;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -158,9 +159,33 @@ public final class WorktreeManager {
     }
 
     /**
+     * True when the working tree or index differs from {@code HEAD} — the same condition
+     * {@link #workspaceDiff} uses before falling back to {@code git show -1 HEAD}.
+     */
+    public boolean hasUncommittedChanges(Path repoRoot) {
+        if (repoRoot == null) {
+            return false;
+        }
+        CmdOut diff = runGit(repoRoot, List.of("diff", "HEAD"));
+        return diff.exitCode == 0 && !diff.stdout.isBlank();
+    }
+
+    /**
+     * True when {@code HEAD} has a parent commit ({@code HEAD^} resolves).
+     */
+    public boolean hasParentCommit(Path repoRoot) {
+        if (repoRoot == null) {
+            return false;
+        }
+        CmdOut out = runGit(repoRoot, List.of("rev-parse", "--verify", "HEAD^"));
+        return out.exitCode == 0 && !out.stdout.isBlank();
+    }
+
+    /**
      * Returns true when {@code relativePath} is modified, staged, or untracked in the revision
      * range being reviewed ({@code baseRef}..worktree, or worktree vs {@code HEAD} when
-     * {@code baseRef} is blank).
+     * {@code baseRef} is blank). Gitignored files that exist on disk but are not tracked are
+     * treated as dirty so review cannot load untrusted workspace rules.
      */
     public boolean isPathDirtyRelativeTo(Path repoRoot, String baseRef, String relativePath) {
         if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
@@ -184,12 +209,26 @@ public final class WorktreeManager {
         }
         CmdOut untracked = runGit(repoRoot, List.of(
                 "ls-files", "--others", "--exclude-standard", "--", normalized));
-        return untracked.exitCode == 0 && containsPath(untracked.stdout, normalized);
+        if (untracked.exitCode == 0 && containsPath(untracked.stdout, normalized)) {
+            return true;
+        }
+        // Gitignored (or otherwise untracked) files still exist on disk and would be read by the
+        // rules loader — treat them as untrusted during review.
+        Path onDisk = repoRoot.resolve(normalized).normalize();
+        if (Files.exists(onDisk)) {
+            CmdOut tracked = runGit(repoRoot, List.of("ls-files", "--error-unmatch", "--", normalized));
+            if (tracked.exitCode != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * Reads a blob at {@code ref:relativePath}. Returns empty when the path does not exist at that
-     * ref or git fails.
+     * Reads a blob at {@code ref:relativePath}, bounded to
+     * {@link io.speedle.steam.agent.PromptRulesLoader#CHAR_COUNT_SCAN_LIMIT}{@code * 4} bytes so a
+     * giant blob cannot exhaust memory before the rules loader applies its character cap.
+     * Returns empty when the path does not exist at that ref or git fails.
      */
     public Optional<String> showFileAtRef(Path repoRoot, String ref, String relativePath) {
         if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
@@ -197,7 +236,8 @@ public final class WorktreeManager {
         }
         String trustedRef = (ref == null || ref.isBlank()) ? "HEAD" : ref.trim();
         String normalized = relativePath.replace('\\', '/');
-        CmdOut out = runGit(repoRoot, List.of("show", trustedRef + ":" + normalized));
+        int maxBytes = io.speedle.steam.agent.PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4;
+        CmdOut out = runGitBounded(repoRoot, List.of("show", trustedRef + ":" + normalized), maxBytes);
         if (out.exitCode != 0) {
             return Optional.empty();
         }
@@ -296,6 +336,10 @@ public final class WorktreeManager {
      * diffs and {@code ls-files} listings hit regularly.
      */
     private static CmdOut runGit(Path cwd, List<String> args) {
+        return runGitBounded(cwd, args, Integer.MAX_VALUE);
+    }
+
+    private static CmdOut runGitBounded(Path cwd, List<String> args, int maxStdoutBytes) {
         List<String> cmd = new ArrayList<>();
         cmd.add("git");
         cmd.addAll(args);
@@ -311,7 +355,8 @@ public final class WorktreeManager {
             p = pb.start();
             p.getOutputStream().close();
             Process proc = p;
-            Future<String> outF = io.submit(() -> readFully(proc.getInputStream()));
+            int limit = Math.max(0, maxStdoutBytes);
+            Future<String> outF = io.submit(() -> readBounded(proc.getInputStream(), limit));
             Future<String> errF = io.submit(() -> readFully(proc.getErrorStream()));
             boolean finished = proc.waitFor(30, TimeUnit.SECONDS);
             if (!finished) {
@@ -340,8 +385,33 @@ public final class WorktreeManager {
     }
 
     private static String readFully(InputStream in) {
+        return readBounded(in, Integer.MAX_VALUE);
+    }
+
+    private static String readBounded(InputStream in, int maxBytes) {
         try {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            if (maxBytes <= 0) {
+                in.transferTo(OutputStream.nullOutputStream());
+                return "";
+            }
+            byte[] buffer = new byte[8192];
+            java.io.ByteArrayOutputStream kept = new java.io.ByteArrayOutputStream(
+                    Math.min(maxBytes, 65_536));
+            int total = 0;
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                if (total < maxBytes) {
+                    int toKeep = Math.min(n, maxBytes - total);
+                    kept.write(buffer, 0, toKeep);
+                    total += toKeep;
+                }
+                // Keep draining so the child cannot block on a full pipe once we hit the cap.
+                if (total >= maxBytes && maxBytes != Integer.MAX_VALUE) {
+                    in.transferTo(OutputStream.nullOutputStream());
+                    break;
+                }
+            }
+            return kept.toString(StandardCharsets.UTF_8);
         } catch (IOException e) {
             return "";
         }

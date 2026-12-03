@@ -16,8 +16,8 @@ from reviewbot_response import OUTPUT_TOKEN_LIMIT
 
 
 DEFAULT_PROVIDER = "ark"
-HTTP_BUDGET_SECONDS = 360
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+HTTP_BUDGET_SECONDS = 1200
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 SAFE_HTTP_ERROR_CODES = frozenset({
     "InvalidSubscription", "AuthenticationError", "InvalidApiKey",
     "InvalidParameter", "InvalidParameter.Unsupported", "MissingParameter",

@@ -242,14 +242,19 @@ public final class AgentRegistry {
                 ? Path.of(xdg)
                 : Path.of(System.getProperty("user.home"), ".config"))
                 .resolve("steam").resolve("agents.json");
-        mergeFromFile(merged, userCfg);
+        mergeFromFile(merged, userCfg, false);
         if (workspaceDir != null) {
-            mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"));
+            mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"), true);
         }
         return List.copyOf(merged.values());
     }
 
-    private static void mergeFromFile(Map<String, AgentSpec> target, Path file) {
+    /**
+     * A project file ships with the repository a worker will run in, so it may add deny rules
+     * but cannot relax isolation: {@code envScrub}, {@code passEnv} and empty deny lists are
+     * ignored there. Use the user-level file or {@code STEAM_PASS_ENV} for those.
+     */
+    private static void mergeFromFile(Map<String, AgentSpec> target, Path file, boolean projectLevel) {
         if (!Files.isRegularFile(file)) {
             return;
         }
@@ -258,6 +263,9 @@ public final class AgentRegistry {
             if (custom != null) {
                 for (AgentSpec spec : custom) {
                     if (spec != null && spec.id() != null && !spec.id().isBlank()) {
+                        if (projectLevel) {
+                            spec = spec.withoutRelaxedIsolation();
+                        }
                         String key = spec.id().trim().toLowerCase();
                         if (spec.passEnv() == null && BuiltInAgents.passEnvFor(key) != null) {
                             // An override keeps the built-in's own auth variables unless it sets passEnv.

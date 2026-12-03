@@ -71,6 +71,15 @@ public record AgentSpec(
                 defaultModel, strengths, specialties, enabled, effort, null, null, null, null);
     }
 
+    /** Returns a copy whose isolation fields can only tighten the default policy. */
+    public AgentSpec withoutRelaxedIsolation() {
+        return new AgentSpec(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,
+                modelFlag, defaultModel, strengths, specialties, enabled, effort,
+                deniedTools == null || deniedTools.isEmpty() ? null : deniedTools,
+                denyCommands == null || denyCommands.isEmpty() ? null : denyCommands,
+                null, EnvScrub.DEFAULT);
+    }
+
     /** Returns a copy with {@code passEnv} replaced. */
     public AgentSpec withPassEnv(List<String> newPassEnv) {
         return new AgentSpec(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,

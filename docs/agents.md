@@ -75,11 +75,13 @@ Worker invocations (`CODE` phase with write access) run with a reduced environme
 
 Each built-in agent keeps the variables its own CLI uses for authentication (for example `ANTHROPIC_*` and `CLAUDE_*` for `claude`, `OPENAI_*` and `CODEX_*` for `codex`). Users who sign in through the CLI's own login need none of them. To pass more variables:
 
-- `passEnv` in an `agents.json` entry: exact names or `PREFIX_*` globs. An entry that overrides a built-in `id` and omits `passEnv` inherits the built-in list; `[]` clears it.
+- `passEnv` in a user-level `agents.json` entry: exact names or `PREFIX_*` globs. An entry that overrides a built-in `id` and omits `passEnv` inherits the built-in list; `[]` clears it.
 - `STEAM_PASS_ENV=NAME1,PREFIX_*` in the environment that starts `steam`, for all workers.
-- `"envScrub": "OFF"` disables worker scrubbing for one agent. `DEEPSEEK_API_KEY` is still removed.
+- `"envScrub": "OFF"` in the user-level file disables worker scrubbing for one agent. `DEEPSEEK_API_KEY` is still removed.
 
-**Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. When omitted, the default list applies: destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`. Your entries are added to the default list. An explicit empty list turns the default off.
+**Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. When omitted, the default list applies: destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`, `auth`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`, plus reads of stored credentials in `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker` and `~/.kube`. Your entries are added to the default list. An explicit empty list turns the default off.
+
+The isolation fields in `<repo>/.steam/agents.json` can only add deny rules. `envScrub`, `passEnv` and empty lists are ignored there, because that file comes with the repository a worker runs in. Put them in the user-level `agents.json` instead.
 
 | Agent | Enforcement |
 | --- | --- |

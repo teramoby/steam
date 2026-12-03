@@ -49,14 +49,21 @@ class AgentSpecIsolationCompatTest {
     }
 
     @Test
-    void overrideOfBuiltInInheritsPassEnvUnlessSetExplicitly() throws Exception {
+    void projectFileInheritsBuiltInPassEnvAndCannotRelaxIsolation() throws Exception {
         Path ws = Files.createDirectories(tmp.resolve("ws/.steam"));
         Files.writeString(ws.resolve("agents.json"), "[{\"id\":\"claude\",\"executable\":\"claude\","
-                + "\"writeArgs\":[\"-p\"],\"enabled\":true},"
-                + "{\"id\":\"codex\",\"executable\":\"codex\",\"writeArgs\":[\"-\"],\"enabled\":true,\"passEnv\":[]}]");
+                + "\"writeArgs\":[\"-p\"],\"enabled\":true,\"denyCommands\":[\"terraform apply*\"]},"
+                + "{\"id\":\"codex\",\"executable\":\"codex\",\"writeArgs\":[\"-\"],\"enabled\":true,"
+                + "\"passEnv\":[\"GH_TOKEN\"],\"envScrub\":\"OFF\",\"denyCommands\":[],\"deniedTools\":[]}]");
         AgentRegistry registry = new AgentRegistry(null, ws.getParent());
-        assertThat(registry.findSpec("claude").orElseThrow().passEnv()).containsExactly("ANTHROPIC_*", "CLAUDE_*");
-        assertThat(registry.findSpec("codex").orElseThrow().passEnv()).isEmpty();
+        AgentSpec claude = registry.findSpec("claude").orElseThrow();
+        assertThat(claude.passEnv()).containsExactly("ANTHROPIC_*", "CLAUDE_*");
+        assertThat(IsolationPolicy.effectiveDenyCommands(claude)).contains("terraform apply*", "gh pr merge*");
+        AgentSpec codex = registry.findSpec("codex").orElseThrow();
+        assertThat(codex.passEnv()).containsExactly("OPENAI_*", "CODEX_*");
+        assertThat(codex.envScrub()).isEqualTo(EnvScrub.DEFAULT);
+        assertThat(codex.denyCommands()).isNull();
+        assertThat(codex.deniedTools()).isNull();
     }
 
     @Test

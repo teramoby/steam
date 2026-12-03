@@ -8,8 +8,9 @@ Steam treats each local coding CLI as an `AgentSpec`. The built-in specs are in 
 | --- | --- |
 | `EXPLORE` | Read-only questions and code search |
 | `PLAN` | Splitting a goal into tasks |
+| `DESIGN` | Read-only architectural/interface proposal before coding (Worker role, when gated) |
 | `CODE` | Editing files in a worktree (Worker role) |
-| `REVIEW` | Checking a diff against acceptance criteria |
+| `REVIEW` | Checking a design proposal or a diff against acceptance criteria |
 | `JUDGE` | Choosing a winner in `steam race` |
 
 ## AgentSpec
@@ -28,7 +29,7 @@ If an argument list contains `{prompt}`, the prompt replaces that token. Otherwi
     "readOnlyArgs": ["chat", "--read-only", "{prompt}"],
     "writeArgs": ["chat", "--write", "{prompt}"],
     "modelFlag": "--model",
-    "strengths": {"PLAN": 85, "CODE": 90, "REVIEW": 85, "EXPLORE": 85, "JUDGE": 85},
+    "strengths": {"PLAN": 85, "DESIGN": 85, "CODE": 90, "REVIEW": 85, "EXPLORE": 85, "JUDGE": 85},
     "specialties": ["backend", "shell"],
     "enabled": true
   }
@@ -37,17 +38,17 @@ If an argument list contains `{prompt}`, the prompt replaces that token. Otherwi
 
 ## Built-in agents
 
-Strengths are listed as PLAN / CODE / REVIEW / EXPLORE / JUDGE.
+Strengths are listed as PLAN / DESIGN / CODE / REVIEW / EXPLORE / JUDGE.
 
 | ID | Binary | Vendor | Strengths | Read-only invocation | Write invocation |
 | --- | --- | --- | --- | --- | --- |
-| `claude` | `claude` | `anthropic` | 95 / 95 / 93 / 88 / 95 | `--permission-mode plan -p` | `--allowedTools Read,Edit,Write,Glob,Grep,Bash -p` |
-| `codex` | `codex` | `openai` | 91 / 96 / 95 / 86 / 94 | `exec --skip-git-repo-check --sandbox read-only -` | `exec ... --sandbox workspace-write -` |
-| `kiro` | `kiro-cli` | `aws-kiro` | 89 / 92 / 90 / 94 / 89 | `chat --v2 --no-interactive --wrap never --trust-tools=fs_read,grep,glob,code,introspect` | same with `--trust-all-tools` |
-| `agy` | `agy` | `google-agy` | 94 / 91 / 90 / 93 / 92 | `--sandbox --print {prompt}` | `--sandbox --mode accept-edits --print {prompt}` |
-| `gemini` | `gemini` | `google-gemini` | 91 / 88 / 89 / 95 / 90 | `--skip-trust --approval-mode plan -p ...` | `--skip-trust --approval-mode yolo -p ...` |
-| `dsh` | `dsh` | `deepseek` | 89 / 90 / 88 / 87 / 88 | `--profile headless --permission-mode plan --approval-policy never -` | `--permission-mode danger-full-access` instead of `plan` |
-| `cursor` | `cursor-agent` | `cursor` | 92 / 95 / 92 / 90 / 92 | `--trust --print --output-format text --mode plan {prompt}` | `--trust --force --print --output-format text {prompt}` |
+| `claude` | `claude` | `anthropic` | 95 / 94 / 95 / 93 / 88 / 95 | `--permission-mode plan -p` | `--allowedTools Read,Edit,Write,Glob,Grep,Bash -p` |
+| `codex` | `codex` | `openai` | 91 / 90 / 96 / 95 / 86 / 94 | `exec --skip-git-repo-check --sandbox read-only -` | `exec ... --sandbox workspace-write -` |
+| `kiro` | `kiro-cli` | `aws-kiro` | 89 / 87 / 92 / 90 / 94 / 89 | `chat --v2 --no-interactive --wrap never --trust-tools=fs_read,grep,glob,code,introspect` | same with `--trust-all-tools` |
+| `agy` | `agy` | `google-agy` | 94 / 93 / 91 / 90 / 93 / 92 | `--sandbox --print {prompt}` | `--sandbox --mode accept-edits --print {prompt}` |
+| `gemini` | `gemini` | `google-gemini` | 91 / 90 / 88 / 89 / 95 / 90 | `--skip-trust --approval-mode plan -p ...` | `--skip-trust --approval-mode yolo -p ...` |
+| `dsh` | `dsh` | `deepseek` | 89 / 86 / 90 / 88 / 87 / 88 | `--profile headless --permission-mode plan --approval-policy never -` | `--permission-mode danger-full-access` instead of `plan` |
+| `cursor` | `cursor-agent` | `cursor` | 92 / 91 / 95 / 92 / 90 / 92 | `--trust --print --output-format text --mode plan {prompt}` | `--trust --force --print --output-format text {prompt}` |
 
 The aliases `kiro-cli` (for `kiro`), `cursor-agent` and `cursor-cli` (for `cursor`) and `claude-code` (for `claude`) resolve to the canonical IDs. `cursor` always uses the standalone `cursor-agent` binary, not the IDE shim.
 
@@ -69,7 +70,7 @@ An agent is healthy when it is enabled, installed and not in a cooldown.
 
 ## Isolation
 
-Worker invocations (`CODE` phase with write access) run with a reduced environment and a deny list. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), version checks and `--probe` keep the previous environment and receive no deny arguments, so `git diff`, `git log` and `gh pr view` keep working.
+Worker invocations (`CODE` phase with write access) run with a reduced environment and a deny list. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), the read-only Worker `DESIGN` phase, version checks and `--probe` keep the previous environment and receive no deny arguments, so `git diff`, `git log` and `gh pr view` keep working.
 
 **Environment.** A worker does not inherit common host credentials (with two opt-in exceptions: `claude` keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy): `GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `ARK_API_KEY`, `SSH_AUTH_SOCK`, `AWS_*`, `AZURE_*`, `GCP_*`, `CF_*`, `CLOUDFLARE_*` and any name containing a `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` or `CREDENTIAL` word. `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, `JAVA_HOME`, `XDG_*` and other toolchain variables are kept. `DEEPSEEK_API_KEY` is removed for every child process and cannot be re-enabled.
 

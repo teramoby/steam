@@ -98,7 +98,7 @@ class WorkerIsolationArgvTest {
     void coordinatorAndReadOnlyInvocationsKeepTodaysArgv() {
         for (String id : List.of("claude", "agy", "gemini", "codex", "kiro", "cursor", "dsh")) {
             AgentSpec spec = spec(id);
-            for (TaskPhase phase : List.of(TaskPhase.PLAN, TaskPhase.REVIEW, TaskPhase.EXPLORE, TaskPhase.JUDGE)) {
+            for (TaskPhase phase : List.of(TaskPhase.PLAN, TaskPhase.DESIGN, TaskPhase.REVIEW, TaskPhase.EXPLORE, TaskPhase.JUDGE)) {
                 ExecutionResult r = run(spec, phase, false);
                 assertThat(args(r.stdout())).as(id).noneMatch(a -> a.startsWith("--disallowedTools")
                         || a.equals("--settings") || a.equals("--policy"));

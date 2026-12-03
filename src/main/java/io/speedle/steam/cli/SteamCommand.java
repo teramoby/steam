@@ -252,6 +252,18 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = {"--max-rounds"}, defaultValue = "2", description = "交叉审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
         int maxRounds = 2;
 
+        @Option(names = {"--require-design"},
+                description = "强制每个任务先走只读 DESIGN 并经 Coordinator 批准后再编码（覆盖计划中的 requiresDesign）")
+        boolean requireDesign;
+
+        @Option(names = {"--skip-design"},
+                description = "跳过 DESIGN 阶段，即使计划将 requiresDesign 设为 true")
+        boolean skipDesign;
+
+        @Option(names = {"--max-design-rounds"}, defaultValue = "3",
+                description = "设计审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
+        int maxDesignRounds = 3;
+
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
 
@@ -310,6 +322,12 @@ public final class SteamCommand implements Callable<Integer> {
         }
 
         OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
+            if (requireDesign && skipDesign) {
+                throw new IllegalArgumentException("--require-design and --skip-design are mutually exclusive");
+            }
+            OrchestratorEngine.DesignGateMode designMode = requireDesign
+                    ? OrchestratorEngine.DesignGateMode.REQUIRE
+                    : (skipDesign ? OrchestratorEngine.DesignGateMode.SKIP : OrchestratorEngine.DesignGateMode.AUTO);
             TeamConfig team = normalizedTeam(registry);
             return new OrchestratorEngine.OrchestrationOptions(
                     normalizedAllowedAgents(registry),
@@ -326,7 +344,9 @@ public final class SteamCommand implements Callable<Integer> {
                     new LinkedHashSet<>(team.workers()),
                     team.backupCoordinators(),
                     team.coordinatorOptions(),
-                    team.workerOptions()
+                    team.workerOptions(),
+                    designMode,
+                    Math.max(1, maxDesignRounds)
             );
         }
 
@@ -470,9 +490,9 @@ public final class SteamCommand implements Callable<Integer> {
                 return 0;
             }
 
-            System.out.printf("%-9s %-18s %-10s %-20s %-26s %s%n",
-                    "ID", "TOOL", "STATUS", "STRENGTH(P/C/R/E)", "VERSION", "BINARY");
-            System.out.println("-".repeat(108));
+            System.out.printf("%-9s %-18s %-10s %-24s %-26s %s%n",
+                    "ID", "TOOL", "STATUS", "STRENGTH(P/D/C/R/E)", "VERSION", "BINARY");
+            System.out.println("-".repeat(112));
             for (AgentHealth h : healthList) {
                 String status;
                 if (!h.installed()) {
@@ -485,8 +505,9 @@ public final class SteamCommand implements Callable<Integer> {
                 if (liveProbe.containsKey(h.spec().id())) {
                     status = liveProbe.get(h.spec().id());
                 }
-                String scores = String.format("%d/%d/%d/%d",
+                String scores = String.format("%d/%d/%d/%d/%d",
                         h.spec().strengthFor(TaskPhase.PLAN),
+                        h.spec().strengthFor(TaskPhase.DESIGN),
                         h.spec().strengthFor(TaskPhase.CODE),
                         h.spec().strengthFor(TaskPhase.REVIEW),
                         h.spec().strengthFor(TaskPhase.EXPLORE));

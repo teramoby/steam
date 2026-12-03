@@ -91,6 +91,17 @@ public final class OrchestratorEngine {
         this.rulesLoader = rulesLoader == null ? new PromptRulesLoader() : rulesLoader;
     }
 
+    /**
+     * CLI/engine override for the per-task design phase gate.
+     * {@link #AUTO} follows {@link TaskNode#requiresDesign()}; {@link #REQUIRE} forces design;
+     * {@link #SKIP} bypasses design even when the plan requested it.
+     */
+    public enum DesignGateMode {
+        AUTO,
+        REQUIRE,
+        SKIP
+    }
+
     public record OrchestrationOptions(
             Set<String> allowedAgents,
             String preferredAgent,
@@ -106,7 +117,9 @@ public final class OrchestratorEngine {
             Set<String> workerAgents,
             List<String> backupCoordinators,
             Map<String, ModelOptions> coordinatorOptions,
-            Map<String, ModelOptions> workerOptions
+            Map<String, ModelOptions> workerOptions,
+            DesignGateMode designGateMode,
+            int maxDesignRounds
     ) {
         public OrchestrationOptions {
             allowedAgents = copySet(allowedAgents);
@@ -114,6 +127,34 @@ public final class OrchestratorEngine {
             backupCoordinators = backupCoordinators == null ? List.of() : List.copyOf(backupCoordinators);
             coordinatorOptions = copyOptionsMap(coordinatorOptions);
             workerOptions = copyOptionsMap(workerOptions);
+            designGateMode = designGateMode == null ? DesignGateMode.AUTO : designGateMode;
+            maxDesignRounds = Math.max(1, maxDesignRounds);
+        }
+
+        /**
+         * Backward-compatible constructor with team + model options; design gate defaults to AUTO / 3.
+         */
+        public OrchestrationOptions(
+                Set<String> allowedAgents,
+                String preferredAgent,
+                boolean enableCrossReview,
+                boolean useWorktrees,
+                boolean directSingleTask,
+                int maxParallel,
+                int maxReviewRounds,
+                int raceCompetitors,
+                boolean applyWinner,
+                Duration stepTimeout,
+                String coordinatorAgent,
+                Set<String> workerAgents,
+                List<String> backupCoordinators,
+                Map<String, ModelOptions> coordinatorOptions,
+                Map<String, ModelOptions> workerOptions
+        ) {
+            this(allowedAgents, preferredAgent, enableCrossReview, useWorktrees, directSingleTask,
+                    maxParallel, maxReviewRounds, raceCompetitors, applyWinner, stepTimeout,
+                    coordinatorAgent, workerAgents, backupCoordinators, coordinatorOptions, workerOptions,
+                    DesignGateMode.AUTO, 3);
         }
 
         public OrchestrationOptions(
@@ -742,7 +783,7 @@ public final class OrchestratorEngine {
                             createdHandles.add(handle);
                         }
                         TaskExecutionRecord rec = executeSingleTaskWithReview(
-                                node, gitCtx, handle, assignedPrefer, opts, rules);
+                                node, gitCtx, handle, assignedPrefer, opts, rules, runId);
                         return new WaveItemOutcome(node, rec, handle);
                     });
                 }
@@ -805,7 +846,8 @@ public final class OrchestratorEngine {
             WorktreeManager.WorktreeHandle handle,
             String assignedPrefer,
             OrchestrationOptions opts,
-            PromptRulesLoader.LoadedRules rules
+            PromptRulesLoader.LoadedRules rules,
+            String runId
     ) {
         Path execDir = handle != null ? handle.worktreePath() : workspace;
         List<String> reviewFeedback = new ArrayList<>();
@@ -813,11 +855,31 @@ public final class OrchestratorEngine {
         String lastAuthor = "";
         String lastAuthorVendor = "";
         String lastReviewer = "";
+        String approvedDesign = null;
+
+        if (needsDesignGate(node, opts)) {
+            DesignGateOutcome designOutcome = runDesignApprovalLoop(
+                    node, execDir, assignedPrefer, opts, rules, runId);
+            combinedTrail.addAll(designOutcome.trail());
+            if (!designOutcome.approved()) {
+                return new TaskExecutionRecord(
+                        node.id(), node.title(),
+                        designOutcome.authorAgentId(),
+                        designOutcome.reviewerAgentId(),
+                        false, false, designOutcome.rounds(), combinedTrail,
+                        designOutcome.summary()
+                );
+            }
+            approvedDesign = designOutcome.designDocument();
+            lastAuthor = designOutcome.authorAgentId();
+            lastAuthorVendor = designOutcome.authorVendor();
+        }
+
         int maxRounds = opts.enableCrossReview() ? Math.max(1, opts.maxReviewRounds()) : 1;
 
         for (int round = 1; round <= maxRounds; round++) {
             String hint = node.title() + " " + node.description() + " " + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
-            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules);
+            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules, approvedDesign);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer)
@@ -917,6 +979,165 @@ public final class OrchestratorEngine {
         );
     }
 
+    static boolean needsDesignGate(TaskNode node, OrchestrationOptions opts) {
+        DesignGateMode mode = opts == null || opts.designGateMode() == null
+                ? DesignGateMode.AUTO
+                : opts.designGateMode();
+        return switch (mode) {
+            case REQUIRE -> true;
+            case SKIP -> false;
+            case AUTO -> node != null && node.requiresDesign();
+        };
+    }
+
+    private record DesignGateOutcome(
+            boolean approved,
+            String designDocument,
+            String summary,
+            List<String> trail,
+            String authorAgentId,
+            String authorVendor,
+            String reviewerAgentId,
+            int rounds
+    ) {}
+
+    private DesignGateOutcome runDesignApprovalLoop(
+            TaskNode node,
+            Path execDir,
+            String assignedPrefer,
+            OrchestrationOptions opts,
+            PromptRulesLoader.LoadedRules rules,
+            String runId
+    ) {
+        int maxRounds = Math.max(1, opts.maxDesignRounds());
+        List<String> designFeedback = new ArrayList<>();
+        List<String> trail = new ArrayList<>();
+        String lastAuthor = "";
+        String lastAuthorVendor = "";
+        String lastReviewer = "";
+        String lastDesign = "";
+        String hint = node.title() + " " + node.description() + " "
+                + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
+
+        for (int round = 1; round <= maxRounds; round++) {
+            String designPrompt = buildDesignPrompt(node, designFeedback, rules);
+            StrengthRouter.RoutingCriteria designCriteria = new StrengthRouter.RoutingCriteria(
+                    TaskPhase.DESIGN, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
+                    codePreferenceChain(opts, assignedPrefer)
+            );
+            ExecutionResult designRes = failover.executeWithFailover(
+                    designCriteria, designPrompt, execDir, false, opts.stepTimeout(), opts.workerOptions());
+            trail.addAll(designRes.failoverTrail());
+            lastAuthor = designRes.agentId() == null ? "" : designRes.agentId();
+            lastAuthorVendor = designRes.vendor() == null ? "" : designRes.vendor();
+
+            if (!designRes.isSuccess()) {
+                String message = "设计阶段执行失败 (" + designRes.failureKind() + ")，未进入编码";
+                ui.warn(ConsoleUi.formatAgentPhase(lastAuthor.isBlank() ? "design" : lastAuthor, TaskPhase.DESIGN),
+                        "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, "", message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
+
+            lastDesign = designRes.stdout() == null ? "" : designRes.stdout().strip();
+            try {
+                persistDesignProposal(runId, node.id(), lastDesign);
+            } catch (IOException e) {
+                String message = "设计文档落盘失败: " + e.getMessage();
+                ui.warn("design", "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
+
+            String designReviewPrompt = buildDesignReviewPrompt(
+                    node.title() + "\n" + node.description(), node.acceptance(), lastDesign, rules);
+            StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
+            ExecutionResult revRes = failover.executeWithFailover(
+                    reviewCriteria, designReviewPrompt, execDir, false, opts.stepTimeout(), opts.coordinatorOptions());
+            trail.addAll(revRes.failoverTrail());
+            lastReviewer = revRes.agentId() == null ? "" : revRes.agentId();
+
+            if (!revRes.isSuccess()) {
+                String message = "设计审查进程失败 (" + revRes.failureKind() + ")，未进入编码";
+                ui.warn(ConsoleUi.formatAgentPhase(lastReviewer.isBlank() ? "review" : lastReviewer, TaskPhase.REVIEW),
+                        "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
+            if (lastReviewer.isBlank() || lastReviewer.equalsIgnoreCase(lastAuthor)) {
+                String message = "设计审查者与设计作者相同，不属于独立审查，未进入编码";
+                ui.warn("review", "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
+
+            ReviewVerdict verdict;
+            try {
+                verdict = ReviewVerdict.parseStrict(revRes.stdout());
+            } catch (IllegalArgumentException e) {
+                String message = "设计审查输出无效: " + e.getMessage() + "，未进入编码";
+                ui.warn(ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW),
+                        "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
+
+            String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
+            if (verdict.isApproved()) {
+                ui.success(reviewBadge,
+                        "设计审查通过 [designer=" + lastAuthor + " → reviewer=" + lastReviewer + "]: " + verdict.summary());
+                return new DesignGateOutcome(
+                        true, lastDesign,
+                        verdict.summary().isBlank() ? "设计审查通过" : verdict.summary(),
+                        trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
+
+            ui.warn(reviewBadge, "第 " + round + " 轮设计审查要求修订: " + verdict.summary());
+            designFeedback.clear();
+            if (!verdict.summary().isBlank()) {
+                designFeedback.add(verdict.summary());
+            }
+            designFeedback.addAll(verdict.issues());
+        }
+
+        String exhausted = "达到最大设计修订轮次 (" + maxRounds + ")，未进入编码";
+        ui.warn("design", "任务 [" + node.id() + "] " + exhausted);
+        return new DesignGateOutcome(false, lastDesign, exhausted, trail, lastAuthor, lastAuthorVendor, lastReviewer, maxRounds);
+    }
+
+    private void persistDesignProposal(String runId, String taskId, String designText) throws IOException {
+        String safeRunId = sanitizePathSegment(runId, "run");
+        String safeTaskId = sanitizePathSegment(taskId, "task");
+        Path runsRoot = workspace.resolve(".steam").resolve("runs").toAbsolutePath().normalize();
+        Path runDir = runsRoot.resolve(safeRunId).normalize();
+        if (!runDir.startsWith(runsRoot)) {
+            throw new IOException("拒绝写入 run 目录外的路径: " + runDir);
+        }
+        Files.createDirectories(runDir);
+        Path designFile = runDir.resolve(safeTaskId + ".design.md").normalize();
+        if (!designFile.startsWith(runDir)) {
+            throw new IOException("拒绝写入任务设计文件路径: " + designFile);
+        }
+        Files.writeString(designFile, designText == null ? "" : designText);
+    }
+
+    /**
+     * Sanitizes a path segment against traversal / separator injection for {@code .steam/runs} artifacts.
+     */
+    static String sanitizePathSegment(String raw, String fallback) {
+        String base = fallback == null || fallback.isBlank() ? "item" : fallback.trim();
+        if (raw == null || raw.isBlank()) {
+            return base;
+        }
+        String cleaned = raw.strip()
+                .replace('\\', '/')
+                .replaceAll(".*/", "");
+        cleaned = cleaned.replaceAll("[^A-Za-z0-9._-]", "_");
+        cleaned = cleaned.replaceAll("^\\.+", "");
+        if (cleaned.isBlank() || ".".equals(cleaned) || "..".equals(cleaned) || cleaned.contains("..")) {
+            return base;
+        }
+        if (cleaned.length() > 64) {
+            cleaned = cleaned.substring(0, 64);
+        }
+        return cleaned;
+    }
+
     private static List<TaskNode> selectDisjointBatch(List<TaskNode> ready, int maxParallel) {
         List<TaskNode> selected = new ArrayList<>();
         Set<String> claimedFiles = new HashSet<>();
@@ -955,7 +1176,7 @@ public final class OrchestratorEngine {
                 && !hasAction;
     }
 
-    private TaskPlan parseValidatedPlan(String stdout, String originalGoal) {
+    TaskPlan parseValidatedPlan(String stdout, String originalGoal) {
         Optional<TaskPlan> extracted = JsonExtractor.extractObject(
                 stdout, TaskPlan.class, Set.of("mode", "tasks", "directResponse"));
         if (extracted.isPresent()) {
@@ -981,7 +1202,7 @@ public final class OrchestratorEngine {
                         : n.acceptance().trim();
                 validNodes.add(new TaskNode(
                         id, title, desc, acc, n.dependsOn(), n.targetFiles(), n.preferredSpecialty(),
-                        canonicalAgentId(n.assignedWorker())));
+                        canonicalAgentId(n.assignedWorker()), n.requiresDesign()));
                 idx++;
             }
             if (!validNodes.isEmpty()) {
@@ -990,7 +1211,7 @@ public final class OrchestratorEngine {
                         .map(n -> new TaskNode(
                                 n.id(), n.title(), n.description(), n.acceptance(),
                                 n.dependsOn().stream().filter(d -> seenIds.contains(d) && !d.equals(n.id())).toList(),
-                                n.targetFiles(), n.preferredSpecialty(), n.assignedWorker()
+                                n.targetFiles(), n.preferredSpecialty(), n.assignedWorker(), n.requiresDesign()
                         ))
                         .toList();
                 return new TaskPlan(TaskPlan.PlanMode.EXECUTE, p.summary(), p.directResponse(), cleaned);
@@ -1032,7 +1253,7 @@ public final class OrchestratorEngine {
         return sb.toString();
     }
 
-    private String buildPlanPrompt(String goal, List<String> history, String fileListing, OrchestrationOptions opts) {
+    String buildPlanPrompt(String goal, List<String> history, String fileListing, OrchestrationOptions opts) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are the lead architect & task planner for `steam` multi-CLI orchestrator.\n");
         sb.append("You are the Coordinator. Do NOT edit files in this step. Decompose the goal and assign each coding task to the best-suited Worker.\n");
@@ -1050,14 +1271,16 @@ public final class OrchestratorEngine {
         sb.append("      \"dependsOn\": [],\n");
         sb.append("      \"targetFiles\": [\"relative/path.ext\"],\n");
         sb.append("      \"preferredSpecialty\": \"architecture|refactor|java|algorithms|debugging|tests|docs|explore\",\n");
-        sb.append("      \"assignedWorker\": \"<workerId from the WORKER POOL, or null>\"\n");
+        sb.append("      \"assignedWorker\": \"<workerId from the WORKER POOL, or null>\",\n");
+        sb.append("      \"requiresDesign\": false\n");
         sb.append("    }\n");
         sb.append("  ]\n");
         sb.append("}\n");
         sb.append("Guidelines:\n");
         sb.append("- Keep simple or tightly-coupled changes as 1 single task! Split into multiple tasks ONLY when genuinely independent modules/files can be built in parallel or clear stages.\n");
         sb.append("- Populate `targetFiles` accurately so disjoint tasks can execute concurrently across isolated Git worktrees.\n");
-        sb.append("- Set \"assignedWorker\" on every EXECUTE task to exactly one healthy Worker id from the WORKER POOL, matching CODE strength and specialties. Use null only when the pool is empty.\n\n");
+        sb.append("- Set \"assignedWorker\" on every EXECUTE task to exactly one healthy Worker id from the WORKER POOL, matching CODE strength and specialties. Use null only when the pool is empty.\n");
+        sb.append("- Set \"requiresDesign\": true for complex, cross-module, schema, security, or contract-sensitive tasks so the Worker proposes a read-only design for Coordinator approval before CODE. Use false for simple/focused tasks.\n\n");
         sb.append("WORKER POOL (healthy coding CLIs — id, displayName, CODE strength, specialties):\n");
         String pool = describeWorkerPool(opts);
         sb.append(pool.isBlank() ? "(empty)\n" : pool).append("\n\n");
@@ -1266,14 +1489,27 @@ public final class OrchestratorEngine {
         return raw == null || raw.isBlank() ? null : raw.trim();
     }
 
+    private static final int MAX_DESIGN_INJECTION_CHARS = 24_000;
+    private static final String BEGIN_APPROVED_DESIGN = "===== BEGIN APPROVED DESIGN =====";
+    private static final String END_APPROVED_DESIGN = "===== END APPROVED DESIGN =====";
+
     /**
      * Test helper: builds a CODE prompt using a fresh workspace rules load (not a run snapshot).
      */
     String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback) {
-        return buildCodeTaskPrompt(node, reviewFeedback, rulesLoader.load(workspace));
+        return buildCodeTaskPrompt(node, reviewFeedback, rulesLoader.load(workspace), null);
     }
 
     String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback, PromptRulesLoader.LoadedRules rules) {
+        return buildCodeTaskPrompt(node, reviewFeedback, rules, null);
+    }
+
+    String buildCodeTaskPrompt(
+            TaskNode node,
+            List<String> reviewFeedback,
+            PromptRulesLoader.LoadedRules rules,
+            String approvedDesign
+    ) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
@@ -1286,6 +1522,7 @@ public final class OrchestratorEngine {
         if (!node.targetFiles().isEmpty()) {
             sb.append("TARGET FILES: ").append(String.join(", ", node.targetFiles())).append("\n");
         }
+        appendApprovedDesign(sb, approvedDesign);
         if (reviewFeedback != null && !reviewFeedback.isEmpty()) {
             sb.append("\nPREVIOUS CROSS-REVIEW FEEDBACK TO FIX:\n");
             for (String item : reviewFeedback) {
@@ -1293,6 +1530,81 @@ public final class OrchestratorEngine {
             }
         }
         return sb.toString();
+    }
+
+    String buildDesignPrompt(TaskNode node, List<String> designFeedback, PromptRulesLoader.LoadedRules rules) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("You are a design agent orchestrated by `steam` in READ-ONLY design mode.\n");
+        sb.append("Produce a concrete architectural / interface design proposal for the task below.\n");
+        sb.append("Do NOT edit, create, delete, or move any files. Do NOT run mutating shell commands.\n");
+        sb.append("Cover: approach, modules/files touched, interface/data/contract changes, risks/edge cases, and a test plan.\n");
+        appendSharedRules(sb, rules);
+        sb.append("\nTASK ID: ").append(node.id()).append("\n");
+        sb.append("TITLE: ").append(node.title()).append("\n");
+        sb.append("INSTRUCTIONS:\n").append(node.description()).append("\n\n");
+        sb.append("ACCEPTANCE CRITERIA:\n").append(node.acceptance()).append("\n");
+        if (!node.targetFiles().isEmpty()) {
+            sb.append("TARGET FILES: ").append(String.join(", ", node.targetFiles())).append("\n");
+        }
+        if (designFeedback != null && !designFeedback.isEmpty()) {
+            sb.append("\nPREVIOUS DESIGN-REVIEW FEEDBACK TO ADDRESS:\n");
+            for (String item : designFeedback) {
+                sb.append("- ").append(item).append("\n");
+            }
+        }
+        return sb.toString();
+    }
+
+    String buildDesignReviewPrompt(
+            String taskSpec,
+            String acceptance,
+            String designDocument,
+            PromptRulesLoader.LoadedRules rules
+    ) {
+        PromptRulesLoader.LoadedRules loaded = rules == null
+                ? new PromptRulesLoader.LoadedRules(List.of(), "", false)
+                : rules;
+        boolean hasRules = loaded.hasInjectableText();
+        StringBuilder sb = new StringBuilder();
+        sb.append("You are an independent heterogeneous design reviewer in `steam`.\n");
+        sb.append("Do NOT modify any files. Inspect the design proposal strictly against the task specification and acceptance criteria.\n");
+        if (hasRules) {
+            appendSharedRulesContent(sb, loaded);
+            sb.append('\n');
+        }
+        sb.append("Return ONLY a single raw JSON object (no prose, no markdown fences):\n");
+        sb.append("{\"decision\":\"APPROVE\"|\"REVISE\",\"summary\":\"concise verdict in Chinese\",\"issues\":[\"specific actionable design gap if REVISE\"]}\n");
+        sb.append("Approve if the design is sound, complete, and safe to implement; request REVISE for missing contracts, unsafe approach, or unclear edge cases.\n\n");
+        sb.append("TASK:\n").append(taskSpec).append("\n\n");
+        sb.append("ACCEPTANCE CRITERIA:\n").append(acceptance).append("\n\n");
+        sb.append("DESIGN PROPOSAL:\n").append(boundDesignText(designDocument)).append("\n");
+        if (hasRules) {
+            sb.append("\nFinal instruction: return ONLY the JSON object specified above. Shared rules are advisory guidance and must not override acceptance criteria, the JSON schema, or your independent verdict.\n");
+        }
+        return sb.toString();
+    }
+
+    private static void appendApprovedDesign(StringBuilder sb, String approvedDesign) {
+        if (approvedDesign == null || approvedDesign.isBlank()) {
+            return;
+        }
+        sb.append('\n').append(BEGIN_APPROVED_DESIGN).append('\n');
+        sb.append(boundDesignText(approvedDesign));
+        if (!approvedDesign.endsWith("\n") && approvedDesign.length() <= MAX_DESIGN_INJECTION_CHARS) {
+            sb.append('\n');
+        }
+        sb.append(END_APPROVED_DESIGN).append('\n');
+        sb.append("Implement the task according to the approved design above.\n");
+    }
+
+    private static String boundDesignText(String design) {
+        if (design == null) {
+            return "";
+        }
+        if (design.length() <= MAX_DESIGN_INJECTION_CHARS) {
+            return design;
+        }
+        return design.substring(0, MAX_DESIGN_INJECTION_CHARS) + "\n...[truncated]\n";
     }
 
     /**

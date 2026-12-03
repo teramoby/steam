@@ -7,6 +7,8 @@ import io.speedle.steam.model.TaskPhase;
 import java.util.List;
 import java.util.Map;
 
+import static java.util.Map.entry;
+
 /**
  * Curated built-in definitions for popular local LLM CLI tools, tuned with verified
  * non-interactive flags and capability strength profiles.
@@ -53,12 +55,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         "--model",
                         null,
-                        Map.of(
-                                TaskPhase.PLAN, 95,
-                                TaskPhase.CODE, 95,
-                                TaskPhase.REVIEW, 93,
-                                TaskPhase.EXPLORE, 88,
-                                TaskPhase.JUDGE, 95
+                        Map.ofEntries(
+                                entry(TaskPhase.PLAN, 95),
+                                entry(TaskPhase.DESIGN, 94),
+                                entry(TaskPhase.CODE, 95),
+                                entry(TaskPhase.REVIEW, 93),
+                                entry(TaskPhase.EXPLORE, 88),
+                                entry(TaskPhase.JUDGE, 95)
                         ),
                         List.of("architecture", "refactor", "java", "review", "complex-design"),
                         true, LEVEL_FLAG
@@ -73,12 +76,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         "-m",
                         null,
-                        Map.of(
-                                TaskPhase.CODE, 96,
-                                TaskPhase.REVIEW, 95,
-                                TaskPhase.PLAN, 91,
-                                TaskPhase.EXPLORE, 86,
-                                TaskPhase.JUDGE, 94
+                        Map.ofEntries(
+                                entry(TaskPhase.CODE, 96),
+                                entry(TaskPhase.REVIEW, 95),
+                                entry(TaskPhase.PLAN, 91),
+                                entry(TaskPhase.DESIGN, 90),
+                                entry(TaskPhase.EXPLORE, 86),
+                                entry(TaskPhase.JUDGE, 94)
                         ),
                         List.of("algorithms", "debugging", "review", "tests", "backend"),
                         true, new EffortSpec(Syntax.CODEX_CONFIG, null, List.of())
@@ -95,12 +99,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         "--model",
                         null,
-                        Map.of(
-                                TaskPhase.EXPLORE, 94,
-                                TaskPhase.CODE, 92,
-                                TaskPhase.REVIEW, 90,
-                                TaskPhase.PLAN, 89,
-                                TaskPhase.JUDGE, 89
+                        Map.ofEntries(
+                                entry(TaskPhase.EXPLORE, 94),
+                                entry(TaskPhase.CODE, 92),
+                                entry(TaskPhase.REVIEW, 90),
+                                entry(TaskPhase.PLAN, 89),
+                                entry(TaskPhase.DESIGN, 87),
+                                entry(TaskPhase.JUDGE, 89)
                         ),
                         List.of("fast-iteration", "explore", "code", "git", "shell"),
                         true, LEVEL_FLAG
@@ -115,12 +120,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         "--model",
                         null,
-                        Map.of(
-                                TaskPhase.PLAN, 94,
-                                TaskPhase.EXPLORE, 93,
-                                TaskPhase.CODE, 91,
-                                TaskPhase.REVIEW, 90,
-                                TaskPhase.JUDGE, 92
+                        Map.ofEntries(
+                                entry(TaskPhase.PLAN, 94),
+                                entry(TaskPhase.DESIGN, 93),
+                                entry(TaskPhase.EXPLORE, 93),
+                                entry(TaskPhase.CODE, 91),
+                                entry(TaskPhase.REVIEW, 90),
+                                entry(TaskPhase.JUDGE, 92)
                         ),
                         List.of("planning", "architecture", "fullstack", "explore"),
                         true, LEVEL_FLAG
@@ -137,12 +143,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         "-m",
                         null,
-                        Map.of(
-                                TaskPhase.EXPLORE, 95,
-                                TaskPhase.PLAN, 91,
-                                TaskPhase.REVIEW, 89,
-                                TaskPhase.CODE, 88,
-                                TaskPhase.JUDGE, 90
+                        Map.ofEntries(
+                                entry(TaskPhase.EXPLORE, 95),
+                                entry(TaskPhase.PLAN, 91),
+                                entry(TaskPhase.DESIGN, 90),
+                                entry(TaskPhase.REVIEW, 89),
+                                entry(TaskPhase.CODE, 88),
+                                entry(TaskPhase.JUDGE, 90)
                         ),
                         List.of("large-context", "explore", "docs", "planning"),
                         true
@@ -159,12 +166,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         null,
                         null,
-                        Map.of(
-                                TaskPhase.CODE, 90,
-                                TaskPhase.PLAN, 89,
-                                TaskPhase.REVIEW, 88,
-                                TaskPhase.EXPLORE, 87,
-                                TaskPhase.JUDGE, 88
+                        Map.ofEntries(
+                                entry(TaskPhase.CODE, 90),
+                                entry(TaskPhase.PLAN, 89),
+                                entry(TaskPhase.REVIEW, 88),
+                                entry(TaskPhase.EXPLORE, 87),
+                                entry(TaskPhase.DESIGN, 86),
+                                entry(TaskPhase.JUDGE, 88)
                         ),
                         List.of("reasoning", "math", "chinese", "code"),
                         true, new EffortSpec(Syntax.DSH_PATCH, null, List.of())
@@ -179,12 +187,13 @@ public final class BuiltInAgents {
                         List.of("--version"),
                         "--model",
                         null,
-                        Map.of(
-                                TaskPhase.PLAN, 92,
-                                TaskPhase.CODE, 95,
-                                TaskPhase.REVIEW, 92,
-                                TaskPhase.EXPLORE, 90,
-                                TaskPhase.JUDGE, 92
+                        Map.ofEntries(
+                                entry(TaskPhase.PLAN, 92),
+                                entry(TaskPhase.DESIGN, 91),
+                                entry(TaskPhase.CODE, 95),
+                                entry(TaskPhase.REVIEW, 92),
+                                entry(TaskPhase.EXPLORE, 90),
+                                entry(TaskPhase.JUDGE, 92)
                         ),
                         List.of("code", "refactor", "fullstack", "tests", "ide-edit"),
                         true, new EffortSpec(Syntax.MODEL_PARAMETER, null, List.of())

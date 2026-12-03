@@ -1,0 +1,592 @@
+package io.speedle.steam.orchestrator;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.speedle.steam.agent.AgentRegistry;
+import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.TaskNode;
+import io.speedle.steam.model.TaskPhase;
+import io.speedle.steam.model.TaskPlan;
+import io.speedle.steam.orchestrator.OrchestratorEngine.DesignGateMode;
+import io.speedle.steam.util.ConsoleUi;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class DesignPhaseGateTest {
+
+    private static final Set<PosixFilePermission> EXECUTABLE =
+            PosixFilePermissions.fromString("rwxr-xr-x");
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void taskNodeJsonAndConstructorsDefaultRequiresDesignFalse() throws Exception {
+        TaskNode legacy7 = new TaskNode(
+                "t1", "Title", "Desc", "Acc", List.of(), List.of("a.java"), "java");
+        assertThat(legacy7.requiresDesign()).isFalse();
+        assertThat(legacy7.assignedWorker()).isNull();
+
+        TaskNode legacy8 = new TaskNode(
+                "t1", "Title", "Desc", "Acc", List.of(), List.of("a.java"), "java", "cursor");
+        assertThat(legacy8.requiresDesign()).isFalse();
+        assertThat(legacy8.assignedWorker()).isEqualTo("cursor");
+
+        TaskNode omitted = JSON.readValue("""
+                {"id":"t1","title":"T","description":"D","acceptance":"A",
+                 "dependsOn":[],"targetFiles":[],"preferredSpecialty":"java"}
+                """, TaskNode.class);
+        assertThat(omitted.requiresDesign()).isFalse();
+
+        TaskNode flagged = JSON.readValue("""
+                {"id":"t2","title":"T","description":"D","acceptance":"A",
+                 "dependsOn":[],"targetFiles":[],"preferredSpecialty":"java",
+                 "assignedWorker":"claude","requiresDesign":true}
+                """, TaskNode.class);
+        assertThat(flagged.requiresDesign()).isTrue();
+        assertThat(flagged.assignedWorker()).isEqualTo("claude");
+    }
+
+    @Test
+    void parseValidatedPlanPreservesRequiresDesign() {
+        OrchestratorEngine engine = bareEngine(tempDir.resolve("plan-ws"));
+        TaskPlan plan = engine.parseValidatedPlan("""
+                {"mode":"EXECUTE","summary":"s","directResponse":null,"tasks":[
+                  {"id":"complex","title":"C","description":"do complex",
+                   "acceptance":"ok","dependsOn":[],"targetFiles":["a.java"],
+                   "preferredSpecialty":"architecture","assignedWorker":null,"requiresDesign":true},
+                  {"id":"simple","title":"S","description":"do simple",
+                   "acceptance":"ok","dependsOn":[],"targetFiles":["b.java"],
+                   "preferredSpecialty":"docs","assignedWorker":null}
+                ]}
+                """, "goal");
+        assertThat(plan.tasks()).hasSize(2);
+        assertThat(plan.tasks().get(0).requiresDesign()).isTrue();
+        assertThat(plan.tasks().get(1).requiresDesign()).isFalse();
+    }
+
+    @Test
+    void buildPlanPromptDocumentsRequiresDesign() {
+        OrchestratorEngine engine = bareEngine(tempDir.resolve("prompt-ws"));
+        String prompt = engine.buildPlanPrompt("goal", List.of(), "(none)", OrchestratorEngine.OrchestrationOptions.defaults());
+        assertThat(prompt)
+                .contains("\"requiresDesign\": false")
+                .contains("requiresDesign\": true")
+                .contains("complex, cross-module, schema, security");
+    }
+
+    @Test
+    void sanitizePathSegmentBlocksTraversal() {
+        assertThat(OrchestratorEngine.sanitizePathSegment("../etc/passwd", "task"))
+                .isEqualTo("passwd");
+        assertThat(OrchestratorEngine.sanitizePathSegment("..", "task")).isEqualTo("task");
+        assertThat(OrchestratorEngine.sanitizePathSegment("../../x", "task")).isEqualTo("x");
+        assertThat(OrchestratorEngine.sanitizePathSegment("ok-task_1", "task")).isEqualTo("ok-task_1");
+        assertThat(OrchestratorEngine.sanitizePathSegment("a/b\\c", "task")).isEqualTo("c");
+        assertThat(OrchestratorEngine.sanitizePathSegment(null, "task")).isEqualTo("task");
+    }
+
+    @Test
+    void designApproveThenCodePersistsDesignAndInjectsIntoCodePrompt() throws Exception {
+        Path repo = tempDir.resolve("design-approve-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path capture = tempDir.resolve("code-prompt.txt");
+        Path designLog = tempDir.resolve("design-calls.log");
+        Path codeLog = tempDir.resolve("code-calls.log");
+        Files.writeString(designLog, "");
+        Files.writeString(codeLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one complex task","directResponse":null,"tasks":[{"id":"complex-task","title":"Add gateway","description":"Create gateway.txt with APPROVED body.","acceptance":"gateway.txt exists.","dependsOn":[],"targetFiles":["gateway.txt"],"preferredSpecialty":"architecture","assignedWorker":"alpha","requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf 'design\\n' >> '__DESIGN_LOG__'
+                  printf '%s\\n' 'APPROACH: write gateway.txt'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Design looks sound","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Code ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf 'code\\n' >> '__CODE_LOG__'
+                  printf '%s' "$prompt" > '__CAPTURE__'
+                  if printf '%s' "$prompt" | /usr/bin/grep -q "BEGIN APPROVED DESIGN"; then
+                    printf '%s\\n' 'APPROVED' > gateway.txt
+                  else
+                    printf '%s\\n' 'MISSING-DESIGN' > gateway.txt
+                  fi
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """
+                .replace("__DESIGN_LOG__", designLog.toAbsolutePath().toString())
+                .replace("__CODE_LOG__", codeLog.toAbsolutePath().toString())
+                .replace("__CAPTURE__", capture.toAbsolutePath().toString());
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-cli"), script);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-cli"), script);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-approve-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run("Add gateway", List.of(), options(DesignGateMode.AUTO, 3));
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
+        assertThat(rec.approved()).isTrue();
+        assertThat(rec.merged()).isTrue();
+        assertThat(repo.resolve("gateway.txt")).content(StandardCharsets.UTF_8).isEqualTo("APPROVED\n");
+
+        Path designFile = findDesignFile(repo, "complex-task");
+        assertThat(designFile).content(StandardCharsets.UTF_8).contains("APPROACH: write gateway.txt");
+
+        String codePrompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(codePrompt)
+                .contains("===== BEGIN APPROVED DESIGN =====")
+                .contains("APPROACH: write gateway.txt")
+                .contains("===== END APPROVED DESIGN =====");
+        assertThat(Files.readString(designLog, StandardCharsets.UTF_8).trim()).isEqualTo("design");
+        assertThat(Files.readString(codeLog, StandardCharsets.UTF_8).trim()).isEqualTo("code");
+    }
+
+    @Test
+    void designReviseThenApproveLoopsBeforeCode() throws Exception {
+        Path repo = tempDir.resolve("design-revise-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path state = tempDir.resolve("design-revise-state.txt");
+        Files.writeString(state, "0\n");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"complex","directResponse":null,"tasks":[{"id":"t-design","title":"Design then code","description":"Create note.txt with FINAL.","acceptance":"note.txt exists.","dependsOn":[],"targetFiles":["note.txt"],"preferredSpecialty":"architecture","assignedWorker":"alpha","requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  if printf '%s' "$prompt" | /usr/bin/grep -q "Add risks section"; then
+                    printf '%s\\n' 'DESIGN-V2 with risks'
+                  else
+                    printf '%s\\n' 'DESIGN-V1 incomplete'
+                  fi
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  n=$(/bin/cat '__STATE__')
+                  n=$((n+1))
+                  printf '%s\\n' "$n" > '__STATE__'
+                  if [ "$n" -eq 1 ]; then
+                    printf '%s\\n' '{"decision":"REVISE","summary":"Need more detail","issues":["Add risks section"]}'
+                  else
+                    printf '%s\\n' '{"decision":"APPROVE","summary":"Design ready","issues":[]}'
+                  fi
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Code ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  if printf '%s' "$prompt" | /usr/bin/grep -q "DESIGN-V2 with risks"; then
+                    printf '%s\\n' 'FINAL' > note.txt
+                  else
+                    printf '%s\\n' 'WRONG' > note.txt
+                  fi
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__STATE__", state.toAbsolutePath().toString());
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-revise-cli"), script);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-revise-cli"), script);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-revise-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run("Design then code", List.of(), options(DesignGateMode.AUTO, 3));
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(repo.resolve("note.txt")).content(StandardCharsets.UTF_8).isEqualTo("FINAL\n");
+        assertThat(Files.readString(state, StandardCharsets.UTF_8).trim()).isEqualTo("2");
+        assertThat(findDesignFile(repo, "t-design")).content(StandardCharsets.UTF_8).contains("DESIGN-V2 with risks");
+    }
+
+    @Test
+    void maxDesignRoundsHaltsWithoutInvokingCode() throws Exception {
+        Path repo = tempDir.resolve("design-max-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path codeLog = tempDir.resolve("max-code.log");
+        Files.writeString(codeLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"complex","directResponse":null,"tasks":[{"id":"blocked","title":"Never code","description":"Create blocked.txt","acceptance":"blocked.txt exists","dependsOn":[],"targetFiles":["blocked.txt"],"preferredSpecialty":"architecture","assignedWorker":"alpha","requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf '%s\\n' 'weak design'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '%s\\n' '{"decision":"REVISE","summary":"Still incomplete","issues":["Missing contracts"]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf 'CODE\\n' >> '__CODE_LOG__'
+                  printf '%s\\n' 'SHOULD-NOT-RUN' > blocked.txt
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__CODE_LOG__", codeLog.toAbsolutePath().toString());
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-max-cli"), script);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-max-cli"), script);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-max-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run("Never code", List.of(), options(DesignGateMode.AUTO, 2));
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
+        assertThat(rec.approved()).isFalse();
+        assertThat(rec.merged()).isFalse();
+        assertThat(rec.summary()).contains("最大设计修订轮次");
+        assertThat(Files.readString(codeLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(repo.resolve("blocked.txt")).doesNotExist();
+        assertThat(git(repo, "ls-files")).doesNotContain("blocked.txt");
+        assertThat(findDesignFile(repo, "blocked")).content(StandardCharsets.UTF_8).contains("weak design");
+    }
+
+    @Test
+    void simpleTaskBypassesDesignWithZeroExtraCalls() throws Exception {
+        Path repo = tempDir.resolve("design-bypass-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path designLog = tempDir.resolve("bypass-design.log");
+        Files.writeString(designLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"simple","directResponse":null,"tasks":[{"id":"simple","title":"Write hello","description":"Create hello.txt","acceptance":"hello.txt exists","dependsOn":[],"targetFiles":["hello.txt"],"preferredSpecialty":"docs","assignedWorker":"alpha","requiresDesign":false}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf 'DESIGN\\n' >> '__DESIGN_LOG__'
+                  printf '%s\\n' 'should-not-design'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'hello' > hello.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__DESIGN_LOG__", designLog.toAbsolutePath().toString());
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-bypass-cli"), script);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-bypass-cli"), script);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-bypass-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run("Write hello", List.of(), options(DesignGateMode.AUTO, 3));
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(repo.resolve("hello.txt")).content(StandardCharsets.UTF_8).isEqualTo("hello\n");
+        assertThat(Files.exists(repo.resolve(".steam/runs"))).isFalse();
+    }
+
+    @Test
+    void requireDesignForcesGateEvenWhenPlanSaysFalse() throws Exception {
+        Path repo = tempDir.resolve("design-require-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path designLog = tempDir.resolve("require-design.log");
+        Files.writeString(designLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"forced","directResponse":null,"tasks":[{"id":"forced","title":"Forced design","description":"Create forced.txt","acceptance":"forced.txt exists","dependsOn":[],"targetFiles":["forced.txt"],"preferredSpecialty":"docs","assignedWorker":"alpha","requiresDesign":false}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf 'DESIGN\\n' >> '__DESIGN_LOG__'
+                  printf '%s\\n' 'forced design body'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'forced' > forced.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__DESIGN_LOG__", designLog.toAbsolutePath().toString());
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-require-cli"), script);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-require-cli"), script);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-require-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run("Forced design", List.of(), options(DesignGateMode.REQUIRE, 3));
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(Files.readString(designLog, StandardCharsets.UTF_8).trim()).isEqualTo("DESIGN");
+        assertThat(findDesignFile(repo, "forced")).content(StandardCharsets.UTF_8).contains("forced design body");
+    }
+
+    @Test
+    void skipDesignBypassesEvenWhenPlanRequiresIt() throws Exception {
+        Path repo = tempDir.resolve("design-skip-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path designLog = tempDir.resolve("skip-design.log");
+        Files.writeString(designLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"skip","directResponse":null,"tasks":[{"id":"skipped","title":"Skip design","description":"Create skipped.txt","acceptance":"skipped.txt exists","dependsOn":[],"targetFiles":["skipped.txt"],"preferredSpecialty":"architecture","assignedWorker":"alpha","requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf 'DESIGN\\n' >> '__DESIGN_LOG__'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'skipped' > skipped.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__DESIGN_LOG__", designLog.toAbsolutePath().toString());
+
+        Path alphaBin = writeExecutable(tempDir.resolve("alpha-skip-cli"), script);
+        Path betaBin = writeExecutable(tempDir.resolve("beta-skip-cli"), script);
+
+        AgentSpec alpha = agent("alpha", "vendor-a", alphaBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-skip-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome = engine.run("Skip design", List.of(), options(DesignGateMode.SKIP, 3));
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(repo.resolve("skipped.txt")).content(StandardCharsets.UTF_8).isEqualTo("skipped\n");
+    }
+
+    @Test
+    void needsDesignGateHonorsModeOverrides() {
+        TaskNode required = new TaskNode("t", "t", "d", "a", List.of(), List.of(), "java", null, true);
+        TaskNode simple = new TaskNode("t", "t", "d", "a", List.of(), List.of(), "java", null, false);
+        assertThat(OrchestratorEngine.needsDesignGate(required, options(DesignGateMode.AUTO, 3))).isTrue();
+        assertThat(OrchestratorEngine.needsDesignGate(simple, options(DesignGateMode.AUTO, 3))).isFalse();
+        assertThat(OrchestratorEngine.needsDesignGate(simple, options(DesignGateMode.REQUIRE, 3))).isTrue();
+        assertThat(OrchestratorEngine.needsDesignGate(required, options(DesignGateMode.SKIP, 3))).isFalse();
+    }
+
+    private static Path findDesignFile(Path repo, String taskId) throws Exception {
+        Path runs = repo.resolve(".steam/runs");
+        assertThat(runs).exists();
+        try (var runsDirs = Files.list(runs)) {
+            Path runDir = runsDirs.filter(Files::isDirectory).findFirst().orElseThrow();
+            Path design = runDir.resolve(taskId + ".design.md");
+            assertThat(design).exists();
+            return design;
+        }
+    }
+
+    private static OrchestratorEngine bareEngine(Path workspace) {
+        try {
+            Files.createDirectories(workspace);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        CooldownStore store = new CooldownStore(workspace.resolve("cd.json"));
+        AgentRegistry registry = new AgentRegistry(store, List.of(), List.of(workspace));
+        return new OrchestratorEngine(workspace, registry, store, ui);
+    }
+
+    private static OrchestratorEngine engine(Path repo, Path cooldownFile, AgentSpec... specs) {
+        CooldownStore store = new CooldownStore(cooldownFile);
+        AgentRegistry registry = new AgentRegistry(store, List.of(specs), List.of(repo.getParent()));
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        return new OrchestratorEngine(repo, registry, store, ui);
+    }
+
+    private static OrchestratorEngine.OrchestrationOptions options(DesignGateMode mode, int maxDesignRounds) {
+        return new OrchestratorEngine.OrchestrationOptions(
+                Set.of(),
+                null,
+                true,
+                true,
+                false,
+                3,
+                2,
+                2,
+                true,
+                Duration.ofSeconds(30),
+                null,
+                Set.of(),
+                List.of(),
+                Map.of(),
+                Map.of(),
+                mode,
+                maxDesignRounds
+        );
+    }
+
+    private static AgentSpec agent(String id, String vendor, Path executable, Map<TaskPhase, Integer> strengths) {
+        return new AgentSpec(
+                id,
+                id,
+                vendor,
+                executable.toAbsolutePath().toString(),
+                List.of(),
+                List.of(),
+                List.of("--version"),
+                null,
+                null,
+                strengths,
+                List.of("architecture", "modules"),
+                true
+        );
+    }
+
+    private static void initRepo(Path repo) throws Exception {
+        git(repo, "init", "-b", "main");
+        git(repo, "config", "user.email", "steam@localhost");
+        git(repo, "config", "user.name", "steam");
+        git(repo, "config", "commit.gpgsign", "false");
+        git(repo, "config", "core.autocrlf", "false");
+        Path noHooks = repo.resolve("no-hooks");
+        Files.createDirectories(noHooks);
+        git(repo, "config", "core.hooksPath", noHooks.toAbsolutePath().toString());
+        Files.writeString(repo.resolve("README.md"), "init\n");
+        git(repo, "add", "README.md");
+        git(repo, "commit", "-m", "init");
+    }
+
+    private static Path writeExecutable(Path path, String script) throws Exception {
+        String body = script.stripIndent();
+        if (!body.endsWith("\n")) {
+            body = body + "\n";
+        }
+        Files.writeString(path, body);
+        Files.setPosixFilePermissions(path, EXECUTABLE);
+        return path;
+    }
+
+    private static String git(Path cwd, String... args) throws Exception {
+        List<String> command = new ArrayList<>();
+        command.add("git");
+        command.addAll(List.of(args));
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(cwd.toFile());
+        pb.environment().put("GIT_CONFIG_GLOBAL", "/dev/null");
+        pb.environment().put("GIT_CONFIG_SYSTEM", "/dev/null");
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        Process process = pb.start();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<String> outF = pool.submit(() -> new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            Future<String> errF = pool.submit(() -> new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+            if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                throw new IllegalStateException("git timed out: " + command);
+            }
+            String out = outF.get(5, TimeUnit.SECONDS);
+            String err = errF.get(5, TimeUnit.SECONDS);
+            if (process.exitValue() != 0) {
+                throw new IllegalStateException("git " + List.of(args) + " failed (" + process.exitValue() + "): " + err + out);
+            }
+            return out;
+        }
+    }
+}

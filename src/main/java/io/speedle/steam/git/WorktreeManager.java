@@ -249,24 +249,22 @@ public final class WorktreeManager {
                                     + " moved to an unrelated commit and was not overwritten; inspect "
                                     + baseWorktree + " manually");
                         }
-                        // Only reset when the index and working tree hold exactly the verified tree, so
-                        // the reset discards the held merge content and nothing a concurrent writer made.
+                        // Only restore when the index and tracked working tree still match the verified tree.
                         if (!matchesTree(baseWorktree, verifiedSha)) {
                             return new MergeResult(false, held
-                                    + "; the base worktree has unexpected tracked modifications and was not reset;"
+                                    + "; the base worktree has unexpected tracked modifications;"
                                     + " inspect " + baseWorktree + " manually");
                         }
-                        // Restoring the base tree would overwrite untracked files at paths it tracks.
-                        if (!hasNoUntrackedFiles(baseWorktree)) {
+                        Optional<String> pathProblem = restorationPathProblem(repo, baseWorktree, baseSha, verifiedSha);
+                        if (pathProblem.isPresent()) {
                             return new MergeResult(false, held
-                                    + "; the base worktree has untracked files and was not reset;"
-                                    + " inspect " + baseWorktree + " manually");
-                        }
-                        if (!baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))
-                                || !restoreBaseWorktree(baseWorktree, baseRef, baseSha)) {
-                            return new MergeResult(false, held
-                                    + "; automatic restoration of the base worktree failed; inspect "
+                                    + "; " + pathProblem.get() + "; inspect HEAD and the base worktree at "
                                     + baseWorktree + " manually");
+                        }
+                        if (!restoreBaseWorktree(repo, baseWorktree, baseBranch, baseSha, verifiedSha)) {
+                            return new MergeResult(false, held
+                                    + "; automatic restoration of the base worktree failed; inspect HEAD and the base"
+                                    + " worktree at " + baseWorktree + " manually");
                         }
                         return new MergeResult(false, held);
                     }
@@ -289,11 +287,15 @@ public final class WorktreeManager {
         return new MergeResult(false, held + "; inspect " + baseWorktree + " manually");
     }
 
-    /** Re-attaches the base worktree to its branch and restores its index and tree; false on any failure. */
-    private boolean restoreBaseWorktree(Path baseWorktree, String baseRef, String baseSha) {
+    /** Restores the index and working tree before re-attaching HEAD; false on any failure. */
+    private boolean restoreBaseWorktree(Path repo, Path baseWorktree, String baseBranch, String baseSha,
+                                        String verifiedSha) {
         try {
-            if (runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef)).exitCode != 0) return false;
-            return runGit(baseWorktree, List.of("read-tree", "--reset", "-u", baseSha)).exitCode == 0;
+            if (!baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) return false;
+            if (runGit(baseWorktree, List.of("read-tree", "-m", "-u", verifiedSha, baseSha)).exitCode != 0) {
+                return false;
+            }
+            return runGit(baseWorktree, List.of("symbolic-ref", "HEAD", "refs/heads/" + baseBranch)).exitCode == 0;
         } catch (RuntimeException e) {
             return false;
         }
@@ -323,13 +325,31 @@ public final class WorktreeManager {
         }
     }
 
-    /** True only if git status succeeds and reports no untracked files; any error counts as untracked. */
-    private boolean hasNoUntrackedFiles(Path worktree) {
+    /** Reports the first untracked or ignored path that blocks restoration, or a Git failure. */
+    private Optional<String> restorationPathProblem(Path repo, Path baseWorktree, String baseSha, String verifiedSha) {
+        String failure = "could not check for conflicting untracked or ignored files";
         try {
-            CmdOut status = runGit(worktree, List.of("status", "--porcelain", "--untracked-files=all"));
-            return status.exitCode == 0 && status.stdout.lines().noneMatch(line -> line.startsWith("?? "));
+            // Report both ends of a rename so restoring the old path is checked too.
+            CmdOut diff = runGit(repo, List.of("diff", "--no-renames", "--name-only", "-z", baseSha, verifiedSha, "--"));
+            if (diff.exitCode != 0) return Optional.of(failure);
+            // With no exclusion rules, --others includes ignored files.
+            CmdOut others = runGit(baseWorktree, List.of("ls-files", "-z", "--others"));
+            if (others.exitCode != 0) return Optional.of(failure);
+            if (diff.stdout.isEmpty() || others.stdout.isEmpty()) return Optional.empty();
+
+            String[] changedPaths = diff.stdout.split("\0");
+            for (String other : others.stdout.split("\0")) {
+                // Git lists an embedded repository as a directory with a trailing slash.
+                String path = other.endsWith("/") ? other.substring(0, other.length() - 1) : other;
+                for (String changed : changedPaths) {
+                    if (path.equals(changed) || path.startsWith(changed + "/") || changed.startsWith(path + "/")) {
+                        return Optional.of("conflicting untracked or ignored path '" + other + "' blocks restoration");
+                    }
+                }
+            }
+            return Optional.empty();
         } catch (RuntimeException e) {
-            return false;
+            return Optional.of(failure);
         }
     }
 

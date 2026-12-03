@@ -29,8 +29,6 @@ class MergeTrainExecutorTest {
         command("config", "user.name", "Merge Train Test");
         command("config", "user.email", "queue@example.test");
         commit("shared.txt", "original\n");
-        // Test scaffolding must not count as untracked content in the base worktree.
-        Files.writeString(repo.resolve(".git/info/exclude"), "test-hooks/\n.steam/\n");
         store = new MergeQueueStore(repo);
         train = new MergeTrainExecutor(git.detectContext(repo).orElseThrow(), git, store);
     }
@@ -58,6 +56,8 @@ class MergeTrainExecutorTest {
         branch("feature", "feature.txt", "reviewed\n");
         train.enqueue("feature", "main", false, null);
         String base = command("rev-parse", "main");
+        Path scratch = repo.resolve("scratch.txt");
+        Files.writeString(scratch, "untracked notes\n");
         Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
         command("config", "core.hooksPath", hooks.toString());
         Path hook = hooks.resolve("post-merge");
@@ -71,6 +71,7 @@ class MergeTrainExecutorTest {
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
         assertTrue(result.message().contains("after merge"));
         assertBaseWorktreeRestored(base);
+        assertEquals("untracked notes\n", Files.readString(scratch));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 
@@ -79,6 +80,8 @@ class MergeTrainExecutorTest {
         branch("feature", "feature.txt", "reviewed\n");
         train.enqueue("feature", "main", false, null);
         String base = command("rev-parse", "main");
+        Path scratch = repo.resolve("scratch.txt");
+        Files.writeString(scratch, "untracked notes\n");
         Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
         command("config", "core.hooksPath", hooks.toString());
         Path hook = hooks.resolve("post-merge");
@@ -92,6 +95,7 @@ class MergeTrainExecutorTest {
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
         assertTrue(result.message().contains("after merge"));
         assertBaseWorktreeRestored(base);
+        assertEquals("untracked notes\n", Files.readString(scratch));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 
@@ -227,16 +231,50 @@ class MergeTrainExecutorTest {
 
         var result = train.runNext();
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
-        assertTrue(result.message().contains("untracked files and was not reset"), result.message());
+        assertTrue(result.message().contains("conflicting untracked or ignored path 'old.txt'"), result.message());
+        assertTrue(result.message().contains("inspect HEAD and the base worktree"), result.message());
         assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("HEAD", command("rev-parse", "--abbrev-ref", "HEAD"));
         assertEquals("untracked\n", Files.readString(repo.resolve("old.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void ignoredFileAtBaseTrackedPathIsPreservedOnRollback() throws Exception {
+        String path = "config/generated.json";
+        Files.createDirectories(repo.resolve("config"));
+        commit(path, "{\"tracked\":true}\n");
+        String base = commit(".gitignore", "/" + path + "\n");
+        command("switch", "-c", "feature");
+        command("rm", "-q", "--", path);
+        command("commit", "--no-gpg-sign", "-m", "delete generated config");
+        command("switch", "main");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach && mkdir -p config && "
+                + "echo '{\"generated\":true}' > config/generated.json\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("conflicting untracked or ignored path '" + path + "'"), result.message());
+        assertTrue(result.message().contains("inspect HEAD and the base worktree"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("HEAD", command("rev-parse", "--abbrev-ref", "HEAD"));
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "HEAD"));
+        assertEquals(path, command("ls-files", "--others", "--ignored", "--exclude-standard", "--", path));
+        assertEquals("{\"generated\":true}\n", Files.readString(repo.resolve(path)));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 
     private void assertBaseWorktreeRestored(String base) throws Exception {
         assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
         assertEquals(base, command("rev-parse", "refs/heads/main"));
-        assertEquals("", command("status", "--porcelain"));
+        assertEquals("", command("status", "--porcelain", "--untracked-files=no"));
         assertFalse(Files.exists(repo.resolve("feature.txt")));
     }
 

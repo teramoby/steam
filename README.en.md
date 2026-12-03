@@ -228,7 +228,7 @@ steam rules --json
 steam cooldowns
 steam cooldowns --clear
 
-# Send a task update from another terminal and check ACKs (defaults to the latest execution)
+# During a run, send a task update from another terminal and check ACKs
 steam tell task-1 "Keep the old configuration format compatible"
 steam inbox
 steam inbox task-1 --run RUN_ID --json

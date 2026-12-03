@@ -94,12 +94,21 @@ class SteamReplRulesTest {
     @Test
     void inboxSlashCommandsSendAndDisplayDirectivesWithoutStartingAWorker() throws Exception {
         var store = new TaskInboxStore(tmp);
-        store.startRun("run-1", java.util.List.of("task-1", "task-2"));
+        String runId = java.util.UUID.randomUUID().toString();
+        store.startRun(runId, java.util.List.of("task-1", "task-2"));
+        try {
+            verifyInboxSlashCommands(store, runId);
+        } finally {
+            store.finishRun(runId);
+        }
+    }
+
+    private void verifyInboxSlashCommands(TaskInboxStore store, String runId) throws Exception {
         var repl = repl(new PromptRulesLoader(tmp.resolve("config")));
         String out = drive(repl, "/help\n/tell task-1 Keep local changes\n/inbox\n/inbox task-1\n");
         assertThat(out).contains("/tell <taskId>", "/inbox [taskId]", "Sent directive #1",
                 "task-1 (1 pending)", "task-2 (0 pending)", "Keep local changes [PENDING]");
-        var status = store.status("run-1", "task-1");
+        var status = store.status(runId, "task-1");
         assertThat(status.pending()).hasSize(1);
         var token = java.util.regex.Pattern.compile("\\[token:([0-9a-f]{16})\\]")
                 .matcher(Files.readString(status.inboxPath())).results().findFirst().orElseThrow().group(1);

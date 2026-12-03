@@ -6,8 +6,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.speedle.steam.orchestrator.TaskInboxStore.InboxMessage;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -17,15 +20,24 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class TaskInboxStoreTest {
-    @TempDir Path workspace;
+    @TempDir Path tempDir;
+    Path workspace;
+    Path keyDir;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        workspace = Files.createDirectory(tempDir.resolve("workspace"));
+        keyDir = tempDir.resolve("keys");
+    }
 
     @Test
     void concurrentVirtualThreadsAppendAndReadAtomicSnapshotsAcrossStoreInstances() throws Exception {
-        var store = new TaskInboxStore(workspace);
+        var store = new TaskInboxStore(workspace, keyDir);
         store.startRun("run-1", List.of("task-1", "waiting-task"));
         assertThat(store.resolveRunId(null)).isEqualTo("run-1");
         assertThat(store.statuses("run-1")).extracting(TaskInboxStore.InboxStatus::taskId)
@@ -36,7 +48,7 @@ class TaskInboxStoreTest {
             for (int i = 0; i < count; i++) {
                 String text = "directive " + i;
                 results.add(pool.submit(() -> {
-                    var writer = new TaskInboxStore(workspace);
+                    var writer = new TaskInboxStore(workspace, keyDir);
                     InboxMessage sent = writer.append("run-1", "task-1", text);
                     assertThat(store.status("run-1", "task-1").messages()).contains(sent);
                     return sent;
@@ -57,7 +69,7 @@ class TaskInboxStoreTest {
 
     @Test
     void sanitizesDirectivesAndUsesLatestAckForEachSequence() throws Exception {
-        var store = new TaskInboxStore(workspace);
+        var store = new TaskInboxStore(workspace, keyDir);
         store.startRun("run", List.of("task"));
         var ackPath = store.status("run", "task").ackPath();
         Files.writeString(ackPath, """
@@ -94,7 +106,7 @@ class TaskInboxStoreTest {
 
     @Test
     void appendCannotLandBetweenFinalPendingCheckAndIntegration() throws Exception {
-        var store = new TaskInboxStore(workspace);
+        var store = new TaskInboxStore(workspace, keyDir);
         store.startRun("run", List.of("task"));
         var startingAppend = new CountDownLatch(1);
         try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -103,7 +115,7 @@ class TaskInboxStoreTest {
                     assertThat(store.status("run", "task").pending()).isEmpty();
                     var future = pool.submit(() -> {
                         startingAppend.countDown();
-                        return new TaskInboxStore(workspace).append("run", "task", "Late directive");
+                        return new TaskInboxStore(workspace, keyDir).append("run", "task", "Late directive");
                     });
                     assertThat(startingAppend.await(5, TimeUnit.SECONDS)).isTrue();
                     assertThatThrownBy(() -> future.get(150, TimeUnit.MILLISECONDS))
@@ -124,7 +136,7 @@ class TaskInboxStoreTest {
 
     @Test
     void rejectsTraversalInEitherIdAndRefusesSymlinkedStorage() throws Exception {
-        var store = new TaskInboxStore(workspace);
+        var store = new TaskInboxStore(workspace, keyDir);
         for (String id : List.of("..", "../escape", "/absolute", "a/b", "a\\b", "a..b")) {
             assertThatThrownBy(() -> store.append(id, "task", "message"))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("runId");
@@ -139,5 +151,44 @@ class TaskInboxStoreTest {
         assertThatThrownBy(() -> store.append("run", "task", "message"))
                 .isInstanceOf(java.io.IOException.class);
         assertThat(outside.resolve("runs")).doesNotExist();
+    }
+
+    @Test
+    void rejectsRunReuseAndRetiresOwnerOnlyKey() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        store.startRun("run", List.of("task"));
+        Path key = keyDir.resolve("run.key");
+        assertThat(Files.size(key)).isEqualTo(32);
+        if (Files.getFileStore(key).supportsFileAttributeView("posix")) {
+            assertThat(Files.getPosixFilePermissions(key))
+                    .isEqualTo(PosixFilePermissions.fromString("rw-------"));
+        }
+        var first = store.append("run", "task", "original");
+        assertThatThrownBy(() -> store.startRun("run", List.of("other")))
+                .isInstanceOf(FileAlreadyExistsException.class);
+        assertThat(store.statuses("run")).singleElement().satisfies(
+                status -> assertThat(status.messages()).containsExactly(first));
+        store.finishRun("run");
+        assertThat(key).doesNotExist();
+        assertThatThrownBy(() -> store.startRun("run", List.of("task")))
+                .isInstanceOf(FileAlreadyExistsException.class);
+        assertThatThrownBy(() -> store.status("run", "task"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("run may have ended");
+    }
+
+    @Test
+    void signaturesBindDirectiveToItsRunTaskAndText() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        store.startRun("run", List.of("task", "other"));
+        var sent = store.append("run", "task", "authentic");
+        Path inbox = store.inboxPath("run", "task");
+        String signed = Files.readString(inbox);
+        Files.writeString(inbox, signed.replace("authentic", "tampered"), StandardOpenOption.APPEND);
+        Files.writeString(store.inboxPath("run", "other"), signed);
+        store.startRun("other-run", List.of("task"));
+        Files.writeString(store.inboxPath("other-run", "task"), signed);
+        assertThat(store.status("run", "task").messages()).containsExactly(sent);
+        assertThat(store.status("run", "other").messages()).isEmpty();
+        assertThat(store.status("other-run", "task").messages()).isEmpty();
     }
 }

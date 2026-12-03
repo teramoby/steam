@@ -4,6 +4,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
+import io.speedle.steam.agent.PromptRulesLoader;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -12,6 +13,9 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -21,10 +25,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /** Durable coordinator directives and worker acknowledgments, shared across Steam processes. */
 public final class TaskInboxStore {
@@ -32,19 +39,28 @@ public final class TaskInboxStore {
     private static final String INBOX_SUFFIX = ".inbox.md";
     private static final String ACK_SUFFIX = ".inbox-ack.md";
     private static final Pattern ID = Pattern.compile("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}");
-    // Keep older directives visible and sequenced, but never accept an unbound ACK for one.
     private static final Pattern MESSAGE = Pattern.compile(
-            "^(\\d+)\\. (\\S+) (?:\\[token:([0-9a-f]{16})\\] )?(.+)$");
+            "^([1-9][0-9]*)\\. (\\S+) \\[token:([0-9a-f]{16})\\] \\[sig:([0-9a-f]{64})\\] (.+)$");
     private static final Pattern ACK = Pattern.compile("^ACK\\s+(\\d+)\\s+([0-9a-f]{16})\\s+(\\S+)(?:\\s+(.*))?$",
             Pattern.CASE_INSENSITIVE);
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final HexFormat HEX = HexFormat.of();
+    private static final String HMAC = "HmacSHA256";
+    private static final int KEY_BYTES = 32;
+    private static final System.Logger LOG = System.getLogger(TaskInboxStore.class.getName());
     // FileChannel rejects overlapping locks in the same JVM, even across store instances.
     private static final Object[] JVM_LOCKS = IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
 
     private final Path workspace;
+    private final Path keyDir;
 
     public TaskInboxStore(Path workspace) {
+        this(workspace, PromptRulesLoader.defaultConfigHome().resolve("steam/inbox-keys"));
+    }
+
+    public TaskInboxStore(Path workspace, Path keyDir) {
         this.workspace = workspace.toAbsolutePath().normalize();
+        this.keyDir = keyDir.toAbsolutePath().normalize();
     }
 
     public record InboxMessage(int sequence, Instant timestampUtc, String instruction) {}
@@ -58,16 +74,24 @@ public final class TaskInboxStore {
     public void startRun(String runId, List<String> taskIds) throws IOException {
         validateId(runId, "runId");
         taskIds.forEach(id -> validateId(id, "taskId"));
-        Path run = runDirectory(runId, true);
-        for (String taskId : taskIds) {
-            Path path = run.resolve(taskId + INBOX_SUFFIX);
-            try {
-                Files.createFile(path);
-            } catch (FileAlreadyExistsException ignored) {
-                requireRegularFile(path);
+        Path run = runsDirectory(true).resolve(runId);
+        Files.createDirectory(run);
+        Path key = createRunKey(runId);
+        boolean published = false;
+        try {
+            for (String taskId : new TreeSet<>(taskIds)) {
+                Files.createFile(run.resolve(taskId + INBOX_SUFFIX));
             }
+            atomicWrite(run.getParent().resolve(LATEST_RUN), runId + "\n");
+            published = true;
+        } finally {
+            if (!published) Files.deleteIfExists(key);
         }
-        atomicWrite(run.getParent().resolve(LATEST_RUN), runId + "\n");
+    }
+
+    /** Retire the signing key; historical raw files are no longer a trusted status source. */
+    public void finishRun(String runId) throws IOException {
+        Files.deleteIfExists(keyPath(runId));
     }
 
     public String resolveRunId(String runId) throws IOException {
@@ -91,13 +115,14 @@ public final class TaskInboxStore {
         Path path = inboxPath(runId, taskId);
         return lockTask(path.getParent(), taskId, () -> {
             String content = readRequiredFile(path);
-            int sequence = Math.incrementExact(parseMessages(content).stream()
+            Mac mac = runMac(runId);
+            int sequence = Math.incrementExact(parseMessages(content, mac, runId, taskId).stream()
                     .mapToInt(entry -> entry.message().sequence()).max().orElse(0));
             InboxMessage message = new InboxMessage(sequence, Instant.now(), text);
-            byte[] token = new byte[8];
-            RANDOM.nextBytes(token);
+            String token = HEX.formatHex(randomBytes(8));
+            String sig = HEX.formatHex(sign(mac, runId, taskId, sequence, token, text));
             atomicWrite(path, newlineTerminated(content) + sequence + ". " + message.timestampUtc()
-                    + " [token:" + HexFormat.of().formatHex(token) + "] " + text + "\n");
+                    + " [token:" + token + "] [sig:" + sig + "] " + text + "\n");
             return message;
         });
     }
@@ -140,16 +165,16 @@ public final class TaskInboxStore {
     }
 
     private Path registeredRun(String runId) throws IOException {
-        Path run = runDirectory(runId, false);
+        Path run = directory(runsDirectory(false).resolve(validateId(runId, "runId")), false);
         if (Files.notExists(run, NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Unknown inbox run: " + runId);
         }
         return run;
     }
 
-    private static InboxStatus readStatus(Path inbox, String runId, String taskId) throws IOException {
+    private InboxStatus readStatus(Path inbox, String runId, String taskId) throws IOException {
         Path ack = inbox.resolveSibling(taskId + ACK_SUFFIX);
-        List<StoredMessage> entries = parseMessages(readRequiredFile(inbox));
+        List<StoredMessage> entries = parseMessages(readRequiredFile(inbox), runMac(runId), runId, taskId);
         Map<Integer, String> tokens = new LinkedHashMap<>();
         entries.forEach(entry -> tokens.put(entry.message().sequence(), entry.token()));
         List<InboxMessage> messages = entries.stream().map(StoredMessage::message).toList();
@@ -158,16 +183,95 @@ public final class TaskInboxStore {
                 messages.stream().filter(message -> !acks.containsKey(message.sequence())).toList());
     }
 
-    private static List<StoredMessage> parseMessages(String content) throws IOException {
-        try {
-            return content.lines().map(MESSAGE::matcher).filter(m -> m.matches())
-                    .map(m -> new StoredMessage(
-                            new InboxMessage(Integer.parseInt(m.group(1)), Instant.parse(m.group(2)), m.group(4)),
-                            m.group(3)))
-                    .toList();
-        } catch (NumberFormatException | DateTimeParseException e) {
-            throw new IOException("Malformed numbered inbox directive", e);
+    private static List<StoredMessage> parseMessages(String content, Mac mac, String runId, String taskId) {
+        var entries = new TreeMap<Integer, StoredMessage>();
+        int rejected = 0;
+        for (String line : content.lines().toList()) {
+            if (line.isBlank()) continue;
+            var m = MESSAGE.matcher(line);
+            if (m.matches()) {
+                try {
+                    int seq = Integer.parseInt(m.group(1));
+                    String token = m.group(3);
+                    String text = m.group(5);
+                    if (MessageDigest.isEqual(sign(mac, runId, taskId, seq, token, text), HEX.parseHex(m.group(4)))) {
+                        var entry = new StoredMessage(new InboxMessage(seq, Instant.parse(m.group(2)), text), token);
+                        if (entries.putIfAbsent(seq, entry) == null) continue;
+                    }
+                } catch (NumberFormatException | DateTimeParseException ignored) {
+                    // Malformed directives never enter the trusted snapshot.
+                }
+            }
+            rejected++;
         }
+        if (rejected > 0) {
+            LOG.log(System.Logger.Level.WARNING, "Ignored {0} invalid inbox line(s) for {1}/{2}", rejected, runId, taskId);
+        }
+        return List.copyOf(entries.values());
+    }
+
+    private static byte[] sign(Mac mac, String runId, String taskId, int seq, String token, String text) {
+        return mac.doFinal((runId + "\n" + taskId + "\n" + seq + "\n" + token + "\n" + text)
+                .getBytes(StandardCharsets.UTF_8));
+    }
+
+    private Mac runMac(String runId) throws IOException {
+        byte[] key;
+        try (var in = Files.newInputStream(keyPath(runId), NOFOLLOW_LINKS)) {
+            key = in.readNBytes(KEY_BYTES + 1);
+        } catch (NoSuchFileException e) {
+            throw new IllegalArgumentException("Inbox signing key unavailable for run " + runId + " (the run may have ended).");
+        }
+        if (key.length != KEY_BYTES) throw new IOException("Invalid inbox signing key for run " + runId);
+        try {
+            Mac mac = Mac.getInstance(HMAC);
+            mac.init(new SecretKeySpec(key, HMAC));
+            return mac;
+        } catch (GeneralSecurityException e) {
+            throw new IOException("Could not initialize inbox signing", e);
+        }
+    }
+
+    private Path createRunKey(String runId) throws IOException {
+        Path root = workspace.toRealPath();
+        // Resolve existing ancestors before creating anything, including through symlinked config homes.
+        Path ancestor = keyDir;
+        while (Files.notExists(ancestor, NOFOLLOW_LINKS)) ancestor = ancestor.getParent();
+        Path resolved = ancestor.toRealPath().resolve(ancestor.relativize(keyDir));
+        if (resolved.startsWith(root)) throw new IOException("Inbox signing keys must be outside the workspace");
+        Files.createDirectories(keyDir.getParent());
+        if (Files.getFileStore(keyDir.getParent()).supportsFileAttributeView("posix")) {
+            try {
+                Files.createDirectory(keyDir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            } catch (FileAlreadyExistsException ignored) {
+                // keyPath checks that the existing directory is not a symlink.
+            }
+        } else {
+            Files.createDirectories(keyDir);
+        }
+        Path key = keyPath(runId);
+        if (Files.getFileStore(keyDir).supportsFileAttributeView("posix")) {
+            Files.createFile(key, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        } else {
+            Files.createFile(key);
+        }
+        try {
+            Files.write(key, randomBytes(KEY_BYTES), StandardOpenOption.WRITE, NOFOLLOW_LINKS);
+        } catch (IOException e) {
+            Files.deleteIfExists(key);
+            throw e;
+        }
+        return key;
+    }
+
+    private Path keyPath(String runId) throws IOException {
+        return directory(keyDir, false).resolve(validateId(runId, "runId") + ".key");
+    }
+
+    private static byte[] randomBytes(int size) {
+        byte[] bytes = new byte[size];
+        RANDOM.nextBytes(bytes);
+        return bytes;
     }
 
     private static Map<Integer, InboxAck> parseAcks(String content, Map<Integer, String> tokens) {
@@ -196,11 +300,6 @@ public final class TaskInboxStore {
                     + ": use letters, digits, '_', '-' or '.', without traversal segments.");
         }
         return id;
-    }
-
-    private Path runDirectory(String runId, boolean create) throws IOException {
-        validateId(runId, "runId");
-        return directory(runsDirectory(create).resolve(runId), create);
     }
 
     private Path runsDirectory(boolean create) throws IOException {

@@ -217,7 +217,8 @@ class WorkerIsolationArgvTest {
     @Test
     void claudeAddsXdgConfigRulesAndOtherCliTranslationsKeepInteriorWildcards() {
         String token = IsolationPolicy.claudeDisallowedTools(List.of(), IsolationPolicy.DEFAULT_DENIED_TOOLS, "/x/cfg");
-        assertThat(token).contains("Read(//x/cfg/gh/**)", "Read(//x/cfg/gcloud/**)", "Edit(//x/cfg/**)");
+        assertThat(token).contains("Read(//x/cfg/gh/**)", "Read(//x/cfg/gcloud/**)",
+                "Read(//x/cfg/steam/inbox-keys/**)", "Edit(//x/cfg/**)");
         assertThat(IsolationPolicy.agySettingsJson(IsolationPolicy.DEFAULT_DENY_COMMANDS, List.of(), "/h", null))
                 .contains("command(git push * main)", "command(gh auth*)");
         assertThat(IsolationPolicy.geminiPolicyToml(IsolationPolicy.DEFAULT_DENY_COMMANDS,

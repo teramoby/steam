@@ -225,7 +225,7 @@ steam rules --json
 steam cooldowns
 steam cooldowns --clear
 
-# 在另一终端给任务补充指令并查看确认状态（默认最近一次执行）
+# 执行期间，在另一终端给任务补充指令并查看确认状态
 steam tell task-1 "保留旧配置兼容性"
 steam inbox
 steam inbox task-1 --run RUN_ID --json

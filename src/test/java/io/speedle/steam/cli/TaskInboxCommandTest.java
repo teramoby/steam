@@ -11,12 +11,28 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import picocli.CommandLine;
 
 class TaskInboxCommandTest {
-    @TempDir Path workspace;
+    @TempDir Path tempDir;
+    private Path workspace;
+    private String previousConfigHome;
+
+    @BeforeEach
+    void isolateConfigHome() throws Exception {
+        workspace = Files.createDirectory(tempDir.resolve("workspace"));
+        previousConfigHome = System.setProperty("steam.config.home", tempDir.resolve("config").toString());
+    }
+
+    @AfterEach
+    void restoreConfigHome() {
+        if (previousConfigHome == null) System.clearProperty("steam.config.home");
+        else System.setProperty("steam.config.home", previousConfigHome);
+    }
 
     @Test
     void sendsAndListsLatestRunInTextAndExplicitRunInJson() throws Exception {

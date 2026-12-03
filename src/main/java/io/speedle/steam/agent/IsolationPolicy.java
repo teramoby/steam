@@ -33,6 +33,7 @@ public final class IsolationPolicy {
             "Edit(~/.gnupg/**)",
             "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.npmrc)", "Read(~/.netrc)",
             "Read(~/.claude/settings.json*)", "Read(~/.config/gh/**)", "Read(~/.config/gcloud/**)",
+            "Read(~/.config/steam/inbox-keys/**)",
             "Read(~/.docker/**)", "Read(~/.kube/**)");
 
     private static final Set<String> NATIVE_EXECUTABLES = Set.of("claude", "agy", "gemini");
@@ -79,7 +80,7 @@ public final class IsolationPolicy {
         // Best-effort shell readers for credential stores; shell quoting or $HOME spellings can evade them.
         for (String reader : List.of("cat", "head", "tail", "less", "more", "base64", "cp", "scp", "tar", "xxd")) {
             for (String dir : List.of("~/.ssh", "~/.aws", "~/.docker", "~/.kube", "~/.config/gh",
-                    "~/.config/gcloud", "~/.netrc", "~/.npmrc")) {
+                    "~/.config/gcloud", "~/.config/steam/inbox-keys", "~/.netrc", "~/.npmrc")) {
                 out.add(reader + " " + dir + "*");
             }
         }

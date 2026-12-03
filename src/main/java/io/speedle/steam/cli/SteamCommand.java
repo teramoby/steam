@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CliRunner;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.agent.TeamConfigStore;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -59,6 +60,7 @@ import picocli.CommandLine.Spec;
                 SteamCommand.ReviewSubcommand.class,
                 SteamCommand.RaceSubcommand.class,
                 SteamCommand.TeamSubcommand.class,
+                SteamCommand.RulesSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
@@ -668,6 +670,64 @@ public final class SteamCommand implements Callable<Integer> {
                 }
             }
             return out.winnerAgentId().isEmpty() ? 1 : 0;
+        }
+    }
+
+    @Command(name = "rules", mixinStandardHelpOptions = true,
+            description = "查看当前生效的全局 / 项目共享规则（~/.config/steam/rules.md 与 .steam/rules.md）")
+    public static final class RulesSubcommand implements Callable<Integer> {
+        @Option(names = {"-C", "--cwd"}, description = "目标工作目录（默认当前目录）")
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+
+        @Option(names = {"--json"}, description = "以 JSON 输出规则来源与组装结果")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            Path ws = (cwd == null ? Path.of("") : cwd).toAbsolutePath().normalize();
+            PromptRulesLoader loader = new PromptRulesLoader();
+            PromptRulesLoader.LoadedRules loaded = loader.load(ws);
+            if (json) {
+                LinkedHashMap<String, Object> payload = new LinkedHashMap<>();
+                List<Map<String, Object>> sources = new ArrayList<>();
+                for (PromptRulesLoader.RuleSource source : loaded.sources()) {
+                    LinkedHashMap<String, Object> row = new LinkedHashMap<>();
+                    row.put("scope", source.scope());
+                    row.put("path", source.path() == null ? null : source.path().toString());
+                    row.put("charCount", source.charCount());
+                    row.put("truncated", source.truncated());
+                    sources.add(row);
+                }
+                payload.put("sources", sources);
+                payload.put("combinedText", loaded.combinedText());
+                payload.put("truncated", loaded.truncated());
+                payload.put("globalPath", loader.globalFile().toAbsolutePath().normalize().toString());
+                payload.put("projectPath", loader.projectFile(ws).toString());
+                System.out.println(JSON.writeValueAsString(payload));
+                return 0;
+            }
+            if (loaded.isEmpty()) {
+                System.out.println("No rules files configured.");
+                System.out.println("Looked for:");
+                System.out.println("  global:  " + loader.globalFile().toAbsolutePath().normalize());
+                System.out.println("  project: " + loader.projectFile(ws));
+                return 0;
+            }
+            System.out.println("Active rule sources (global first, then project):");
+            for (PromptRulesLoader.RuleSource source : loaded.sources()) {
+                System.out.printf("  - %-7s %s (%d chars%s)%n",
+                        source.scope(),
+                        source.path(),
+                        source.charCount(),
+                        source.truncated() ? ", truncated" : "");
+            }
+            if (loaded.truncated()) {
+                System.out.println("Note: assembled rules were truncated to fit the character bound.");
+            }
+            System.out.println();
+            System.out.println("Effective assembled rules:");
+            System.out.println(loaded.combinedText());
+            return 0;
         }
     }
 

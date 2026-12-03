@@ -99,13 +99,15 @@ Details: [architecture](docs/architecture.md), [agents](docs/agents.md), [router
    - Inspect installed CLIs, versions and their `PLAN`, `CODE`, `REVIEW`, `EXPLORE` and `JUDGE` capability scores. Use `--probe` to test capabilities concurrently. The built-in `cursor` agent invokes the official standalone `cursor-agent` CLI and also searches `/Applications/Cursor.app/Contents/Resources/app/bin`.
 2. **Coordinator-Worker teams (`steam team`)**
    - A designated coordinator plans and reviews; workers receive coding tasks through `assignedWorker`. `steam team` shows the coordinator, failover chain, worker health and strength scores.
-3. **Cooldown and failover (`FailoverExecutor` + `CooldownStore`)**
+3. **Shared project and global rules (`steam rules`)**
+   - Optional `~/.config/steam/rules.md` (or `$XDG_CONFIG_HOME/steam/rules.md`) and `<repo>/.steam/rules.md` are assembled into every worker (`CODE`) and reviewer (`REVIEW`) prompt. Global rules come first; project rules follow. `steam rules` / `/rules` shows the active sources and effective text. Oversized content is truncated with `...[truncated]`.
+4. **Cooldown and failover (`FailoverExecutor` + `CooldownStore`)**
    - Recognize HTTP 429, `RESOURCE_EXHAUSTED`, quota-reset windows such as `Resets in 1h36m25s`, authentication failures including Cursor's `Authentication required` / `cursor_api_key`, and timeouts. Persist cooldown state and select the next healthy CLI.
-4. **Isolated Git worktrees and coordinator review**
+5. **Isolated Git worktrees and coordinator review**
    - Workers commit in temporary worktrees. The coordinator reviews each diff, using a different agent for cross-review when the reviewer would otherwise be the author. `REVISE` returns the work for changes; `APPROVE` allows integration into the current branch.
-5. **Dependency-aware parallelism and CLI races (`steam race`)**
+6. **Dependency-aware parallelism and CLI races (`steam race`)**
    - Run independent tasks concurrently with virtual threads, accounting for dependencies and file conflicts. `steam race` lets multiple CLIs implement the same task in separate worktrees, then uses an independent judge to select the result to integrate.
-6. **Consistent stderr badges (`agent:phase`)**
+7. **Consistent stderr badges (`agent:phase`)**
    - Start, retry, failure, plan completion, review revise/approve and race contestant lines that name a real agent+phase pair share one `agent:phase` formatter (for example `cursor:code`, `claude:review`). Task ids and workflow labels such as `task:t1`, `git:merge`, `race` and `race:winner` stay distinct.
 
 ## Installation
@@ -214,11 +216,15 @@ steam race --top 2 "Build a high-performance thread-safe LRU cache with edge-cas
 # Review the current workspace changes, preferring the coordinator
 steam review
 
+# Inspect shared global / project rules injected into CODE and REVIEW prompts
+steam rules
+steam rules --json
+
 # Inspect or clear cooldown state
 steam cooldowns
 steam cooldowns --clear
 
-# Start an interactive session: /team /coordinator /workers /race /review /prefer
+# Start an interactive session: /team /coordinator /workers /rules /race /review /prefer
 steam
 
 # Enable bash/zsh completion

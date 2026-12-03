@@ -3,6 +3,7 @@ package io.speedle.steam.orchestrator;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CliRunner;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.git.WorktreeManager;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -60,12 +61,23 @@ public final class OrchestratorEngine {
     private final FailoverExecutor failover;
     private final WorktreeManager worktreeManager;
     private final ConsoleUi ui;
+    private final PromptRulesLoader rulesLoader;
 
     public OrchestratorEngine(
             Path workspace,
             AgentRegistry registry,
             CooldownStore cooldownStore,
             ConsoleUi ui
+    ) {
+        this(workspace, registry, cooldownStore, ui, new PromptRulesLoader());
+    }
+
+    public OrchestratorEngine(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            PromptRulesLoader rulesLoader
     ) {
         this.workspace = workspace.toAbsolutePath().normalize();
         this.registry = registry;
@@ -74,6 +86,7 @@ public final class OrchestratorEngine {
         this.failover = new FailoverExecutor(router, runner, cooldownStore, ui);
         this.worktreeManager = new WorktreeManager();
         this.ui = ui;
+        this.rulesLoader = rulesLoader == null ? new PromptRulesLoader() : rulesLoader;
     }
 
     public record OrchestrationOptions(
@@ -1094,7 +1107,7 @@ public final class OrchestratorEngine {
         return raw == null || raw.isBlank() ? null : raw.trim();
     }
 
-    private static String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback) {
+    String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
@@ -1112,18 +1125,34 @@ public final class OrchestratorEngine {
                 sb.append("- ").append(item).append("\n");
             }
         }
+        appendSharedRules(sb);
         return sb.toString();
     }
 
-    private static String buildReviewPrompt(String taskSpec, String acceptance, String diff) {
-        return "You are an independent heterogeneous code reviewer in `steam`.\n"
-                + "Do NOT modify any files. Inspect the git diff below strictly against the task specification and acceptance criteria.\n"
-                + "Return ONLY a single raw JSON object (no prose, no markdown fences):\n"
-                + "{\"decision\":\"APPROVE\"|\"REVISE\",\"summary\":\"concise verdict in Chinese\",\"issues\":[\"specific actionable bug/regression if REVISE\"]}\n"
-                + "Approve if the implementation is correct, complete, and safe; request REVISE only for genuine bugs, missing requirements, or security/build issues.\n\n"
-                + "TASK:\n" + taskSpec + "\n\n"
-                + "ACCEPTANCE CRITERIA:\n" + acceptance + "\n\n"
-                + "GIT DIFF:\n" + diff + "\n";
+    String buildReviewPrompt(String taskSpec, String acceptance, String diff) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("You are an independent heterogeneous code reviewer in `steam`.\n");
+        sb.append("Do NOT modify any files. Inspect the git diff below strictly against the task specification and acceptance criteria.\n");
+        sb.append("Return ONLY a single raw JSON object (no prose, no markdown fences):\n");
+        sb.append("{\"decision\":\"APPROVE\"|\"REVISE\",\"summary\":\"concise verdict in Chinese\",\"issues\":[\"specific actionable bug/regression if REVISE\"]}\n");
+        sb.append("Approve if the implementation is correct, complete, and safe; request REVISE only for genuine bugs, missing requirements, or security/build issues.\n\n");
+        sb.append("TASK:\n").append(taskSpec).append("\n\n");
+        sb.append("ACCEPTANCE CRITERIA:\n").append(acceptance).append("\n\n");
+        sb.append("GIT DIFF:\n").append(diff).append("\n");
+        appendSharedRules(sb);
+        return sb.toString();
+    }
+
+    private void appendSharedRules(StringBuilder sb) {
+        PromptRulesLoader.LoadedRules loaded = rulesLoader.load(workspace);
+        if (loaded.isEmpty()) {
+            return;
+        }
+        sb.append("\nSHARED PROJECT & GLOBAL RULES:\n");
+        sb.append(loaded.combinedText());
+        if (!loaded.combinedText().endsWith("\n")) {
+            sb.append('\n');
+        }
     }
 
     private static String buildJudgePrompt(

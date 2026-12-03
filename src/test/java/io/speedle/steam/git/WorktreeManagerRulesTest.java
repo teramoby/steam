@@ -69,6 +69,30 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void trustedTreeResolutionFailsClosedWhenGitReturnsNoStdout() {
+        for (int exitCode : List.of(128, 0)) {
+            var missingOutput = new WorktreeManager.CmdOut(exitCode, null, "");
+            var tree = new WorktreeManager.CmdOut(0, "tree-sha\n", "");
+            var entry = new WorktreeManager.CmdOut(0, "120000 blob link-sha\trules.md\0", "");
+
+            assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", "rules.md",
+                    (cwd, args, limit) -> switch (args.getFirst()) {
+                        case "rev-parse" -> tree;
+                        case "--literal-pathspecs" -> missingOutput;
+                        default -> throw new AssertionError("Unexpected Git command: " + args);
+                    })).isEmpty();
+
+            assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", "rules.md",
+                    (cwd, args, limit) -> switch (args.getFirst()) {
+                        case "rev-parse" -> tree;
+                        case "--literal-pathspecs" -> entry;
+                        case "cat-file" -> missingOutput;
+                        default -> throw new AssertionError("Unexpected Git command: " + args);
+                    })).isEmpty();
+        }
+    }
+
+    @Test
     void isPathDirtyRelativeToDetectsDirtyFileUnderQuotedPath() throws Exception {
         Path repo = tempDir.resolve("repo-quoted");
         Files.createDirectories(repo);

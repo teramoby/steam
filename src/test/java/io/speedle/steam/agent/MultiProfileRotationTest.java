@@ -146,6 +146,20 @@ class MultiProfileRotationTest {
     }
 
     @Test
+    void profilePassEnvDoesNotChangeWorkerCredentialScrubbing() {
+        Map<String, String> baseline = new HashMap<>(Map.of("GH_TOKEN", "parent"));
+        Map<String, String> env = new HashMap<>(baseline);
+        AgentSpec spec = profile("claude-custom", Map.of("STEAM_PASS_ENV", "GH_TOKEN"), null);
+
+        CliRunner.prepareEnvironment(baseline, spec, null, "/home/u");
+        CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
+
+        assertThat(env).doesNotContainKey("GH_TOKEN").containsEntry("STEAM_PASS_ENV", "GH_TOKEN");
+        env.remove("STEAM_PASS_ENV");
+        assertThat(env).isEqualTo(baseline);
+    }
+
+    @Test
     void geminiProfileCanEnableInheritedAdc() {
         Map<String, String> env = new HashMap<>(Map.of(
                 "GOOGLE_GENAI_USE_VERTEXAI", "0", "GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json"));

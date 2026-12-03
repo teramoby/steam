@@ -388,9 +388,15 @@ public final class WorktreeManager {
      * Absolute targets, repository escapes, and more than 16 symlink hops are rejected.
      */
     public Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath) {
+        return showResolvedFileAtRef(repoRoot, ref, relativePath, WorktreeManager::runGitBounded);
+    }
+
+    static Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath,
+                                                 BoundedGitRunner git) {
         if (relativePath.isBlank() || relativePath.startsWith("/")) return Optional.empty();
-        CmdOut tree = runGit(repoRoot, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{tree}"));
-        if (tree.exitCode != 0) return Optional.empty();
+        CmdOut tree = git.run(repoRoot, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{tree}"),
+                Integer.MAX_VALUE);
+        if (tree.exitCode != 0 || tree.stdout == null) return Optional.empty();
         String treeSha = tree.stdout.trim();
         var pending = new ArrayDeque<>(List.of(relativePath.split("/", -1)));
         var directory = new ArrayList<String>();
@@ -404,9 +410,11 @@ public final class WorktreeManager {
                 continue;
             }
             String path = directory.isEmpty() ? name : String.join("/", directory) + "/" + name;
-            CmdOut entry = runGit(repoRoot, List.of("--literal-pathspecs", "ls-tree", "-z", treeSha, "--", path));
+            CmdOut entry = git.run(repoRoot, List.of("--literal-pathspecs", "ls-tree", "-z", treeSha, "--", path),
+                    Integer.MAX_VALUE);
+            if (entry.exitCode != 0 || entry.stdout == null) return Optional.empty();
             int tab = entry.stdout.indexOf('\t');
-            if (entry.exitCode != 0 || tab < 0 || !(path + "\0").equals(entry.stdout.substring(tab + 1))) {
+            if (tab < 0 || !(path + "\0").equals(entry.stdout.substring(tab + 1))) {
                 return Optional.empty();
             }
             String[] metadata = entry.stdout.substring(0, tab).split(" ");
@@ -416,15 +424,16 @@ public final class WorktreeManager {
                 case "100644", "100755" -> {
                     if (!pending.isEmpty()) return Optional.empty();
                     int limit = io.speedle.steam.agent.PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4;
-                    CmdOut blob = runGitBounded(repoRoot, List.of("cat-file", "blob", metadata[2]), limit);
-                    return blob.exitCode == 0 ? Optional.of(blob.stdout) : Optional.empty();
+                    CmdOut blob = git.run(repoRoot, List.of("cat-file", "blob", metadata[2]), limit);
+                    return blob.exitCode == 0 ? Optional.ofNullable(blob.stdout) : Optional.empty();
                 }
                 case "120000" -> {
                     if (++hops > 16) return Optional.empty();
                     int maxTargetBytes = 4096;
-                    CmdOut link = runGitBounded(repoRoot, List.of("cat-file", "blob", metadata[2]), maxTargetBytes + 1);
+                    CmdOut link = git.run(repoRoot, List.of("cat-file", "blob", metadata[2]), maxTargetBytes + 1);
+                    if (link.exitCode != 0 || link.stdout == null) return Optional.empty();
                     String target = link.stdout;
-                    if (link.exitCode != 0 || target.isEmpty() || target.startsWith("/") || target.contains("\\")
+                    if (target.isEmpty() || target.startsWith("/") || target.contains("\\")
                             || target.contains("\0") || target.contains("\uFFFD")
                             || target.getBytes(StandardCharsets.UTF_8).length > maxTargetBytes) {
                         return Optional.empty();
@@ -513,7 +522,12 @@ public final class WorktreeManager {
         }
     }
 
-    private record CmdOut(int exitCode, String stdout, String stderr) {}
+    record CmdOut(int exitCode, String stdout, String stderr) {}
+
+    @FunctionalInterface
+    interface BoundedGitRunner {
+        CmdOut run(Path cwd, List<String> args, int maxStdoutBytes);
+    }
 
     /**
      * Runs git while draining stdout and stderr concurrently. Reading only after

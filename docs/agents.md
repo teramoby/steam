@@ -69,7 +69,7 @@ Several user-level entries can share one `executable`. Each entry is its own age
 
 Two optional fields select the profile:
 
-- `env`: environment variables set for that agent's process. A value starting with `~/` expands to the user's home directory. Names must not be blank or contain `=` or control characters, and `DEEPSEEK_API_KEY` is rejected. `env` is applied after worker credential scrubbing, and `DEEPSEEK_API_KEY` is still removed afterwards. When `env` sets `CLAUDE_CONFIG_DIR`, the inherited `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` are removed first, so the target profile uses its own login.
+- `env`: environment variables set for that agent's process. A value starting with `~/` expands to the user's home directory. Names must not be blank or contain `=` or control characters, and `DEEPSEEK_API_KEY` is rejected. `env` is applied after worker credential scrubbing, and `DEEPSEEK_API_KEY` is still removed afterwards. Only three profile `env` keys also affect scrubbing: `CLAUDE_CODE_USE_BEDROCK` controls inherited `AWS_*` passthrough for Claude, and `CLAUDE_CODE_USE_VERTEX` (Claude) or `GOOGLE_GENAI_USE_VERTEXAI` (Gemini and Antigravity) controls inherited Application Default Credentials (ADC) passthrough. When `env` sets `CLAUDE_CONFIG_DIR`, the inherited `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` are removed first, so the target profile uses its own login.
 - `extraArgs`: arguments inserted after a leading subcommand and before the model, deny and template arguments (for example `["--settings", "~/.claude/settings.json.alt"]`). Tokens starting with `~/` expand to the home directory. Steam never opens the referenced settings file.
 
 ```json
@@ -117,19 +117,19 @@ Each built-in agent keeps the variables its own CLI uses for authentication (for
 - `STEAM_PASS_ENV=NAME1,PREFIX_*` in the environment that starts `steam`, for all workers.
 - `"envScrub": "OFF"` in the user-level file disables worker scrubbing for one agent. `DEEPSEEK_API_KEY` is still removed.
 
-**Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. When omitted, the default list applies: destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`, `auth`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`, plus reads of stored credentials in `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker` and `~/.kube`. Your entries are added to the default list. An explicit empty list turns the default off.
+**Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. The defaults cover destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`, `auth`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`, plus reads of stored credentials in `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker` and `~/.kube`. Only `claude`, `agy` and `gemini` enforce custom or project entries in addition to these defaults, using their native deny options. Prompt-only agents (`kiro`, `cursor`, `dsh` and custom agents) use only the fixed default guardrail text and ignore custom and project entries. An explicit empty user-level list disables the corresponding defaults.
 
 The isolation fields in `<repo>/.steam/agents.json` can only add deny rules. `envScrub`, `passEnv` and empty lists are ignored there, because that file comes with the repository a worker runs in. Put them in the user-level `agents.json` instead. For built-in agent ids, the project file also cannot change the executable, argument templates or strengths. Shell commands that read their own stored credentials (for example `gh`) are covered only as far as the listed prefixes go. Shell reads of credential directories (`cat ~/.ssh*` and similar) are denied on a best-effort basis for `claude`, `agy` and `gemini` (other agents receive only the prompt guardrail, and `codex` relies on its sandbox for writes); quoting or `$HOME` spellings can evade them.
 
 | Agent | Enforcement |
 | --- | --- |
-| `claude` | `--disallowedTools=...` |
-| `agy` | `--settings` with `permissions.deny` rules |
-| `gemini` | `--policy` with a temporary policy file outside the worktree, deleted after the run |
-| `codex` | The `workspace-write` sandbox in the default write template |
-| `kiro`, `cursor`, `dsh`, custom | No native deny option; the worker prompt carries binding guardrails |
+| `claude` | Defaults plus custom and project deny rules via `--disallowedTools=...` |
+| `agy` | Defaults plus custom and project deny rules via `--settings` with `permissions.deny` |
+| `gemini` | Defaults plus custom and project deny rules via `--policy` with a temporary file outside the worktree, deleted after the run |
+| `codex` | The `workspace-write` sandbox in the default write template and fixed prompt guardrails; ignores custom and project deny entries |
+| `kiro`, `cursor`, `dsh`, custom | Fixed default prompt guardrails only; ignores custom and project deny entries |
 
-Every worker prompt starts with the same guardrail text. Custom and project `denyCommands` and `deniedTools` apply to CLIs with native deny support (`claude`, `agy` and `gemini`) and are intentionally not interpolated into the prompt guardrail to prevent prompt injection. These measures reduce risk but are not a security boundary: command patterns are prefix matches and a determined process can evade them. The boundaries that matter are the missing credentials, the sandbox where one exists, coordinator review before merge and branch protection on the remote.
+Custom and project `denyCommands` and `deniedTools` are intentionally not interpolated into the prompt guardrail to prevent prompt injection. These measures reduce risk but are not a security boundary: command patterns are prefix matches and a determined process can evade them. The boundaries that matter are the missing credentials, the sandbox where one exists, coordinator review before merge and branch protection on the remote.
 
 `steam agents` shows an `isolation:` line per agent, and `steam agents --json` an `isolation` object with the enforcement mode, rule counts and `passEnv` patterns. It never prints environment names or values.
 

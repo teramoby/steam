@@ -17,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -315,6 +316,9 @@ public final class CliRunner {
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE",
             "CLAUDE_CODE_SESSION_ID");
 
+    private static final List<String> PROVIDER_MODE_FLAGS = List.of(
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "GOOGLE_GENAI_USE_VERTEXAI");
+
     /** Expands a leading {@code ~/} (or a bare {@code ~}) to {@code home}; other text is unchanged. */
     static String expandHome(String value, String home) {
         if (value == null || home == null || home.isBlank()) {
@@ -339,8 +343,9 @@ public final class CliRunner {
 
     /**
      * {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent;
-     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing. Neither
-     * path can re-introduce {@code DEEPSEEK_API_KEY}.
+     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing.
+     * Only provider mode flags from the profile affect scrubbing. Neither path can
+     * re-introduce {@code DEEPSEEK_API_KEY}.
      */
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
                                    String home) {
@@ -351,11 +356,14 @@ public final class CliRunner {
         } else if (profileSpec == null || profileSpec.env().isEmpty()) {
             IsolationPolicy.scrubWorkerEnvironment(workerSpec, env);
         } else {
-            // Only the provider mode checks see the overlay; scrub the parent environment
-            // before applying profile values to the child.
-            Map<String, String> effectiveEnv = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            effectiveEnv.putAll(env);
-            effectiveEnv.putAll(profileSpec.env());
+            // Only provider mode flags can change which parent credentials survive.
+            Map<String, String> effectiveEnv = new LinkedHashMap<>(env);
+            profileSpec.env().forEach((key, value) -> {
+                if (PROVIDER_MODE_FLAGS.stream().anyMatch(key::equalsIgnoreCase)) {
+                    effectiveEnv.keySet().removeIf(key::equalsIgnoreCase);
+                    effectiveEnv.put(key, value);
+                }
+            });
             IsolationPolicy.scrubWorkerEnvironment(workerSpec, env, effectiveEnv);
         }
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code

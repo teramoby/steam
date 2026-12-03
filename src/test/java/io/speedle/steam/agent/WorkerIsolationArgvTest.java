@@ -180,6 +180,16 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
+    void promptOnlyAgentIgnoresCustomDenyEntriesInGuardrail() {
+        AgentSpec custom = new AgentSpec("kiro", "Kiro", "v", "kiro-cli", List.of(), List.of("-p"), null, null,
+                null, null, null, true, null, List.of("WebFetch"), List.of("curl *"), null, null);
+
+        assertThat(IsolationPolicy.guardrailPreamble(custom))
+                .isEqualTo(IsolationPolicy.guardrailPreamble(spec("kiro")))
+                .doesNotContain("curl", "WebFetch");
+    }
+
+    @Test
     void denyTokensSurviveModelOverrideAndStayBeforeTemplate() {
         ExecutionResult r = runner.executeConfigured(spec("claude"), TaskPhase.CODE, "x", workDir, true,
                 new ModelOptions("some-model", "high"), TIMEOUT, null);

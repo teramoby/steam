@@ -237,12 +237,14 @@ public final class WorktreeManager {
             if (addOut.exitCode != 0) {
                 throw new IOException("Failed to create git worktree: " + addOut.stderr.trim());
             }
+            ensureSteamExcluded(wtPath);
             return new WorktreeHandle(wtPath, branchName, effectiveBase);
         }
     }
 
     /**
      * Stages and commits any uncommitted edits left by a CLI worker, then checks if branch moved ahead of baseSha.
+     * Steam state under {@code .steam/} is never staged (worktree {@code info/exclude} + {@code git reset -- .steam}).
      */
     public boolean commitPendingAndCheckChanges(Path worktree, String baseSha, String commitMessage) {
         synchronized (gitMutationLock) {
@@ -251,15 +253,25 @@ public final class WorktreeManager {
                 throw new IllegalStateException("git status failed: " + status.stderr.trim());
             }
             if (!status.stdout.isBlank()) {
-                CmdOut add = runGit(worktree, List.of("add", "-A"));
-                CmdOut commit = runGit(worktree, List.of(
-                        "-c", "user.name=steam",
-                        "-c", "user.email=steam@localhost",
-                        "commit", "--no-gpg-sign", "-q", "-m", commitMessage
-                ));
-                if (add.exitCode != 0 || commit.exitCode != 0) {
-                    throw new IllegalStateException(
-                            "git commit failed: " + (commit.stderr.isBlank() ? add.stderr : commit.stderr).trim());
+                // info/exclude covers .steam/ for untracked files; reset drops any that slipped through.
+                CmdOut add = runGit(worktree, List.of("add", "-A", "--", "."));
+                if (add.exitCode != 0) {
+                    throw new IllegalStateException("git add failed: " + add.stderr.trim());
+                }
+                runGit(worktree, List.of("reset", "-q", "--", ".steam"));
+                CmdOut staged = runGit(worktree, List.of("diff", "--cached", "--name-only"));
+                if (staged.exitCode != 0) {
+                    throw new IllegalStateException("git diff --cached failed: " + staged.stderr.trim());
+                }
+                if (!staged.stdout.isBlank()) {
+                    CmdOut commit = runGit(worktree, List.of(
+                            "-c", "user.name=steam",
+                            "-c", "user.email=steam@localhost",
+                            "commit", "--no-gpg-sign", "-q", "-m", commitMessage
+                    ));
+                    if (commit.exitCode != 0) {
+                        throw new IllegalStateException("git commit failed: " + commit.stderr.trim());
+                    }
                 }
             }
             CmdOut changed = runGit(worktree, List.of("diff", "--name-only", baseSha + "..HEAD"));
@@ -278,6 +290,49 @@ public final class WorktreeManager {
             return combined.substring(0, maxChars) + "\n...[diff truncated at " + maxChars + " chars]";
         }
         return combined;
+    }
+
+    /**
+     * Working-tree (+ index) diff against {@code baseSha}, including uncommitted tracked edits.
+     * Used for Coordinator clarification/recovery context before a READY commit.
+     */
+    public String diffWorkingTreeAgainstBase(Path worktree, String baseSha, int maxChars) {
+        if (worktree == null || baseSha == null || baseSha.isBlank()) {
+            return "";
+        }
+        CmdOut stat = runGit(worktree, List.of("diff", "--stat", baseSha));
+        CmdOut patch = runGit(worktree, List.of("diff", baseSha));
+        String combined = (stat.stdout.trim() + "\n\n" + patch.stdout.trim()).trim();
+        if (combined.length() > maxChars) {
+            return combined.substring(0, maxChars) + "\n...[diff truncated at " + maxChars + " chars]";
+        }
+        return combined;
+    }
+
+    /** Appends {@code .steam/} to the worktree-local {@code info/exclude} so status ignores Steam state. */
+    void ensureSteamExcluded(Path worktree) {
+        if (worktree == null) {
+            return;
+        }
+        try {
+            CmdOut pathOut = runGit(worktree, List.of("rev-parse", "--git-path", "info/exclude"));
+            if (pathOut.exitCode != 0 || pathOut.stdout.isBlank()) {
+                return;
+            }
+            Path exclude = Path.of(pathOut.stdout.trim());
+            if (!exclude.isAbsolute()) {
+                exclude = worktree.resolve(exclude).normalize();
+            }
+            Files.createDirectories(exclude.getParent());
+            String existing = Files.exists(exclude) ? Files.readString(exclude) : "";
+            if (existing.contains(".steam/")) {
+                return;
+            }
+            String prefix = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
+            Files.writeString(exclude, existing + prefix + ".steam/\n");
+        } catch (IOException ignored) {
+            // best-effort defence; commit pathspec still excludes .steam
+        }
     }
 
     public String workspaceDiff(Path repoRoot, String baseRef, int maxChars) {

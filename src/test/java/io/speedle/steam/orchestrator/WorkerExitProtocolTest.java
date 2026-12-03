@@ -370,12 +370,229 @@ class WorkerExitProtocolTest {
         String prompt = engine.buildCodeTaskPrompt(
                 new TaskNode("t1", "Title", "Do it", "Done", List.of(), List.of("a.txt"), "modules"),
                 List.of());
+        Path expectedReport = workspace.resolve(".steam/runs/local/t1.last.md").toAbsolutePath().normalize();
         assertThat(prompt).contains("STRUCTURED EXIT PROTOCOL");
         assertThat(prompt).contains("READY:");
         assertThat(prompt).contains("QUESTION:");
         assertThat(prompt).contains("BLOCKED:");
         assertThat(prompt).contains("FAILED:");
-        assertThat(prompt).contains(".steam/runs/local/t1.last.md");
+        assertThat(prompt).contains(expectedReport.toString());
+        assertThat(prompt).contains("absolute path outside the worktree");
+    }
+
+    @Test
+    void readyReportOnlyOnMainWorkspaceTakesNoChangePath() throws Exception {
+        Path repo = tempDir.resolve("report-only-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Noop ready","description":"Nothing to change.","acceptance":"READY with no source edits","dependsOn":[],"targetFiles":[],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
+                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
+                  printf '%s\\n' 'READY: nothing to change' > "$report"
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "ro", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(t1.approved()).isTrue();
+        assertThat(t1.merged()).isTrue();
+        assertThat(t1.summary()).containsAnyOf("nothing to change", "无需额外文件变更");
+        assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
+        // Report may exist under main workspace state dir, never as a committed path
+        assertThat(git(repo, "log", "--all", "--name-only", "--pretty=format:"))
+                .doesNotContain(".last.md");
+    }
+
+    @Test
+    void reportFileNeverAppearsInCommittedDiff() throws Exception {
+        Path repo = tempDir.resolve("report-exclude-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write hello","description":"Create hello.txt","acceptance":"hello.txt exists","dependsOn":[],"targetFiles":["hello.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
+                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
+                  printf '%s\\n' 'READY: wrote hello' > "$report"
+                  # Also try planting a decoy report inside the worktree .steam/ — must not be committed
+                  /bin/mkdir -p .steam/runs/decoy
+                  printf '%s\\n' 'READY: decoy' > .steam/runs/decoy/t1.last.md
+                  printf '%s\\n' 'hello' > hello.txt
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "re", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(t1.approved()).isTrue();
+        assertThat(t1.merged()).isTrue();
+        assertThat(repo.resolve("hello.txt")).content(StandardCharsets.UTF_8).isEqualTo("hello\n");
+        String names = git(repo, "log", "--name-only", "--pretty=format:");
+        assertThat(names).contains("hello.txt");
+        assertThat(names).doesNotContain(".steam/");
+        assertThat(names).doesNotContain(".last.md");
+    }
+
+    @Test
+    void engineReadsReportFromPromptAbsolutePathNotStdout() throws Exception {
+        Path repo = tempDir.resolve("report-file-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write via report","description":"Create via-report.txt","acceptance":"via-report.txt exists","dependsOn":[],"targetFiles":["via-report.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
+                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
+                  printf '%s\\n' 'via report' > via-report.txt
+                  printf '%s\\n' 'READY: wrote via report file' > "$report"
+                  # Misleading stdout must be ignored when the report file is present
+                  printf '%s\\n' 'FAILED: ignore stdout'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "rf", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(t1.approved()).isTrue();
+        assertThat(t1.merged()).isTrue();
+        assertThat(repo.resolve("via-report.txt")).content(StandardCharsets.UTF_8).isEqualTo("via report\n");
+        assertThat(t1.summary()).isEqualTo("Looks great");
+    }
+
+    @Test
+    void clarificationRunsInScratchDirNotWorkspace() throws Exception {
+        Path repo = tempDir.resolve("scratch-coord-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Path cwdMarker = tempDir.resolve("clarify-cwd.txt");
+        Path workspaceMarker = tempDir.resolve("clarify-workspace.txt");
+        Files.writeString(workspaceMarker, repo.toAbsolutePath().normalize().toString());
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Ask then write","description":"Create color.txt with the chosen color.","acceptance":"color.txt exists","dependsOn":[],"targetFiles":["color.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "READ-ONLY clarification"; then
+                  /bin/pwd > "%1$s"
+                  printf '%%s\\n' 'Use green.'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  if [ ! -f "%1$s" ]; then
+                    printf '%%s\\n' 'QUESTION: which color?'
+                    exit 0
+                  fi
+                  printf '%%s\\n' 'green' > color.txt
+                  printf '%%s\\n' 'READY: wrote green'
+                  exit 0
+                fi
+                printf '%%s\\n' 'ok'
+                exit 0
+                """.formatted(cwdMarker.toAbsolutePath());
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "sc", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(t1.approved()).isTrue();
+        assertThat(Files.readString(cwdMarker).trim())
+                .isNotEqualTo(Files.readString(workspaceMarker).trim());
+        assertThat(Files.readString(cwdMarker).trim()).contains("steam-coord-");
+        assertThat(repo.resolve("color.txt")).content(StandardCharsets.UTF_8).isEqualTo("green\n");
+    }
+
+    @Test
+    void stuckDetectionUsesBoundedBodyForHugeBlockedReport() throws Exception {
+        Path repo = tempDir.resolve("huge-blocked-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Path hugeFile = tempDir.resolve("huge-body.txt");
+        Files.writeString(hugeFile, "x".repeat(io.speedle.steam.model.WorkerReport.MAX_PROMPT_BODY_CHARS + 1200));
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Huge block","description":"Create huge.txt","acceptance":"huge.txt exists","dependsOn":[],"targetFiles":["huge.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "READ-ONLY recovery"; then
+                  # Recovery prompt must carry a truncated body, not the full multi-KB dump
+                  if printf '%%s' "$prompt" | /usr/bin/grep -q '\\.\\.\\.\\[truncated'; then
+                    printf '%%s\\n' 'Recover with a smaller log.'
+                    exit 0
+                  fi
+                  printf '%%s\\n' 'MISSING_TRUNCATION'
+                  exit 1
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  body=$(/bin/cat "%1$s")
+                  printf '%%s\\n' "BLOCKED: same OOM - still stuck"
+                  printf '%%s\\n' "$body"
+                  exit 0
+                fi
+                printf '%%s\\n' 'ok'
+                exit 0
+                """.formatted(hugeFile.toAbsolutePath());
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("hb-cd.json"),
+                agent("alpha", "vendor-a", writeExecutable(tempDir.resolve("hb-alpha"), script), strengths()),
+                agent("beta", "vendor-b", writeExecutable(tempDir.resolve("hb-beta"), script), strengths()));
+        OrchestratorEngine.OrchestrationOptions opts = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(), null, true, true, false, 3, 6, 2, true, Duration.ofSeconds(30));
+        OrchestratorEngine.RunOutcome outcome = engine.run("Implement", List.of(), opts);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertThat(t1.approved()).isFalse();
+        assertThat(t1.merged()).isFalse();
+        assertThat(t1.reviewRounds()).isLessThan(6);
+        assertThat(t1.summary()).contains("BLOCKED").contains("escalated");
+        assertThat(t1.failoverTrail().toString()).doesNotContain("MISSING_TRUNCATION");
     }
 
     private OrchestratorEngine.RunOutcome runDual(Path repo, String prefix, String script) throws Exception {

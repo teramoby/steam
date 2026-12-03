@@ -2,6 +2,7 @@ package io.speedle.steam.orchestrator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.speedle.steam.model.WorkerReport;
 import org.junit.jupiter.api.Test;
 
 class StuckLoopDetectorTest {
@@ -62,5 +63,18 @@ class StuckLoopDetectorTest {
         assertThat(detector.evaluate("   ")).isEqualTo(StuckLoopDetector.Action.CONTINUE);
         assertThat(detector.evaluate(null)).isEqualTo(StuckLoopDetector.Action.CONTINUE);
         assertThat(detector.consecutiveCount()).isZero();
+    }
+
+    @Test
+    void evaluateUsesBoundedBodySignatureForHugeReports() {
+        String body = "z".repeat(WorkerReport.MAX_PROMPT_BODY_CHARS + 900);
+        String bounded = "BLOCKED: oom\n" + WorkerReport.boundForPrompt(body);
+        StuckLoopDetector detector = new StuckLoopDetector();
+        assertThat(detector.evaluate(bounded)).isEqualTo(StuckLoopDetector.Action.CONTINUE);
+        assertThat(detector.evaluate(bounded)).isEqualTo(StuckLoopDetector.Action.OFFER_GUIDANCE);
+        detector.markGuidanceIssued();
+        assertThat(detector.evaluate(bounded)).isEqualTo(StuckLoopDetector.Action.ESCALATE);
+        assertThat(detector.lastSignature().length())
+                .isLessThanOrEqualTo(WorkerReport.MAX_PROMPT_BODY_CHARS + 120);
     }
 }

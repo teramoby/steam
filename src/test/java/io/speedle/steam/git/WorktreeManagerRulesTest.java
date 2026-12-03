@@ -84,6 +84,33 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void commitPendingExcludesSteamStateDirectory() throws Exception {
+        Path repo = tempDir.resolve("repo-steam-exclude");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        WorktreeManager mgr = new WorktreeManager();
+        WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
+        WorktreeManager.WorktreeHandle handle = mgr.createWorktree(ctx, "run1", "t1", ctx.headSha());
+
+        Path exclude = Path.of(git(handle.worktreePath(), "rev-parse", "--git-path", "info/exclude").trim());
+        if (!exclude.isAbsolute()) {
+            exclude = handle.worktreePath().resolve(exclude).normalize();
+        }
+        assertThat(Files.readString(exclude)).contains(".steam/");
+
+        Files.createDirectories(handle.worktreePath().resolve(".steam/runs/x"));
+        Files.writeString(handle.worktreePath().resolve(".steam/runs/x/t1.last.md"), "READY: decoy\n");
+        Files.writeString(handle.worktreePath().resolve("feature.txt"), "ok\n");
+
+        assertThat(mgr.commitPendingAndCheckChanges(
+                handle.worktreePath(), handle.baseSha(), "steam(t1): feature")).isTrue();
+        String names = git(handle.worktreePath(), "diff", "--name-only", handle.baseSha() + "..HEAD");
+        assertThat(names).contains("feature.txt");
+        assertThat(names).doesNotContain(".steam");
+    }
+
+    @Test
     void hasUncommittedChangesMatchesWorkspaceDiffFallbackGate() throws Exception {
         Path repo = tempDir.resolve("repo-clean");
         Files.createDirectories(repo);

@@ -811,7 +811,8 @@ public final class OrchestratorEngine {
             String runId
     ) {
         Path execDir = handle != null ? handle.worktreePath() : workspace;
-        Path reportFile = WorkerReport.reportPath(execDir, runId, node.id());
+        // Report lives under the main workspace Steam state dir — never inside the task worktree.
+        Path reportFile = WorkerReport.reportPath(workspace, runId, node.id());
         List<String> reviewFeedback = new ArrayList<>();
         List<String> clarificationNotes = new ArrayList<>();
         List<String> recoveryGuidance = new ArrayList<>();
@@ -828,7 +829,7 @@ public final class OrchestratorEngine {
                 + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
 
         while (true) {
-            deleteQuietly(reportFile);
+            prepareReportFile(reportFile);
             String codePrompt = buildCodeTaskPrompt(
                     node, reviewFeedback, rules, runId, clarificationNotes, recoveryGuidance);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
@@ -865,7 +866,7 @@ public final class OrchestratorEngine {
                                 node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
                                 "Worker QUESTION budget exhausted (max 2): " + report.headline());
                     }
-                    String answer = askCoordinatorClarification(node, report, opts, combinedTrail);
+                    String answer = askCoordinatorClarification(node, report, handle, opts, combinedTrail);
                     if (answer == null) {
                         return haltPreserved(
                                 node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
@@ -883,10 +884,11 @@ public final class OrchestratorEngine {
                 }
                 case FAILED -> {
                     StuckLoopDetector.Action failAction = stuck.evaluate(
-                            "FAILED:" + report.headline() + "\n" + report.body());
+                            "FAILED:" + report.headline() + "\n" + report.boundedBody());
                     if (!protocolGuidanceUsed && failAction != StuckLoopDetector.Action.ESCALATE) {
                         String guidance = askCoordinatorRecovery(
-                                node, "FAILED", report.headline(), report.boundedBody(), opts, combinedTrail);
+                                node, "FAILED", report.headline(), report.boundedBody(),
+                                handle, opts, combinedTrail);
                         if (guidance != null && !guidance.isBlank()) {
                             recoveryGuidance.clear();
                             recoveryGuidance.add(guidance);
@@ -902,10 +904,11 @@ public final class OrchestratorEngine {
                 }
                 case BLOCKED -> {
                     StuckLoopDetector.Action blockedAction = stuck.evaluate(
-                            "BLOCKED:" + report.headline() + "\n" + report.body());
+                            "BLOCKED:" + report.headline() + "\n" + report.boundedBody());
                     if (!protocolGuidanceUsed && blockedAction != StuckLoopDetector.Action.ESCALATE) {
                         String guidance = askCoordinatorRecovery(
-                                node, "BLOCKED", report.headline(), report.boundedBody(), opts, combinedTrail);
+                                node, "BLOCKED", report.headline(), report.boundedBody(),
+                                handle, opts, combinedTrail);
                         if (guidance != null && !guidance.isBlank()) {
                             recoveryGuidance.clear();
                             recoveryGuidance.add(guidance);
@@ -1017,7 +1020,7 @@ public final class OrchestratorEngine {
                 }
                 String guidance = askCoordinatorRecovery(
                         node, "REPEATED_REVIEW", summarizeOutput(feedbackSignature, "repeated review issues"),
-                        WorkerReport.boundForPrompt(feedbackSignature), opts, combinedTrail);
+                        WorkerReport.boundForPrompt(feedbackSignature), handle, opts, combinedTrail);
                 if (guidance != null && !guidance.isBlank()) {
                     recoveryGuidance.clear();
                     recoveryGuidance.add(guidance);
@@ -1163,14 +1166,36 @@ public final class OrchestratorEngine {
                 || kind == FailureKind.UNAVAILABLE;
     }
 
-    private static void deleteQuietly(Path path) {
+    /** Ensures the main-workspace report parent exists and removes any stale report from a prior round. */
+    private static void prepareReportFile(Path path) {
         if (path == null) {
             return;
         }
         try {
+            Path parent = path.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
             Files.deleteIfExists(path);
         } catch (IOException ignored) {
             // best-effort stale report cleanup
+        }
+    }
+
+    private static void deleteScratchQuietly(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return;
+        }
+        try (var walk = Files.walk(dir)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                    // best-effort temp cleanup
+                }
+            });
+        } catch (IOException ignored) {
+            // best-effort temp cleanup
         }
     }
 
@@ -1181,6 +1206,7 @@ public final class OrchestratorEngine {
     private String askCoordinatorClarification(
             TaskNode node,
             WorkerReport report,
+            WorktreeManager.WorktreeHandle handle,
             OrchestrationOptions opts,
             List<String> combinedTrail
     ) {
@@ -1197,14 +1223,10 @@ public final class OrchestratorEngine {
         if (!boundedBody.isBlank()) {
             sb.append("\nWORKER REPORT:\n").append(boundedBody).append("\n");
         }
-        ExecutionResult res = failover.executeWithFailover(
+        appendWorkerDiffContext(sb, handle);
+        return runCoordinatorScratch(
                 coordinatorCriteria(TaskPhase.EXPLORE, node.title() + " " + report.headline(), opts),
-                sb.toString(), workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
-        combinedTrail.addAll(res.failoverTrail());
-        if (!res.isSuccess() || res.stdout().isBlank()) {
-            return null;
-        }
-        return summarizeOutput(res.stdout(), res.stdout().trim());
+                sb.toString(), opts, combinedTrail);
     }
 
     private String askCoordinatorRecovery(
@@ -1212,6 +1234,7 @@ public final class OrchestratorEngine {
             String kind,
             String headline,
             String details,
+            WorktreeManager.WorktreeHandle handle,
             OrchestrationOptions opts,
             List<String> combinedTrail
     ) {
@@ -1229,14 +1252,49 @@ public final class OrchestratorEngine {
         if (!boundedDetails.isBlank()) {
             sb.append("\nDETAILS:\n").append(boundedDetails).append("\n");
         }
-        ExecutionResult res = failover.executeWithFailover(
+        appendWorkerDiffContext(sb, handle);
+        return runCoordinatorScratch(
                 coordinatorCriteria(TaskPhase.EXPLORE, node.title() + " " + kind, opts),
-                sb.toString(), workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
-        combinedTrail.addAll(res.failoverTrail());
-        if (!res.isSuccess() || res.stdout().isBlank()) {
-            return null;
+                sb.toString(), opts, combinedTrail);
+    }
+
+    private void appendWorkerDiffContext(StringBuilder sb, WorktreeManager.WorktreeHandle handle) {
+        if (handle == null) {
+            return;
         }
-        return summarizeOutput(res.stdout(), res.stdout().trim());
+        String diff = worktreeManager.diffWorkingTreeAgainstBase(
+                handle.worktreePath(), handle.baseSha(), WorkerReport.MAX_PROMPT_BODY_CHARS);
+        if (diff != null && !diff.isBlank()) {
+            sb.append("\nWORKER DIFF AGAINST BASE:\n").append(diff).append("\n");
+        }
+    }
+
+    /**
+     * Runs Coordinator clarification/recovery in an ephemeral scratch directory (not the shared
+     * main workspace) so read-only EXPLORE cannot touch user or worker files.
+     */
+    private String runCoordinatorScratch(
+            StrengthRouter.RoutingCriteria criteria,
+            String prompt,
+            OrchestrationOptions opts,
+            List<String> combinedTrail
+    ) {
+        Path scratch = null;
+        try {
+            scratch = Files.createTempDirectory("steam-coord-");
+            ExecutionResult res = failover.executeWithFailover(
+                    criteria, prompt, scratch, false, opts.stepTimeout(), opts.coordinatorOptions());
+            combinedTrail.addAll(res.failoverTrail());
+            if (!res.isSuccess() || res.stdout().isBlank()) {
+                return null;
+            }
+            return summarizeOutput(res.stdout(), res.stdout().trim());
+        } catch (IOException e) {
+            ui.warn("coord", "Failed to create Coordinator scratch dir: " + e.getMessage());
+            return null;
+        } finally {
+            deleteScratchQuietly(scratch);
+        }
     }
 
     private String buildExplorePrompt(String question, List<String> history) {
@@ -1502,17 +1560,14 @@ public final class OrchestratorEngine {
             List<String> clarificationNotes,
             List<String> recoveryGuidance
     ) {
-        String reportRel = ".steam/runs/"
-                + WorkerReport.sanitizeTaskId(runId == null || runId.isBlank() ? "local" : runId)
-                + "/"
-                + WorkerReport.sanitizeTaskId(node.id())
-                + ".last.md";
+        // Absolute path under the main workspace Steam state dir (outside the task worktree).
+        Path reportAbs = WorkerReport.reportPath(workspace, runId, node.id()).toAbsolutePath().normalize();
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
         sb.append("Do NOT run `git push` or switch branches (`steam` manages worktrees and branch merges).\n");
-        sb.append("STRUCTURED EXIT PROTOCOL: end by writing ").append(reportRel)
-                .append(" (and/or printing a final status line) that starts with exactly one of:\n");
+        sb.append("STRUCTURED EXIT PROTOCOL: end by writing ").append(reportAbs)
+                .append(" (absolute path outside the worktree; and/or printing a final status line) that starts with exactly one of:\n");
         sb.append("- READY: <summary> when the task is implemented and ready for review\n");
         sb.append("- QUESTION: <concise question> when requirements are ambiguous — do NOT guess\n");
         sb.append("- BLOCKED: <what you tried> - <what you need> after hitting the same error repeatedly\n");

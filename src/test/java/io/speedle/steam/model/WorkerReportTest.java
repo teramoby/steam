@@ -124,11 +124,13 @@ class WorkerReportTest {
     }
 
     @Test
-    void reportPathUsesSanitizedSegments() {
+    void reportPathUsesSanitizedSegmentsUnderWorkspaceStateDir() {
         Path path = WorkerReport.reportPath(tempDir, "run/../x", "task id!");
         assertThat(path.getFileName().toString()).isEqualTo("task-id-.last.md");
         assertThat(path.toString().replace('\\', '/'))
                 .endsWith(".steam/runs/run-..-x/task-id-.last.md");
+        assertThat(path.startsWith(tempDir.toAbsolutePath().normalize())
+                || path.startsWith(tempDir)).isTrue();
     }
 
     private static void assertStatus(

@@ -105,8 +105,13 @@ public record WorkerReport(
         return clean.length() > 48 ? clean.substring(0, 48) : clean;
     }
 
-    public static Path reportPath(Path execDir, String runId, String taskId) {
-        Path base = execDir == null ? Path.of(".") : execDir;
+    /**
+     * Resolves the worker report under the Steam state dir of the <em>main</em> workspace
+     * ({@code <workspace>/.steam/runs/<runId>/<taskId>.last.md}), never under a task worktree
+     * {@code execDir}, so the report cannot be committed or merged with worker changes.
+     */
+    public static Path reportPath(Path workspace, String runId, String taskId) {
+        Path base = workspace == null ? Path.of(".") : workspace;
         String safeRun = sanitizeTaskId(runId == null || runId.isBlank() ? "run" : runId);
         return base.resolve(".steam").resolve("runs").resolve(safeRun)
                 .resolve(sanitizeTaskId(taskId) + ".last.md");

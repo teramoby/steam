@@ -4,9 +4,14 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.util.ChildEnvironment;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.ConnectException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -22,13 +28,20 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
@@ -36,21 +49,34 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Durable coordinator directives and worker acknowledgments, shared across Steam processes.
+ * Durable coordinator directives and worker acknowledgments.
  *
- * <p>The authoritative ledger, the per-run signing key and the per-run operator verifier live in an
- * owner-only directory outside the workspace. Signing a directive or a withdrawal requires operator
- * proof that is checked in constant time against that verifier inside the task lock; inspection
- * ({@link #status}, {@link #statuses}) needs no operator proof.
+ * <p>The per-run signing key, the operator verifier, the registered task IDs and the digest of every
+ * task journal live only in the memory of the JVM that started the run, shared by every store instance
+ * of that JVM for the same workspace, key directory and run. No key or verifier is ever written. The
+ * signed journals live in an owner-only directory outside the workspace; every trusted read compares
+ * the journal with the in-memory digest under the task lock and fails closed on any difference.
+ *
+ * <p>Other processes reach a live run through {@link TaskInboxBroker}, whose loopback port is the only
+ * value published next to the journals. Signing (append, withdraw) requires operator proof. Inspection
+ * ({@link #status}, {@link #statuses}) and mirror repair ({@link #rematerializeMirror}) need no token:
+ * the run's JVM verifies the journal and ACK proofs and returns the result, and repair only rewrites
+ * the mirror from the verified journal. These public replies are not authenticated, so they are
+ * advisory if another same-user process tampers with the broker descriptor. Without a live broker
+ * these reads fail; the public mirror is never parsed as a status.
  */
 public final class TaskInboxStore {
     private static final String LATEST_RUN = "latest-run.txt";
     private static final String INBOX_SUFFIX = ".inbox.md";
     private static final String ACK_SUFFIX = ".inbox-ack.md";
     private static final String LEDGER_SUFFIX = ".directives";
-    private static final String LOCK_SUFFIX = ".inbox.lock";
-    private static final String OPERATOR_VERIFIER = "operator.verifier";
+    /** Loopback port of the live run's broker; never holds key, verifier or token material. */
+    static final String BROKER_DESCRIPTOR = "broker.port";
+    // Files from earlier releases, removed (never opened) when a stale ledger is retired.
+    private static final List<String> LEGACY_LEDGER_FILES = List.of("operator.verifier");
+    private static final String LEGACY_LOCK_SUFFIX = ".inbox.lock";
     private static final Pattern ID = Pattern.compile("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}");
+    private static final Pattern PORT = Pattern.compile("[1-9][0-9]{0,4}\n");
     private static final Pattern MESSAGE = Pattern.compile(
             "^([1-9][0-9]*)\\. (\\S+) \\[token:([0-9a-f]{16})\\] \\[sig:([0-9a-f]{64})\\] (.+)$");
     private static final Pattern WITHDRAW = Pattern.compile(
@@ -75,17 +101,30 @@ public final class TaskInboxStore {
     private static final int KEY_BYTES = 32;
     // FileChannel rejects overlapping locks in the same JVM, even across store instances.
     private static final Object[] JVM_LOCKS = IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
+    private static final ObjectMapper WIRE = new ObjectMapper().registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    /** Live runs of this JVM; the only place their keys, verifiers and journal digests exist. */
+    private static final Map<Scope, LiveRun> LIVE_RUNS = new ConcurrentHashMap<>();
+    /** Longest a broker request waits for a task lock; below the broker's shutdown grace period. */
+    static final long BROKER_LOCK_WAIT_MILLIS = 2_000;
 
     private final Path workspace;
     private final Path keyDir;
+    private final boolean external;
 
     public TaskInboxStore(Path workspace) {
         this(workspace, defaultKeyDirectory());
     }
 
     public TaskInboxStore(Path workspace, Path keyDir) {
+        this(workspace, keyDir, false);
+    }
+
+    /** Test seam: {@code external} ignores this JVM's live runs, as another process would. */
+    TaskInboxStore(Path workspace, Path keyDir, boolean external) {
         this.workspace = workspace.toAbsolutePath().normalize();
         this.keyDir = keyDir.toAbsolutePath().normalize();
+        this.external = external;
     }
 
     /**
@@ -96,7 +135,7 @@ public final class TaskInboxStore {
         return PromptRulesLoader.defaultConfigHome();
     }
 
-    /** Owner-only directory holding run keys, ledgers, locks and operator verifiers. */
+    /** Owner-only directory holding run journals and broker port descriptors (never keys). */
     public static Path defaultKeyDirectory() {
         return defaultConfigHome().resolve("steam").resolve("inbox-keys");
     }
@@ -220,65 +259,202 @@ public final class TaskInboxStore {
         }
     }
 
-    /** Starts a run without an operator verifier: outside signing fails closed for this run. */
+    /** Identity of a live run: real workspace, key directory and run ID. */
+    private record Scope(Path workspace, Path keyDir, String runId) {}
+
+    /** In-memory trusted state of a run started by this JVM. */
+    private static final class LiveRun {
+        final String runId;
+        final byte[] key;
+        final byte[] operatorVerifier;
+        final SortedSet<String> taskIds;
+        final Path ledger;
+        final Object ledgerKey;
+        final Map<String, ReentrantLock> locks;
+        final Map<String, byte[]> digests = new ConcurrentHashMap<>();
+        volatile TaskInboxBroker broker;
+        volatile boolean retired;
+
+        LiveRun(String runId, byte[] key, OperatorCredential operator, SortedSet<String> taskIds, Path ledger,
+                Object ledgerKey) throws IOException {
+            this.runId = runId;
+            this.key = key;
+            this.taskIds = Collections.unmodifiableSortedSet(new TreeSet<>(taskIds));
+            this.ledger = ledger;
+            this.ledgerKey = ledgerKey;
+            Map<String, ReentrantLock> locks = new LinkedHashMap<>();
+            taskIds.forEach(id -> locks.put(id, new ReentrantLock()));
+            this.locks = Map.copyOf(locks);
+            this.operatorVerifier = operator == null ? null : operatorVerifier(mac(), runId, operator);
+        }
+
+        Mac mac() throws IOException {
+            try {
+                Mac mac = Mac.getInstance(HMAC);
+                mac.init(new SecretKeySpec(key, HMAC));
+                return mac;
+            } catch (GeneralSecurityException e) {
+                throw new IOException("Could not initialize inbox signing", e);
+            }
+        }
+    }
+
+    /** Wire DTO of one task status; paths are recomputed by the receiver. */
+    record StatusDto(String taskId, List<InboxMessage> messages, List<InboxAck> acks, List<Integer> withdrawn,
+                     boolean closed) {}
+
+    /** Starts a run without an operator verifier: signing fails closed for this run. */
     public void startRun(String runId, List<String> taskIds) throws IOException {
-        startRun(runId, taskIds, null);
+        startRun(runId, taskIds, null, false);
+    }
+
+    /** Same as {@code startRun(runId, taskIds, operator, false)}. */
+    public void startRun(String runId, List<String> taskIds, OperatorCredential operator) throws IOException {
+        startRun(runId, taskIds, operator, false);
     }
 
     /**
-     * Registers a run and its task inboxes. When {@code operator} is non-null, a per-run verifier for
-     * it is stored in the owner-only ledger so only holders of that credential can sign.
+     * Registers a run and its task inboxes. The signing key and, when {@code operator} is non-null,
+     * the operator verifier are kept in this JVM's memory only. A loopback broker serves public status
+     * and mirror repair to other processes, and signing to those that hold {@code operator}.
+     *
+     * <p>With {@code brokerRequired} the broker must start: {@code operator} is mandatory and any bind
+     * or publish failure is thrown after the run is retired. Otherwise a broker failure only leaves the
+     * run without outside access; in-process use of the store is unaffected.
      */
-    public void startRun(String runId, List<String> taskIds, OperatorCredential operator) throws IOException {
+    public void startRun(String runId, List<String> taskIds, OperatorCredential operator, boolean brokerRequired)
+            throws IOException {
         validateId(runId, "runId");
         taskIds.forEach(id -> validateId(id, "taskId"));
+        if (brokerRequired && operator == null) {
+            throw new IllegalArgumentException("An operator credential is required when the inbox broker is required.");
+        }
         Path run = runsDirectory(true).resolve(runId);
         Files.createDirectory(run);
-        Path key = createRunKey(runId);
-        Path ledger = key.resolveSibling(runId + ".ledger");
-        boolean ledgerCreated = false;
+        prepareKeyDirectory();
+        Path ledger = ledgerDirectory(runId);
+        Files.createDirectory(ledger);
+        Scope scope = scope(runId);
+        LiveRun live = null;
+        boolean registered = false;
         boolean published = false;
         try {
-            Files.createDirectory(ledger);
-            ledgerCreated = true;
-            if (operator != null) {
-                Path verifier = ledger.resolve(OPERATOR_VERIFIER);
-                createOwnerOnlyFile(verifier);
-                Files.writeString(verifier, HEX.formatHex(operatorVerifier(runMac(runId), runId, operator)) + "\n",
-                        StandardOpenOption.WRITE, NOFOLLOW_LINKS);
-            }
-            for (String taskId : new TreeSet<>(taskIds)) {
-                Files.createFile(ledger.resolve(taskId + LOCK_SUFFIX));
-                Files.createFile(ledger.resolve(taskId + LEDGER_SUFFIX));
+            live = new LiveRun(runId, randomBytes(KEY_BYTES), operator, new TreeSet<>(taskIds), ledger,
+                    Files.readAttributes(ledger, BasicFileAttributes.class, NOFOLLOW_LINKS).fileKey());
+            if (LIVE_RUNS.putIfAbsent(scope, live) != null) throw new FileAlreadyExistsException(runId);
+            registered = true;
+            for (String taskId : live.taskIds) {
+                createOwnerOnlyFile(ledger.resolve(taskId + LEDGER_SUFFIX));
+                live.digests.put(taskId, digest(""));
                 Files.createFile(run.resolve(taskId + INBOX_SUFFIX));
             }
+            startBroker(live, operator, brokerRequired);
             atomicWrite(run.getParent().resolve(LATEST_RUN), runId + "\n");
             published = true;
         } finally {
             if (!published) {
-                Files.deleteIfExists(key);
-                if (ledgerCreated) removeLedger(ledger);
+                if (registered) retire(scope, live);
+                else removeLedger(ledger);
             }
         }
     }
 
-    /** Retire trusted run state; the workspace mirrors are left for reference only. */
-    public void finishRun(String runId) throws IOException {
-        Files.deleteIfExists(keyPath(runId));
-        removeLedger(ledgerDirectory(runId));
+    /**
+     * Binds the run's broker and publishes its port. A failure closes the broker and removes the
+     * descriptor; it is rethrown only when {@code required}.
+     */
+    private void startBroker(LiveRun live, OperatorCredential operator, boolean required) throws IOException {
+        Path descriptor = live.ledger.resolve(BROKER_DESCRIPTOR);
+        TaskInboxBroker broker = null;
+        try {
+            broker = new TaskInboxBroker(live.runId, operator, request -> serve(live, operator, request));
+            atomicWrite(descriptor, broker.port() + "\n");
+            live.broker = broker;
+        } catch (IOException e) {
+            if (broker != null) broker.close();
+            try {
+                Files.deleteIfExists(descriptor);
+            } catch (IOException cleanup) {
+                e.addSuppressed(cleanup);
+            }
+            if (required) throw e;
+            // Not required: the run stays usable in this process, without outside access.
+        }
     }
 
+    /**
+     * Retire trusted run state: the broker, its descriptor, the journals and this JVM's registration.
+     * The run is marked retired first so later lock holders fail; once every task lock has been
+     * acquired (all earlier holders drained) the in-memory key and verifier are wiped. The workspace
+     * mirrors are left for reference only.
+     */
+    public void finishRun(String runId) throws IOException {
+        Scope scope = scope(validateId(runId, "runId"));
+        LiveRun live = LIVE_RUNS.get(scope);
+        if (live != null) {
+            retire(scope, live);
+        } else {
+            removeLedger(ledgerDirectory(runId));
+        }
+    }
+
+    private static void retire(Scope scope, LiveRun live) throws IOException {
+        live.retired = true;
+        IOException failure = null;
+        try {
+            try {
+                Files.deleteIfExists(live.ledger.resolve(BROKER_DESCRIPTOR));
+            } catch (IOException e) {
+                failure = e;
+            }
+            TaskInboxBroker broker = live.broker;
+            live.broker = null;
+            if (broker != null) broker.close();
+            for (String taskId : live.taskIds) {
+                ReentrantLock lock = live.locks.get(taskId);
+                lock.lock();
+                try {
+                    Files.deleteIfExists(live.ledger.resolve(taskId + LEDGER_SUFFIX));
+                } catch (IOException e) {
+                    failure = addFailure(failure, e);
+                } finally {
+                    lock.unlock();
+                }
+            }
+            // Every holder that entered before retirement has left; later holders see `retired`.
+            Arrays.fill(live.key, (byte) 0);
+            if (live.operatorVerifier != null) Arrays.fill(live.operatorVerifier, (byte) 0);
+            live.digests.clear();
+            try {
+                Files.deleteIfExists(live.ledger);
+            } catch (IOException e) {
+                failure = addFailure(failure, e);
+            }
+        } finally {
+            LIVE_RUNS.remove(scope, live);
+        }
+        if (failure != null) throw failure;
+    }
+
+    private static IOException addFailure(IOException failure, IOException next) {
+        if (failure == null) return next;
+        failure.addSuppressed(next);
+        return failure;
+    }
+
+    /** Removes a ledger left without live state (for example by a crashed run); never opens files. */
     private static void removeLedger(Path ledger) throws IOException {
         if (Files.notExists(ledger, NOFOLLOW_LINKS)) return;
-        try (var locks = Files.newDirectoryStream(ledger, "*" + LOCK_SUFFIX)) {
-            for (Path lock : locks) {
-                String name = lock.getFileName().toString();
-                String taskId = name.substring(0, name.length() - LOCK_SUFFIX.length());
-                lockTask(ledger, taskId, () -> Files.deleteIfExists(ledger.resolve(taskId + LEDGER_SUFFIX)));
-                Files.delete(lock);
+        if (!Files.isDirectory(ledger, NOFOLLOW_LINKS)) throw new IOException("Not a regular inbox directory: " + ledger);
+        try (var files = Files.newDirectoryStream(ledger)) {
+            for (Path file : files) {
+                String name = file.getFileName().toString();
+                if (name.endsWith(LEDGER_SUFFIX) || name.endsWith(LEGACY_LOCK_SUFFIX)
+                        || name.equals(BROKER_DESCRIPTOR) || LEGACY_LEDGER_FILES.contains(name)) {
+                    Files.delete(file);
+                }
             }
         }
-        Files.deleteIfExists(ledger.resolve(OPERATOR_VERIFIER));
         Files.delete(ledger);
     }
 
@@ -306,12 +482,27 @@ public final class TaskInboxStore {
             throw new IllegalArgumentException("Inbox instruction must not be blank.");
         }
         inboxPath(runId, taskId);
-        Path ledger = ledgerDirectory(runId);
-        Path records = ledger.resolve(taskId + LEDGER_SUFFIX);
-        return lockTask(ledger, taskId, () -> {
-            Mac mac = runMac(runId);
-            verifyOperator(ledger, mac, runId, operator);
-            String content = readRequiredFile(records);
+        LiveRun live = live(runId);
+        if (live == null) {
+            if (operator == null) throw proofRequired(runId);
+            return remote(runId, operator, new TaskInboxBroker.Request(TaskInboxBroker.Operation.APPEND, taskId, 0,
+                    text), InboxMessage.class);
+        }
+        return appendLocal(live, taskId, text, operator, false);
+    }
+
+    private InboxMessage appendLocal(LiveRun live, String taskId, String instruction, OperatorCredential operator,
+                                     boolean brokered) throws IOException {
+        requireTask(live, taskId);
+        String text = singleLine(instruction);
+        if (text.isBlank()) {
+            throw new IllegalArgumentException("Inbox instruction must not be blank.");
+        }
+        String runId = live.runId;
+        return lockTask(live, taskId, brokered, () -> {
+            Mac mac = live.mac();
+            verifyOperator(live, mac, operator);
+            String content = readJournal(live, taskId);
             LedgerState state = parseLedger(content, mac, runId, taskId);
             requireOpen(state, runId, taskId);
             int sequence = Math.incrementExact(state.entries().size());
@@ -320,7 +511,7 @@ public final class TaskInboxStore {
             String sig = HEX.formatHex(sign(mac, runId, taskId, sequence, token, text));
             String updated = content + sequence + ". " + message.timestampUtc()
                     + " [token:" + token + "] [sig:" + sig + "] " + text + "\n";
-            atomicWrite(records, updated);
+            writeJournal(live, taskId, updated);
             // Regenerate the mirror from trusted records, never from worker-edited content.
             writeMirror(runId, taskId, updated, sequence, false,
                     "Directive #" + sequence + " was recorded but could not be mirrored for " + runId + "/" + taskId);
@@ -340,13 +531,28 @@ public final class TaskInboxStore {
         if (sequence < 1) {
             throw new IllegalArgumentException("Directive sequence must be a positive number.");
         }
-        Path inbox = inboxPath(runId, taskId);
-        Path ledger = ledgerDirectory(runId);
-        Path records = ledger.resolve(taskId + LEDGER_SUFFIX);
-        return lockTask(ledger, taskId, () -> {
-            Mac mac = runMac(runId);
-            verifyOperator(ledger, mac, runId, operator);
-            String content = readRequiredFile(records);
+        inboxPath(runId, taskId);
+        LiveRun live = live(runId);
+        if (live == null) {
+            if (operator == null) throw proofRequired(runId);
+            return remote(runId, operator, new TaskInboxBroker.Request(TaskInboxBroker.Operation.WITHDRAW, taskId,
+                    sequence, null), WithdrawResult.class);
+        }
+        return withdrawLocal(live, taskId, sequence, operator, false);
+    }
+
+    private WithdrawResult withdrawLocal(LiveRun live, String taskId, int sequence, OperatorCredential operator,
+                                         boolean brokered) throws IOException {
+        requireTask(live, taskId);
+        if (sequence < 1) {
+            throw new IllegalArgumentException("Directive sequence must be a positive number.");
+        }
+        String runId = live.runId;
+        Path inbox = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
+        return lockTask(live, taskId, brokered, () -> {
+            Mac mac = live.mac();
+            verifyOperator(live, mac, operator);
+            String content = readJournal(live, taskId);
             LedgerState state = parseLedger(content, mac, runId, taskId);
             requireOpen(state, runId, taskId);
             if (sequence > state.entries().size()) {
@@ -367,7 +573,7 @@ public final class TaskInboxStore {
             Instant now = Instant.now();
             String sig = HEX.formatHex(signWithdraw(mac, runId, taskId, sequence, now.toString()));
             String updated = content + "withdraw " + sequence + " " + now + " [sig:" + sig + "]\n";
-            atomicWrite(records, updated);
+            writeJournal(live, taskId, updated);
             writeMirror(runId, taskId, updated, sequence, false, "Withdrawal of directive #" + sequence
                     + " was recorded but could not be mirrored for " + runId + "/" + taskId);
             return new WithdrawResult(sequence, now, false);
@@ -385,56 +591,96 @@ public final class TaskInboxStore {
         }
     }
 
-    /** Rewrite the workspace mirror from the authoritative ledger when it is missing or out of sync. */
+    /**
+     * Rewrites the workspace mirror from the authoritative journal when it is missing or out of sync.
+     * From another process the run's broker performs the rebuild; it needs no token because it only
+     * copies already-signed journal content and never signs.
+     */
     public void rematerializeMirror(String runId, String taskId) throws IOException {
         inboxPath(runId, taskId);
-        Path ledger = ledgerDirectory(runId);
-        Path records = ledger.resolve(taskId + LEDGER_SUFFIX);
-        lockTask(ledger, taskId, () -> {
-            String content = readRequiredFile(records);
-            parseLedger(content, runMac(runId), runId, taskId);
+        LiveRun live = live(runId);
+        if (live != null) {
+            rematerializeLocal(live, taskId, false);
+        } else {
+            remote(runId, null, new TaskInboxBroker.Request(TaskInboxBroker.Operation.REMATERIALIZE, taskId, 0,
+                    null), Boolean.class);
+        }
+    }
+
+    private void rematerializeLocal(LiveRun live, String taskId, boolean brokered) throws IOException {
+        requireTask(live, taskId);
+        String runId = live.runId;
+        lockTask(live, taskId, brokered, () -> {
+            String content = readJournal(live, taskId);
+            parseLedger(content, live.mac(), runId, taskId);
             Path mirror = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
             if (!content.equals(readFile(mirror))) atomicWrite(mirror, content);
             return null;
         });
     }
 
+    /**
+     * Verified status of one task: in the run's JVM directly, elsewhere from the run's broker without
+     * a token (see the class notes on public replies). Fails when no process serves the run.
+     */
     public InboxStatus status(String runId, String taskId) throws IOException {
-        return readStatus(inboxPath(runId, taskId), runId, taskId);
+        inboxPath(runId, taskId);
+        LiveRun live = live(runId);
+        if (live != null) return statusLocal(live, taskId, false);
+        StatusDto dto = remote(runId, null, new TaskInboxBroker.Request(
+                TaskInboxBroker.Operation.STATUS, taskId, 0, null), StatusDto.class);
+        if (!taskId.equals(dto.taskId())) throw invalidResponse(runId);
+        return fromDto(runId, dto);
+    }
+
+    private InboxStatus statusLocal(LiveRun live, String taskId, boolean brokered) throws IOException {
+        requireTask(live, taskId);
+        return lockTask(live, taskId, brokered, () -> readStatus(live, taskId));
     }
 
     public Path inboxPath(String runId, String taskId) throws IOException {
         validateId(taskId, "taskId");
         Path path = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
-        runKeyAvailable(runId);
-        if (Files.notExists(ledgerDirectory(runId).resolve(taskId + LEDGER_SUFFIX), NOFOLLOW_LINKS)) {
-            throw new IllegalArgumentException("Unknown inbox task: " + taskId + " (run " + runId + ")");
+        LiveRun live = live(runId);
+        if (live != null) {
+            requireTask(live, taskId);
+            return path;
+        }
+        Path ledger = ledgerDirectory(runId);
+        if (Files.notExists(ledger, NOFOLLOW_LINKS)) throw unavailableKey(runId);
+        if (Files.notExists(ledger.resolve(taskId + LEDGER_SUFFIX), NOFOLLOW_LINKS)) {
+            throw unknownTask(runId, taskId);
         }
         return path;
     }
 
+    /** All task statuses of a run; see {@link #status(String, String)}. */
     public List<InboxStatus> statuses(String runId) throws IOException {
-        Path run = registeredRun(runId);
-        runKeyAvailable(runId);
-        TreeSet<String> taskIds = new TreeSet<>();
-        try (var files = Files.newDirectoryStream(ledgerDirectory(runId), "*" + LEDGER_SUFFIX)) {
-            for (Path path : files) {
-                String name = path.getFileName().toString();
-                String id = name.substring(0, name.length() - LEDGER_SUFFIX.length());
-                if (validId(id)) taskIds.add(id);
-            }
-        }
+        registeredRun(runId);
+        LiveRun live = live(runId);
+        if (live != null) return statusesLocal(live, false);
+        Path ledger = ledgerDirectory(runId);
+        if (Files.notExists(ledger, NOFOLLOW_LINKS)) throw unavailableKey(runId);
+        StatusDto[] statuses = remote(runId, null, new TaskInboxBroker.Request(
+                TaskInboxBroker.Operation.STATUSES, null, 0, null), StatusDto[].class);
         var result = new ArrayList<InboxStatus>();
-        for (String taskId : taskIds) {
-            result.add(readStatus(run.resolve(taskId + INBOX_SUFFIX), runId, taskId));
+        for (StatusDto dto : statuses) {
+            if (dto == null) throw invalidResponse(runId);
+            result.add(fromDto(runId, dto));
         }
+        return List.copyOf(result);
+    }
+
+    private List<InboxStatus> statusesLocal(LiveRun live, boolean brokered) throws IOException {
+        var result = new ArrayList<InboxStatus>();
+        for (String taskId : live.taskIds) result.add(statusLocal(live, taskId, brokered));
         return List.copyOf(result);
     }
 
     /** Serialize a final status check and integration with concurrent directive appends. */
     public <T> T withTaskLock(String runId, String taskId, Supplier<T> action) throws IOException {
         inboxPath(runId, taskId);
-        return lockTask(ledgerDirectory(runId), taskId, action::get);
+        return lockTask(requireLive(runId), taskId, action::get);
     }
 
     /**
@@ -443,28 +689,27 @@ public final class TaskInboxStore {
      * concurrent append or withdrawal.
      */
     public <T> T withTaskLock(String runId, String taskId, LockedAction<T> action) throws IOException {
-        Path inbox = inboxPath(runId, taskId);
-        Path ledger = ledgerDirectory(runId);
-        Path records = ledger.resolve(taskId + LEDGER_SUFFIX);
+        inboxPath(runId, taskId);
+        LiveRun live = requireLive(runId);
         boolean[] active = {true};
         LockedTask task = new LockedTask() {
             @Override
             public InboxStatus status() throws IOException {
                 requireActive();
-                return readStatus(inbox, runId, taskId);
+                return readStatus(live, taskId);
             }
 
             @Override
             public void close() throws IOException {
                 requireActive();
-                Mac mac = runMac(runId);
-                String content = readRequiredFile(records);
+                Mac mac = live.mac();
+                String content = readJournal(live, taskId);
                 LedgerState state = parseLedger(content, mac, runId, taskId);
                 if (state.closed()) return;
                 String now = Instant.now().toString();
                 String updated = content + "closed " + now + " [sig:"
                         + HEX.formatHex(signClosed(mac, runId, taskId, now)) + "]\n";
-                atomicWrite(records, updated);
+                writeJournal(live, taskId, updated);
                 try {
                     atomicWrite(registeredRun(runId).resolve(taskId + INBOX_SUFFIX), updated);
                 } catch (IOException | IllegalArgumentException ignored) {
@@ -477,7 +722,7 @@ public final class TaskInboxStore {
             }
         };
         try {
-            return lockTask(ledger, taskId, () -> action.run(task));
+            return lockTask(live, taskId, () -> action.run(task));
         } finally {
             active[0] = false;
         }
@@ -491,19 +736,136 @@ public final class TaskInboxStore {
         return run;
     }
 
-    private InboxStatus readStatus(Path inbox, String runId, String taskId) throws IOException {
+    private Scope scope(String runId) throws IOException {
+        return new Scope(workspace.toRealPath(), keyDir, validateId(runId, "runId"));
+    }
+
+    /** This JVM's live state for {@code runId}, or {@code null} when the run is served elsewhere. */
+    private LiveRun live(String runId) throws IOException {
+        return external ? null : LIVE_RUNS.get(scope(runId));
+    }
+
+    private LiveRun requireLive(String runId) throws IOException {
+        LiveRun live = live(runId);
+        if (live == null) throw unavailableKey(runId);
+        return live;
+    }
+
+    /** Task IDs are fixed when the run starts; journal files appearing later are never trusted. */
+    private static void requireTask(LiveRun live, String taskId) {
+        validateId(taskId, "taskId");
+        if (!live.taskIds.contains(taskId)) throw unknownTask(live.runId, taskId);
+    }
+
+    private static IllegalArgumentException unknownTask(String runId, String taskId) {
+        return new IllegalArgumentException("Unknown inbox task: " + taskId + " (run " + runId + ")");
+    }
+
+    private InboxStatus readStatus(LiveRun live, String taskId) throws IOException {
+        String runId = live.runId;
+        Path inbox = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
         Path ack = inbox.resolveSibling(taskId + ACK_SUFFIX);
-        Mac mac = runMac(runId);
-        Path records = ledgerDirectory(runId).resolve(taskId + LEDGER_SUFFIX);
-        LedgerState state = parseLedger(readRequiredFile(records), mac, runId, taskId);
+        Mac mac = live.mac();
+        LedgerState state = parseLedger(readJournal(live, taskId), mac, runId, taskId);
         List<InboxMessage> messages = state.entries().stream().map(StoredMessage::message).toList();
         Map<Integer, InboxAck> acks = Map.copyOf(parseAcks(readAckFile(ack), state.tokens(),
                 ackCapability(mac, runId, taskId), runId, taskId));
-        Set<Integer> withdrawn = state.withdrawn().keySet();
-        return new InboxStatus(runId, taskId, inbox, ack, messages, acks,
+        return snapshot(runId, taskId, inbox, messages, acks, state.withdrawn().keySet(), state.closed());
+    }
+
+    private static InboxStatus snapshot(String runId, String taskId, Path inbox, List<InboxMessage> messages,
+                                        Map<Integer, InboxAck> acks, Set<Integer> withdrawn, boolean closed) {
+        return new InboxStatus(runId, taskId, inbox, inbox.resolveSibling(taskId + ACK_SUFFIX), messages, acks,
                 messages.stream().filter(message -> !acks.containsKey(message.sequence())
                         && !withdrawn.contains(message.sequence())).toList(),
-                withdrawn, state.closed());
+                withdrawn, closed);
+    }
+
+    private InboxStatus fromDto(String runId, StatusDto dto) throws IOException {
+        String taskId = validateId(dto.taskId(), "taskId");
+        if ((dto.acks() != null && dto.acks().contains(null))
+                || (dto.messages() != null && dto.messages().contains(null))
+                || (dto.withdrawn() != null && dto.withdrawn().contains(null))) {
+            throw invalidResponse(runId);
+        }
+        Map<Integer, InboxAck> acks = new LinkedHashMap<>();
+        if (dto.acks() != null) dto.acks().forEach(ack -> acks.put(ack.sequence(), ack));
+        return snapshot(runId, taskId, registeredRun(runId).resolve(taskId + INBOX_SUFFIX),
+                dto.messages() == null ? List.of() : List.copyOf(dto.messages()), Map.copyOf(acks),
+                dto.withdrawn() == null ? Set.of() : Set.copyOf(dto.withdrawn()), dto.closed());
+    }
+
+    private static StatusDto toDto(InboxStatus status) {
+        return new StatusDto(status.taskId(), status.messages(),
+                status.acks().values().stream().sorted(Comparator.comparingInt(InboxAck::sequence)).toList(),
+                new TreeSet<>(status.withdrawn()).stream().toList(), status.closed());
+    }
+
+    /**
+     * Broker handler in the run's JVM. Mutations arrive only after the transport has authenticated
+     * the operator; failures propagate as exceptions and the transport relays their kind. Task locks
+     * are acquired with a bound here so a long-held lock answers "busy" instead of tying up workers.
+     */
+    private byte[] serve(LiveRun live, OperatorCredential operator, TaskInboxBroker.Request request)
+            throws IOException {
+        if (request == null || request.operation() == null) {
+            throw new IllegalArgumentException("Invalid inbox request.");
+        }
+        Object result = switch (request.operation()) {
+            case APPEND -> appendLocal(live, request.taskId(), request.instruction(), operator, true);
+            case WITHDRAW -> withdrawLocal(live, request.taskId(), request.sequence(), operator, true);
+            case STATUS -> toDto(statusLocal(live, request.taskId(), true));
+            case STATUSES -> statusesLocal(live, true).stream().map(TaskInboxStore::toDto).toList();
+            case REMATERIALIZE -> {
+                rematerializeLocal(live, request.taskId(), true);
+                yield Boolean.TRUE;
+            }
+        };
+        return WIRE.writeValueAsBytes(result);
+    }
+
+    /**
+     * Sends {@code request} to the run's broker and decodes the result. Handler failures arrive as the
+     * transport's {@link MirrorStaleException}, {@link IllegalArgumentException} or {@link IOException}.
+     */
+    private <T> T remote(String runId, OperatorCredential operator, TaskInboxBroker.Request request,
+                         Class<T> type) throws IOException {
+        int port = brokerPort(runId);
+        byte[] bytes;
+        try {
+            bytes = TaskInboxBroker.request(port, runId, operator, request);
+        } catch (ConnectException e) {
+            // Nothing was sent: the descriptor is left over or names a port nobody listens on.
+            throw new IOException("Inbox run " + runId + " is not being served (its process may have ended).", e);
+        }
+        T value;
+        try {
+            value = WIRE.readValue(bytes, type);
+        } catch (IOException e) {
+            throw invalidResponse(runId);
+        }
+        if (value == null) throw invalidResponse(runId);
+        return value;
+    }
+
+    private static IOException invalidResponse(String runId) {
+        return new IOException("Invalid inbox broker response for run " + runId);
+    }
+
+    /** Validated loopback port of the run's broker; the descriptor carries nothing else. */
+    private int brokerPort(String runId) throws IOException {
+        Path ledger = ledgerDirectory(runId);
+        if (Files.notExists(ledger, NOFOLLOW_LINKS)) throw unavailableKey(runId);
+        Path descriptor = ledger.resolve(BROKER_DESCRIPTOR);
+        if (!Files.isRegularFile(descriptor, NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Inbox run " + runId + " has no live broker: its process is not "
+                    + "running or could not open a loopback port. Use the REPL session or `steam run` process "
+                    + "that started it.");
+        }
+        String text = readBounded(descriptor, 16);
+        int port = PORT.matcher(text).matches() ? Integer.parseInt(text.strip()) : 0;
+        if (port < 1 || port > 65535) throw new IOException("Invalid inbox broker descriptor for run " + runId);
+        return port;
     }
 
     private static LedgerState parseLedger(String content, Mac mac, String runId, String taskId)
@@ -569,6 +931,58 @@ public final class TaskInboxStore {
         return false;
     }
 
+    /**
+     * Trusted journal read, only under the task lock: the content must match the in-memory digest of
+     * the last durable write, so a missing, truncated, replaced or rolled-back journal fails closed.
+     */
+    private static String readJournal(LiveRun live, String taskId) throws IOException {
+        requireLedgerIdentity(live);
+        String content;
+        try {
+            content = readRequiredFile(live.ledger.resolve(taskId + LEDGER_SUFFIX));
+        } catch (IOException e) {
+            throw untrustedJournal(live.runId, taskId, e);
+        }
+        byte[] expected = live.digests.get(taskId);
+        if (expected == null || !MessageDigest.isEqual(expected, digest(content))) {
+            throw untrustedJournal(live.runId, taskId, null);
+        }
+        return content;
+    }
+
+    /** Durable atomic journal write; the trusted digest advances only after it succeeds. */
+    private static void writeJournal(LiveRun live, String taskId, String updated) throws IOException {
+        requireLedgerIdentity(live);
+        atomicWrite(live.ledger.resolve(taskId + LEDGER_SUFFIX), updated);
+        live.digests.put(taskId, digest(updated));
+    }
+
+    private static IOException untrustedJournal(String runId, String taskId, Throwable cause) {
+        return new IOException("Invalid directive ledger for " + runId + "/" + taskId
+                + " (the journal does not match the run's trusted state)", cause);
+    }
+
+    /** Rejects a ledger directory that was removed or replaced since the run started. */
+    private static void requireLedgerIdentity(LiveRun live) throws IOException {
+        BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(live.ledger, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        } catch (IOException e) {
+            throw new IOException("Inbox ledger for run " + live.runId + " is missing", e);
+        }
+        if (!attributes.isDirectory() || (live.ledgerKey != null && !live.ledgerKey.equals(attributes.fileKey()))) {
+            throw new IOException("Inbox ledger for run " + live.runId + " was replaced");
+        }
+    }
+
+    private static byte[] digest(String content) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
     private static void requireOpen(LedgerState state, String runId, String taskId) {
         if (state.closed()) {
             throw new IllegalArgumentException("Task inbox is closed (" + runId + "/" + taskId
@@ -596,85 +1010,52 @@ public final class TaskInboxStore {
         return mac.doFinal(("\u0000operator\n" + runId + "\n" + operator.value()).getBytes(StandardCharsets.UTF_8));
     }
 
-    /** Fails closed unless {@code operator} matches the run's stored verifier (constant-time compare). */
-    private static void verifyOperator(Path ledger, Mac mac, String runId, OperatorCredential operator)
-            throws IOException {
-        Path verifierPath = ledger.resolve(OPERATOR_VERIFIER);
-        String stored;
-        try {
-            stored = readRequiredFile(verifierPath).strip();
-        } catch (NoSuchFileException e) {
-            throw new IllegalArgumentException("Operator signing is not enabled for run " + runId
+    private static IllegalArgumentException proofRequired(String runId) {
+        return new IllegalArgumentException("Operator proof required: pipe the token with "
+                + "--operator-token-stdin for run " + runId + " (" + ChildEnvironment.INBOX_OPERATOR_TOKEN
+                + " is no longer accepted).");
+    }
+
+    /** Fails closed unless {@code operator} matches the run's in-memory verifier (constant-time compare). */
+    private static void verifyOperator(LiveRun live, Mac mac, OperatorCredential operator) {
+        if (live.operatorVerifier == null) {
+            throw new IllegalArgumentException("Operator signing is not enabled for run " + live.runId
                     + ": start the run with `steam run --operator-token-stdin`, or use the REPL session that "
                     + "started it.");
         }
-        if (operator == null) {
-            throw new IllegalArgumentException("Operator proof required: pipe the token with "
-                    + "--operator-token-stdin for run " + runId + " (" + ChildEnvironment.INBOX_OPERATOR_TOKEN
-                    + " is no longer accepted).");
-        }
-        byte[] expected;
-        try {
-            expected = HEX.parseHex(stored);
-        } catch (IllegalArgumentException e) {
-            throw new IOException("Invalid operator verifier for run " + runId);
-        }
-        if (expected.length != 32 || !MessageDigest.isEqual(expected, operatorVerifier(mac, runId, operator))) {
-            throw new IllegalArgumentException("Operator authorization failed for run " + runId + ".");
+        if (operator == null) throw proofRequired(live.runId);
+        if (!MessageDigest.isEqual(live.operatorVerifier, operatorVerifier(mac, live.runId, operator))) {
+            throw new IllegalArgumentException("Operator authorization failed for run " + live.runId + ".");
         }
     }
 
-    private Mac runMac(String runId) throws IOException {
-        byte[] key;
-        try (var in = Files.newInputStream(keyPath(runId), NOFOLLOW_LINKS)) {
-            key = in.readNBytes(KEY_BYTES + 1);
-        } catch (NoSuchFileException e) {
-            throw unavailableKey(runId);
-        }
-        if (key.length != KEY_BYTES) throw new IOException("Invalid inbox signing key for run " + runId);
-        try {
-            Mac mac = Mac.getInstance(HMAC);
-            mac.init(new SecretKeySpec(key, HMAC));
-            return mac;
-        } catch (GeneralSecurityException e) {
-            throw new IOException("Could not initialize inbox signing", e);
-        }
-    }
-
-    private Path createRunKey(String runId) throws IOException {
+    /** Creates the owner-only key directory outside the workspace; it never receives key material. */
+    private void prepareKeyDirectory() throws IOException {
         Path root = workspace.toRealPath();
         // Resolve existing ancestors before creating anything, including through symlinked config homes.
         Path ancestor = keyDir;
         while (Files.notExists(ancestor, NOFOLLOW_LINKS)) ancestor = ancestor.getParent();
         Path resolved = ancestor.toRealPath().resolve(ancestor.relativize(keyDir));
         if (keyDir.startsWith(workspace) || resolved.startsWith(root)) {
-            throw new IOException("Inbox signing keys must be outside the workspace");
+            throw new IOException("Inbox ledgers must be outside the workspace");
         }
         Files.createDirectories(keyDir.getParent());
         if (Files.getFileStore(keyDir.getParent()).supportsFileAttributeView("posix")) {
             try {
                 Files.createDirectory(keyDir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             } catch (FileAlreadyExistsException ignored) {
-                // keyPath checks that the existing directory is not a symlink.
+                // directory() below checks that the existing directory is not a symlink.
             }
         } else {
             Files.createDirectories(keyDir);
         }
-        Path key = keyPath(runId);
+        directory(keyDir, false);
         if (Files.getFileStore(keyDir).supportsFileAttributeView("posix")) {
             var permissions = Files.getPosixFilePermissions(keyDir, NOFOLLOW_LINKS);
             if (!PosixFilePermissions.fromString("rwx------").containsAll(permissions)) {
                 throw new IOException("Inbox key directory must have owner-only permissions: " + keyDir);
             }
         }
-        createOwnerOnlyFile(key);
-        try {
-            Files.write(key, randomBytes(KEY_BYTES), StandardOpenOption.WRITE, NOFOLLOW_LINKS);
-        } catch (IOException e) {
-            Files.deleteIfExists(key);
-            throw e;
-        }
-        return key;
     }
 
     private static void createOwnerOnlyFile(Path file) throws IOException {
@@ -685,18 +1066,8 @@ public final class TaskInboxStore {
         }
     }
 
-    private Path keyPath(String runId) throws IOException {
-        return directory(keyDir, false).resolve(validateId(runId, "runId") + ".key");
-    }
-
     private Path ledgerDirectory(String runId) throws IOException {
-        return directory(keyPath(runId).resolveSibling(runId + ".ledger"), false);
-    }
-
-    private void runKeyAvailable(String runId) throws IOException {
-        Path key = keyPath(runId);
-        requireRegularFile(key);
-        if (Files.notExists(key, NOFOLLOW_LINKS)) throw unavailableKey(runId);
+        return directory(directory(keyDir, false).resolve(validateId(runId, "runId") + ".ledger"), false);
     }
 
     private static IllegalArgumentException unavailableKey(String runId) {
@@ -710,15 +1081,19 @@ public final class TaskInboxStore {
     }
 
     /**
-     * Per-task ACK capability derived from the per-run key with domain separation. Steam hands it only
-     * to that task's CODE worker, through the reserved {@link ChildEnvironment#INBOX_ACK_SECRET}
+     * Per-task ACK capability derived from the in-memory run key with domain separation. Steam hands
+     * it only to that task's CODE worker, through the reserved {@link ChildEnvironment#INBOX_ACK_SECRET}
      * environment variable; it is never written to prompts, argv, logs, ACK files or the mirror.
      * Workers use it only through {@link #writeWorkerAck} ({@code steam ack}), which persists a
-     * per-message proof instead of the capability.
+     * per-message proof instead of the capability. Only the run's JVM can derive it.
      */
     public String ackSecretFor(String runId, String taskId) throws IOException {
         validateId(taskId, "taskId");
-        return HEX.formatHex(ackCapability(runMac(runId), validateId(runId, "runId"), taskId));
+        LiveRun live = requireLive(validateId(runId, "runId"));
+        String capability = HEX.formatHex(ackCapability(live.mac(), live.runId, taskId));
+        // The key is wiped only after `retired` is set, so a value derived before retirement is genuine.
+        if (live.retired) throw unavailableKey(live.runId);
+        return capability;
     }
 
     private static byte[] ackCapability(Mac mac, String runId, String taskId) {
@@ -998,16 +1373,41 @@ public final class TaskInboxStore {
         }
     }
 
-    private static <T> T lockTask(Path run, String taskId, IoAction<T> action) throws IOException {
-        Path lockPath = run.resolve(taskId + LOCK_SUFFIX);
-        // Case-fold the mutex index for case-insensitive filesystems.
-        int stripe = Math.floorMod(lockPath.toString().toLowerCase(Locale.ROOT).hashCode(),
-                JVM_LOCKS.length);
-        synchronized (JVM_LOCKS[stripe]) {
-            try (var channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, NOFOLLOW_LINKS);
-                 var lock = channel.lock()) {
-                return action.run();
+    /**
+     * Holds the in-JVM task lock (reentrant for the holding thread). Only the run's JVM writes its
+     * journals, so this lock serializes every trusted read and write; a retired run is rejected.
+     * In-process callers wait for the lock; broker requests wait at most {@link #BROKER_LOCK_WAIT_MILLIS}
+     * and then fail as busy before anything is read or written.
+     */
+    private static <T> T lockTask(LiveRun live, String taskId, IoAction<T> action) throws IOException {
+        return lockTask(live, taskId, false, action);
+    }
+
+    private static <T> T lockTask(LiveRun live, String taskId, boolean brokered, IoAction<T> action)
+            throws IOException {
+        ReentrantLock lock = live.locks.get(taskId);
+        if (lock == null) throw unknownTask(live.runId, taskId);
+        if (brokered) {
+            boolean acquired;
+            try {
+                acquired = lock.tryLock(BROKER_LOCK_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Inbox request for " + live.runId + "/" + taskId
+                        + " was interrupted before it started; nothing was changed.");
             }
+            if (!acquired) {
+                throw new IOException("Task inbox " + live.runId + "/" + taskId
+                        + " is busy (for example during integration); nothing was changed. Retry shortly.");
+            }
+        } else {
+            lock.lock();
+        }
+        try {
+            if (live.retired) throw unavailableKey(live.runId);
+            return action.run();
+        } finally {
+            lock.unlock();
         }
     }
 

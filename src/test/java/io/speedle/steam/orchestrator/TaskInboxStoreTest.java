@@ -391,20 +391,121 @@ class TaskInboxStoreTest {
     }
 
     @Test
-    void operatorVerifierIsOwnerOnlyAndNeverStoresTheRawToken() throws Exception {
-        started("run", "task");
-        Path verifier = keyDir.resolve("run.ledger/operator.verifier");
-        assertThat(Files.readString(verifier)).doesNotContain(OP.value()).matches("[0-9a-f]{64}\\n");
-        if (Files.getFileStore(verifier).supportsFileAttributeView("posix")) {
-            assertThat(Files.getPosixFilePermissions(verifier))
-                    .isEqualTo(PosixFilePermissions.fromString("rw-------"));
-        }
-        assertThat(OP.toString()).doesNotContain(OP.value());
-        try (var files = Files.walk(workspace)) {
+    void noSigningKeyOperatorVerifierOrCapabilityIsEverPersisted() throws Exception {
+        var store = started("run", "task");
+        store.append("run", "task", "directive", OP);
+        String cap = store.ackSecretFor("run", "task");
+        // The capability comes from the run's in-memory key, shared by stores of this JVM only.
+        assertThat(new TaskInboxStore(workspace, keyDir).ackSecretFor("run", "task")).isEqualTo(cap);
+        assertThatThrownBy(() -> new TaskInboxStore(workspace, keyDir, true).ackSecretFor("run", "task"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("run may have ended");
+        try (var files = Files.walk(tempDir)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
-                assertThat(Files.readString(file)).doesNotContain(OP.value());
+                assertThat(file.getFileName().toString()).doesNotEndWith(".key").isNotEqualTo("operator.verifier");
+                assertThat(Files.readString(file)).doesNotContain(OP.value(), cap);
             }
         }
+        Path descriptor = keyDir.resolve("run.ledger").resolve(TaskInboxStore.BROKER_DESCRIPTOR);
+        assertThat(descriptor).content().matches("[1-9][0-9]{0,4}\\n");
+        if (Files.getFileStore(keyDir).supportsFileAttributeView("posix")) {
+            assertThat(Files.getPosixFilePermissions(keyDir)).isEqualTo(PosixFilePermissions.fromString("rwx------"));
+        }
+        assertThat(OP.toString()).doesNotContain(OP.value());
+    }
+
+    @Test
+    void trustedStateRefusesMissingTruncatedOrRolledBackJournalsAndRecoversOnlyTheExactContent() throws Exception {
+        var store = started("run", "task");
+        var first = store.append("run", "task", "first", OP);
+        var second = store.append("run", "task", "second", OP);
+        Path journal = keyDir.resolve("run.ledger/task.directives");
+        String trusted = Files.readString(journal);
+        String signedPrefix = trusted.lines().findFirst().orElseThrow() + "\n";
+
+        for (String tampered : java.util.Arrays.asList(signedPrefix, "", null)) {
+            if (tampered == null) Files.delete(journal);
+            else Files.writeString(journal, tampered);
+            for (var read : List.<org.assertj.core.api.ThrowableAssert.ThrowingCallable>of(
+                    () -> store.status("run", "task"),
+                    () -> store.statuses("run"),
+                    () -> store.withTaskLock("run", "task", task -> task.status()),
+                    () -> store.rematerializeMirror("run", "task"),
+                    () -> store.append("run", "task", "must not land", OP),
+                    () -> store.withdraw("run", "task", 2, OP))) {
+                assertThatThrownBy(read).isInstanceOf(IOException.class)
+                        .hasMessageContaining("Invalid directive ledger");
+            }
+        }
+        Files.writeString(journal, trusted);
+        assertThat(store.status("run", "task").pending()).containsExactly(first, second);
+        assertThat(store.append("run", "task", "third", OP).sequence()).isEqualTo(3);
+        // Rolling back to the earlier, validly signed content is refused as well.
+        Files.writeString(journal, trusted);
+        assertThatThrownBy(() -> store.status("run", "task")).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void replacedLedgerDirectoryAndUnregisteredTasksAreNeverTrusted() throws Exception {
+        var store = started("run", "task");
+        var sent = store.append("run", "task", "directive", OP);
+        Path ledger = keyDir.resolve("run.ledger");
+        Files.writeString(ledger.resolve("extra.directives"), "");
+        assertThat(store.statuses("run")).extracting(TaskInboxStore.InboxStatus::taskId).containsExactly("task");
+        assertThatThrownBy(() -> store.status("run", "extra"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unknown inbox task");
+        Files.delete(ledger.resolve("extra.directives"));
+
+        if (Files.readAttributes(ledger, java.nio.file.attribute.BasicFileAttributes.class).fileKey() != null) {
+            Path moved = keyDir.resolve("moved.ledger");
+            Files.move(ledger, moved);
+            Files.createDirectory(ledger);
+            Files.copy(moved.resolve("task.directives"), ledger.resolve("task.directives"));
+            assertThatThrownBy(() -> store.status("run", "task"))
+                    .isInstanceOf(IOException.class).hasMessageContaining("was replaced");
+            Files.delete(ledger.resolve("task.directives"));
+            Files.delete(ledger);
+            Files.move(moved, ledger);
+        }
+        assertThat(store.status("run", "task").pending()).containsExactly(sent);
+    }
+
+    @Test
+    void externalStoreProxiesThroughTheBrokerAndInspectsWithoutProof() throws Exception {
+        var store = started("run", "task");
+        var external = new TaskInboxStore(workspace, keyDir, true);
+        var sent = external.append("run", "task", "via broker", OP);
+        assertThat(sent.sequence()).isEqualTo(1);
+        assertThat(store.status("run", "task").pending()).containsExactly(sent);
+        assertThat(external.status("run", "task").pending()).containsExactly(sent);
+        assertThat(external.statuses("run")).singleElement()
+                .satisfies(status -> assertThat(status.messages()).containsExactly(sent));
+        assertThatThrownBy(() -> external.append("run", "task", "no proof", null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Operator proof required");
+        Throwable wrong = org.assertj.core.api.Assertions.catchThrowable(
+                () -> external.append("run", "task", "wrong proof", OTHER));
+        assertThat(wrong).isNotNull();
+        assertThat(String.valueOf(wrong.getMessage())).doesNotContain(OP.value(), OTHER.value());
+        assertThat(store.status("run", "task").messages()).containsExactly(sent);
+
+        Path mirror = store.inboxPath("run", "task");
+        Files.delete(mirror);
+        Files.createDirectory(mirror);
+        assertThatThrownBy(() -> external.withdraw("run", "task", 1, OP))
+                .isInstanceOfSatisfying(TaskInboxStore.MirrorStaleException.class,
+                        e -> assertThat(e.sequence()).isEqualTo(1));
+        Files.delete(mirror);
+        external.rematerializeMirror("run", "task");
+        assertThat(mirror).content().contains("via broker", "withdraw 1 ");
+        assertThat(external.withdraw("run", "task", 1, OP).alreadyWithdrawn()).isTrue();
+        assertThat(store.status("run", "task").withdrawn()).containsExactly(1);
+        assertThat(external.status("run", "task").withdrawn()).containsExactly(1);
+
+        store.finishRun("run");
+        assertThat(keyDir).isEmptyDirectory();
+        assertThat(mirror).content().contains("via broker");
+        assertThatThrownBy(() -> external.status("run", "task"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("run may have ended");
+        assertThatThrownBy(() -> external.ackSecretFor("run", "task")).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -576,22 +677,119 @@ class TaskInboxStoreTest {
     }
 
     @Test
-    void rejectsRunReuseAndRetiresOwnerOnlyKey() throws Exception {
+    void externalTokenlessStatusReportsVerifiedAcksAndRepairsMissingOrStaleMirrors() throws Exception {
         var store = started("run", "task");
-        Path key = keyDir.resolve("run.key");
-        assertThat(Files.size(key)).isEqualTo(32);
-        if (Files.getFileStore(key).supportsFileAttributeView("posix")) {
-            assertThat(Files.getPosixFilePermissions(key))
-                    .isEqualTo(PosixFilePermissions.fromString("rw-------"));
+        var first = store.append("run", "task", "acknowledge me", OP);
+        var second = store.append("run", "task", "keep me", OP);
+        Path mirror = store.inboxPath("run", "task");
+        TaskInboxStore.writeWorkerAck(mirror, 1, "done", store.ackSecretFor("run", "task"), AT);
+        var external = new TaskInboxStore(workspace, keyDir, true);
+
+        // A tokenless outside read gets the coordinator-verified view, including the ACK.
+        var status = external.status("run", "task");
+        assertThat(status.messages()).containsExactly(first, second);
+        assertThat(status.acks()).containsOnlyKeys(1);
+        assertThat(status.acks().get(1)).isEqualTo(new TaskInboxStore.InboxAck(1, AT.toString(), "done"));
+        assertThat(status.pending()).containsExactly(second);
+        assertThat(status.inboxPath()).isEqualTo(mirror);
+        assertThat(external.statuses("run")).singleElement().isEqualTo(status);
+
+        // A worker-edited (stale) mirror never changes the verified view and is repaired without a token.
+        String trusted = Files.readString(mirror);
+        Files.writeString(mirror, "");
+        assertThat(external.status("run", "task")).isEqualTo(status);
+        external.rematerializeMirror("run", "task");
+        assertThat(mirror).content().isEqualTo(trusted);
+
+        // A missing mirror is likewise rebuilt from the journal; repair never signs a new record.
+        Path journal = keyDir.resolve("run.ledger/task.directives");
+        String recorded = Files.readString(journal);
+        Files.delete(mirror);
+        assertThat(external.status("run", "task")).isEqualTo(status);
+        external.rematerializeMirror("run", "task");
+        assertThat(mirror).content().isEqualTo(trusted);
+        assertThat(journal).content().isEqualTo(recorded);
+        assertThat(store.status("run", "task")).isEqualTo(status);
+
+        // Public status and repair also work for a run started without any operator.
+        var unsigned = new TaskInboxStore(workspace, keyDir);
+        unsigned.startRun("no-operator", List.of("task"));
+        assertThat(external.status("no-operator", "task").messages()).isEmpty();
+        assertThatThrownBy(() -> external.append("no-operator", "task", "x", OP))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not enabled");
+        assertThat(external.status("no-operator", "task").messages()).isEmpty();
+    }
+
+    @Test
+    void outsideReadsFailHonestlyWithoutALiveBrokerAndAnswerBusyUnderALongLock() throws Exception {
+        var store = started("run", "task");
+        var sent = store.append("run", "task", "directive", OP);
+        var external = new TaskInboxStore(workspace, keyDir, true);
+
+        // Broker requests never wait indefinitely behind a long in-process lock holder.
+        store.withTaskLock("run", "task", () -> {
+            assertThatThrownBy(() -> external.status("run", "task"))
+                    .isInstanceOf(IOException.class).hasMessageContaining("busy");
+            // The busy rejection of a mutation is signed by the broker, so it reliably recorded nothing.
+            assertThatThrownBy(() -> external.append("run", "task", "late", OP))
+                    .isInstanceOf(IOException.class).hasMessageContaining("busy")
+                    .hasMessageNotContaining("may have been recorded");
+            return null;
+        });
+        assertThat(store.status("run", "task").messages()).containsExactly(sent);
+
+        Path descriptor = keyDir.resolve("run.ledger").resolve(TaskInboxStore.BROKER_DESCRIPTOR);
+        String published = Files.readString(descriptor);
+        Files.delete(descriptor);
+        for (var read : List.<org.assertj.core.api.ThrowableAssert.ThrowingCallable>of(
+                () -> external.status("run", "task"),
+                () -> external.statuses("run"),
+                () -> external.rematerializeMirror("run", "task"))) {
+            assertThatThrownBy(read).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("has no live broker");
         }
+        int unused;
+        try (var socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            unused = socket.getLocalPort();
+        }
+        Files.writeString(descriptor, unused + "\n");
+        assertThatThrownBy(() -> external.status("run", "task"))
+                .isInstanceOf(IOException.class).hasMessageContaining("not being served");
+        Files.writeString(descriptor, published);
+        assertThat(external.status("run", "task").pending()).containsExactly(sent);
+    }
+
+    @Test
+    void requiredBrokerNeedsAnOperatorAndOptionalBrokerKeepsInProcessUse() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        assertThatThrownBy(() -> store.startRun("required", List.of("task"), null, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(workspace.resolve(".steam/runs/required")).doesNotExist();
+        store.startRun("required", List.of("task"), OP, true);
+        assertThat(keyDir.resolve("required.ledger").resolve(TaskInboxStore.BROKER_DESCRIPTOR)).isRegularFile();
+        assertThat(new TaskInboxStore(workspace, keyDir, true).status("required", "task").messages()).isEmpty();
+        store.finishRun("required");
+
+        store.startRun("optional", List.of("task"), OP, false);
+        assertThat(keyDir.resolve("optional.ledger").resolve(TaskInboxStore.BROKER_DESCRIPTOR)).isRegularFile();
+        assertThat(store.append("optional", "task", "local", OP).sequence()).isEqualTo(1);
+        store.finishRun("optional");
+        assertThat(keyDir).isEmptyDirectory();
+    }
+
+    @Test
+    void rejectsRunReuseAndRetiresInMemoryRunState() throws Exception {
+        var store = started("run", "task");
+        assertThat(keyDir.resolve("run.key")).doesNotExist();
         var first = store.append("run", "task", "original", OP);
         assertThatThrownBy(() -> store.startRun("run", List.of("other"), OP))
                 .isInstanceOf(FileAlreadyExistsException.class);
         assertThat(store.statuses("run")).singleElement().satisfies(
                 status -> assertThat(status.messages()).containsExactly(first));
         store.finishRun("run");
-        assertThat(key).doesNotExist();
         assertThat(keyDir.resolve("run.ledger")).doesNotExist();
+        assertThatThrownBy(() -> store.ackSecretFor("run", "task"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("run may have ended");
         assertThatThrownBy(() -> store.startRun("run", List.of("task"), OP))
                 .isInstanceOf(FileAlreadyExistsException.class);
         assertThatThrownBy(() -> store.status("run", "task"))

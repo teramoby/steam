@@ -256,7 +256,9 @@ source <(steam completion)
 
 `steam tell`、`steam inbox --withdraw <taskId> <seq>` 以及 REPL 的 `/tell`、`/withdraw` 会签名写入任务收件箱，必须提供操作员凭据；`steam inbox` 与 `/inbox` 只读查看，无需凭据。
 
-1. 默认情况下（`steam "<目标>"`、不带 `--operator-token-stdin` 的 `steam run`，以及所有 REPL 运行），Steam 为每次运行生成仅存在于本进程内存中的凭据：只有启动该运行的 REPL 会话能用 `/tell`、`/withdraw` 签名，其他终端和其他 REPL 都无法签名。
+在另一终端运行 `steam inbox` 时，命令经本机回环代理向正在运行的进程查询，无需令牌。运行中的 Coordinator 自行计算 ACK 状态，可能刷新收件箱镜像，再返回状态；这条路径没有任何签名权限。代理不可用时，无法从其他终端以受支持的方式查看状态，`.steam/runs/` 下的收件箱文件仅供参考。
+
+1. 默认情况下（`steam "<目标>"`、不带 `--operator-token-stdin` 的 `steam run`，以及所有 REPL 运行），Steam 为每次运行生成仅存在于本进程内存中的凭据：只有启动该运行的 REPL 会话能凭其进程内持有的注册用 `/tell`、`/withdraw` 签名，其他终端和其他 REPL 都无法签名。
 2. 若需要让其他终端签名，请在启动运行时显式经 stdin 传入令牌。令牌为 32 到 1024 个可见 ASCII 字符，建议用安全随机源生成后直接存入你信任的密钥存储，再通过管道读取（不要写进仓库、聊天、命令行参数、环境变量或日志）：
 
    ```sh
@@ -264,7 +266,7 @@ source <(steam completion)
    your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<目标>"
    ```
 
-   `your-secret-tool` 代表你自己的密钥存储命令。Steam 只读取 stdin 的第一行（有长度上限），读完即关闭 stdin，然后才加载团队并启动 Coordinator / Worker 进程。令牌过短、过长或含非法字符时，Steam 以用法错误退出，不会开始编排，错误信息也不包含令牌。Steam 只在仅属主可读的账本目录中保存该令牌的每次运行校验值，并在运行结束时删除。
+   `your-secret-tool` 代表你自己的密钥存储命令。Steam 只读取 stdin 的第一行（有长度上限），读完即关闭 stdin，然后才加载团队并启动 Coordinator / Worker 进程。令牌过短、过长或含非法字符时，Steam 以用法错误退出，不会开始编排，错误信息也不包含令牌。运行只在 Coordinator 进程内存中保存操作员身份，Steam 不会为它写入令牌、校验值或密钥文件。使用 `--operator-token-stdin` 时，若运行无法绑定回环代理，会在任何 Worker 执行前失败。默认的进程内 REPL 在无法绑定回环接口时仍可运行；此时只有该 REPL 会话能为运行签名，其他终端无法查看其状态。
 3. 在另一终端签名时，同样经 stdin 传入同一个令牌（Steam 不接受命令行参数形式的令牌）：
 
    ```sh
@@ -272,13 +274,17 @@ source <(steam completion)
    your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
    ```
 
-   令牌缺失或不匹配时 Steam 拒绝签名。
-4. Worker 无法 ACK 的指令，可在任务仍在运行时撤回（见上例）。撤回会写入一条签名记录，可重复执行，不会复用序号；已 ACK 的指令不能撤回。重复撤回不会再次签名，但会重建此前写入失败的收件箱镜像；记录已写入账本而镜像写入失败时，错误信息会给出已持久化的序号，请勿重发。`steam inbox` 会显示 `WITHDRAWN`、撤回数量与 `closed` 状态。
-5. 任务合入前，Steam 在任务锁内确认没有待处理指令，并先持久化关闭该任务收件箱，再执行合并；关闭失败时不合并，并保留分支与 Worktree。关闭后的追加和撤回都会被拒绝。
+   命令通过仅监听本机回环接口、只在运行期间存在的代理连接正在运行的 Coordinator。它针对本次请求的挑战计算证明，只发送该证明，令牌本身不会被传输。令牌缺失或不匹配时 Steam 拒绝签名；运行结束后的签名请求同样会被拒绝。
+
+   如果命令已发出请求后连接中断，运行可能已经记录了该请求。请勿盲目重试：先用 `steam inbox` 查看，只有在指令或撤回记录确实不存在时才重新发送。
+4. Worker 无法 ACK 的指令，可在任务仍在运行时撤回（见上例）。撤回会写入一条签名记录，可重复执行，不会复用序号；已 ACK 的指令不能撤回。重复撤回不会再次签名，但会重建此前写入失败的收件箱镜像；记录已写入任务日志而镜像写入失败时，错误信息会给出已持久化的序号，请勿重发。`steam inbox` 会显示 `WITHDRAWN`、撤回数量与 `closed` 状态。
+5. 已签名的任务日志只归正在运行的 Steam 进程所有，该进程内的逐任务锁串行化日志读写与合入。任务合入前，Steam 在该锁内确认没有待处理指令，并确认已签名的任务日志仍与运行固定在内存中的摘要一致，再持久化关闭该任务收件箱，然后执行合并；日志记录缺失或被改动、或关闭失败时不合并，并保留分支与 Worktree。关闭后的追加和撤回都会被拒绝。
+
+**保护范围：** 运行的签名与 ACK 根密钥以及操作员身份只存在于 Coordinator 进程内存中。因为不存在密钥文件，即使是同一用户运行的进程也无法通过读取文件获得它们。这不能防御能够跟踪或检查 Coordinator 进程内存的进程；如果主机允许同一用户跟踪其他进程，请用真正的操作系统隔离运行 Worker，例如独立用户、容器或虚拟机。运行结束时，Steam 会撤销代理与内存中的状态，此后任何人都无法再为该运行签名或查询其状态。`.steam/runs/` 下留下的收件箱文件仅供参考，Steam 不会离线校验它们，也不会据此恢复运行。
 
 **迁移说明：** `STEAM_INBOX_OPERATOR_TOKEN` 环境变量不再授予任何权限。在 Linux 等平台上，同一用户运行的 Worker 可能读取父进程的初始环境，仅清理子进程环境并不足以保护它。Steam 启动运行时不再读取它，`steam tell`、`steam inbox --withdraw` 与 REPL 也不会用它签名。请从 Shell 启动文件和环境中移除该变量，改用上面的 `steam run --operator-token-stdin` 与 `--operator-token-stdin` 管道方式。Steam 仍会把该变量名视为保留名，从所有子进程中移除，并拒绝 Profile 或透传规则设置它。
 
-经 stdin 读取的令牌只保存在 Steam 进程内存中，不会进入任何子进程的环境、argv 或提示词。保留变量名 `STEAM_INBOX_OPERATOR_TOKEN` 与 Worker 的 ACK 凭据（`STEAM_INBOX_ACK_SECRET`，只通过所属任务 CODE Worker 的环境变量传递，提示词中只出现变量名）对任何子进程都会无条件移除，Profile 的 `env`、`passEnv` 与 `STEAM_PASS_ENV` 都不能设置或保留它们。Worker 通过隐藏的辅助命令 `steam ack --inbox <收件箱路径> <序号> <摘要>` 记录 ACK：该命令只从环境变量读取所属任务的 ACK 凭据，并写入绑定运行、任务、序号、指令令牌、时间戳与摘要的逐条 HMAC 证明，凭据本身不会写入 ACK 文件；手写、复制原始凭据或使用其他任务凭据的 ACK 行一律无效。详见 [architecture](docs/architecture.md#mid-run-task-inbox)。
+Worker 的 ACK 凭据（`STEAM_INBOX_ACK_SECRET`）只通过所属任务 CODE Worker 的环境变量传递，提示词中只出现变量名。Worker 通过隐藏的辅助命令 `steam ack --inbox <收件箱路径> <序号> <摘要>` 记录 ACK：该命令只从环境变量读取所属任务的 ACK 凭据，在 ACK 文件自身的文件锁内写入绑定运行、任务、序号、指令令牌、时间戳与摘要的逐条 HMAC 证明，凭据本身不会写入 ACK 文件；手写、复制原始凭据或使用其他任务凭据的 ACK 行一律无效。详见 [architecture](docs/architecture.md#mid-run-task-inbox)。
 
 ## 串行合并队列
 

@@ -574,7 +574,15 @@ public final class OrchestratorEngine {
             return new RunOutcome("ANSWER", plannerId, reply == null ? "" : reply, List.of(), true);
         }
 
-        String runId = startTaskInbox(taskPlan.tasks(), explicitOperator);
+        String runId;
+        try {
+            runId = startTaskInbox(taskPlan.tasks(), explicitOperator);
+        } catch (RequiredInboxUnavailableException e) {
+            // An explicit cross-terminal operator expects signed directives to reach this run; never
+            // start CODE tasks with a silently disabled inbox that would drop those promises.
+            ui.warn("inbox", e.getMessage());
+            return new RunOutcome("INBOX_FAILED", plannerId, e.getMessage(), List.of(), false);
+        }
         try {
             if (runId != null && listener != null) {
                 TaskInboxStore.OperatorCredential operator = runOperators.get(runId);
@@ -615,23 +623,45 @@ public final class OrchestratorEngine {
      */
     private String startTaskInbox(List<TaskNode> tasks, TaskInboxStore.OperatorCredential explicitOperator) {
         List<String> taskIds = tasks.stream().map(TaskNode::id).toList();
-        TaskInboxStore.OperatorCredential operator = explicitOperator != null
+        // An explicit operator signs directives from another terminal, so the loopback broker is
+        // mandatory; generated in-process credentials keep in-process support if the bind fails.
+        boolean brokerRequired = explicitOperator != null;
+        TaskInboxStore.OperatorCredential operator = brokerRequired
                 ? explicitOperator : TaskInboxStore.OperatorCredential.generate();
         for (int attempt = 0; attempt < 8; attempt++) {
             String runId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
             try {
-                inbox.startRun(runId, taskIds, operator);
+                inbox.startRun(runId, taskIds, operator, brokerRequired);
                 runOperators.put(runId, operator);
                 return runId;
             } catch (FileAlreadyExistsException e) {
                 // Never reuse a previous run's inbox.
             } catch (IOException e) {
+                if (brokerRequired) {
+                    // Bounded, fixed message: never echo store details that could carry key material.
+                    throw new RequiredInboxUnavailableException(
+                            "Signed task inbox could not be started for the explicit operator ("
+                                    + e.getClass().getSimpleName()
+                                    + "); stopped before running any CODE task");
+                }
                 ui.warn("inbox", "Mid-run task inbox disabled for this run: " + e.getMessage());
                 return null;
             }
         }
+        if (brokerRequired) {
+            throw new RequiredInboxUnavailableException(
+                    "Signed task inbox could not allocate a fresh run ID for the explicit operator;"
+                            + " stopped before running any CODE task");
+        }
         ui.warn("inbox", "Mid-run task inbox disabled for this run: could not allocate a fresh inbox run ID");
         return null;
+    }
+
+    /** Explicit-operator inbox startup failed; the run must stop before any CODE task. */
+    private static final class RequiredInboxUnavailableException extends RuntimeException {
+        RequiredInboxUnavailableException(String message) {
+            super(message, null, false, false);
+        }
     }
 
     private RunOutcome runTaskPlan(TaskPlan taskPlan, String plannerId, String runId,

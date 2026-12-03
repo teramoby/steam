@@ -212,6 +212,13 @@ class TaskInboxCommandTest {
         stdin = "x".repeat(5000);
         assertThat(execute(2, "tell", STDIN, "task-1", "Nope")).contains("too long");
         assertThat(store.status("run-1", "task-1").messages()).hasSize(1);
+        // Neither the token nor any key or verifier derived from it is stored in the workspace or config home.
+        try (var files = Files.walk(tempDir)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                assertThat(file.getFileName().toString()).doesNotEndWith(".key").isNotEqualTo("operator.verifier");
+                assertThat(file).content().doesNotContain(TOKEN);
+            }
+        }
     }
 
     @Test

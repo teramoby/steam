@@ -1,0 +1,133 @@
+package io.speedle.steam.repl;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.speedle.steam.agent.PromptRulesLoader;
+import io.speedle.steam.model.TeamConfig;
+import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.util.ConsoleUi;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Set;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class SteamReplRulesTest {
+    @TempDir
+    Path tmp;
+
+    private PrintStream originalOut;
+    private final StringBuilder shown = new StringBuilder();
+
+    @BeforeEach
+    void setUp() {
+        originalOut = System.out;
+        System.setOut(new PrintStream(new OutputStream() {
+            @Override
+            public void write(int b) {
+                write(new byte[] {(byte) b}, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] bytes, int off, int len) {
+                synchronized (shown) {
+                    shown.append(new String(bytes, off, len, StandardCharsets.UTF_8));
+                }
+            }
+        }, true, StandardCharsets.UTF_8));
+    }
+
+    @AfterEach
+    void tearDown() {
+        System.setOut(originalOut);
+    }
+
+    @Test
+    void rulesCommandReportsEmptyConfiguration() {
+        Path configHome = tmp.resolve("config");
+        PromptRulesLoader loader = new PromptRulesLoader(configHome);
+        String out = drive(repl(loader), "/rules\n");
+
+        assertThat(out)
+                .contains("No rules files configured.")
+                .contains("global:")
+                .contains("project:")
+                .contains(tmp.resolve(".steam/rules.md").toAbsolutePath().normalize().toString());
+    }
+
+    @Test
+    void rulesCommandShowsAssembledSources() throws Exception {
+        Path configHome = tmp.resolve("config");
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "global-rule", StandardCharsets.UTF_8);
+        Files.createDirectories(tmp.resolve(".steam"));
+        Files.writeString(tmp.resolve(".steam/rules.md"), "project-rule", StandardCharsets.UTF_8);
+
+        String out = drive(repl(new PromptRulesLoader(configHome)), "/rules\n");
+
+        assertThat(out)
+                .contains("Active rule sources")
+                .contains("global")
+                .contains("project")
+                .contains("global-rule")
+                .contains("project-rule")
+                .contains("Effective assembled rules:");
+    }
+
+    @Test
+    void helpListsRulesCommand() {
+        String out = drive(repl(new PromptRulesLoader(tmp.resolve("config"))), "/help\n");
+        assertThat(out).contains("/rules");
+    }
+
+    @Test
+    void rulesCommandSanitizesTerminalControls() throws Exception {
+        Path configHome = tmp.resolve("config");
+        Files.createDirectories(tmp.resolve(".steam"));
+        Files.writeString(tmp.resolve(".steam/rules.md"), "x\u001b[2Jy", StandardCharsets.UTF_8);
+
+        String out = drive(repl(new PromptRulesLoader(configHome)), "/rules\n");
+
+        assertThat(out).contains("x\\u{1B}[2Jy").doesNotContain("\u001b[2J");
+    }
+
+    private SteamRepl repl(PromptRulesLoader loader) {
+        ConsoleUi ui = new ConsoleUi(new PrintStream(new ByteArrayOutputStream()), false, false, false);
+        return new SteamRepl(
+                tmp,
+                null,
+                null,
+                null,
+                ui,
+                Set.of(),
+                null,
+                true,
+                Duration.ofSeconds(5),
+                TeamConfig.autoDefaults(),
+                null,
+                (goal, history, opts) -> new OrchestratorEngine.RunOutcome(
+                        "EXECUTE", "claude", "finished", java.util.List.of(), true),
+                loader
+        );
+    }
+
+    private String drive(SteamRepl repl, String input) {
+        synchronized (shown) {
+            shown.setLength(0);
+        }
+        repl.runLines(new BufferedReader(new StringReader(input)), new ArrayList<>());
+        synchronized (shown) {
+            return shown.toString();
+        }
+    }
+}

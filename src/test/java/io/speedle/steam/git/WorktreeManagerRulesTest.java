@@ -1,0 +1,148 @@
+package io.speedle.steam.git;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.speedle.steam.agent.PromptRulesLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class WorktreeManagerRulesTest {
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void showFileAtRefBoundsGiantBlob() throws Exception {
+        Path repo = tempDir.resolve("repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path rules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(rules.getParent());
+        // Slightly over the byte cap so truncation is observable without a multi-minute write.
+        int overCap = PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4 + 64;
+        StringBuilder giant = new StringBuilder(overCap);
+        giant.append("HEAD");
+        while (giant.length() < overCap) {
+            giant.append('A');
+        }
+        Files.writeString(rules, giant.toString(), StandardCharsets.UTF_8);
+        git(repo, "add", ".steam/rules.md");
+        git(repo, "commit", "-m", "giant rules");
+
+        WorktreeManager mgr = new WorktreeManager();
+        Optional<String> body = mgr.showFileAtRef(repo, "HEAD", ".steam/rules.md");
+        assertThat(body).isPresent();
+        assertThat(body.get().length())
+                .isLessThanOrEqualTo(PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4);
+        assertThat(body.get()).startsWith("HEAD");
+        assertThat(body.get()).doesNotContain("never-reached-tail");
+    }
+
+    @Test
+    void isPathDirtyRelativeToDetectsDirtyFileUnderQuotedPath() throws Exception {
+        Path repo = tempDir.resolve("repo-quoted");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path nested = Files.createDirectories(repo.resolve("docs with space/子目录"));
+        Path rules = nested.resolve("rules.md");
+        Files.writeString(rules, "trusted", StandardCharsets.UTF_8);
+        git(repo, "add", "docs with space/子目录/rules.md");
+        git(repo, "commit", "-m", "add unicode spaced path");
+
+        Files.writeString(rules, "dirty", StandardCharsets.UTF_8);
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.isPathDirtyRelativeTo(repo, null, "docs with space/子目录/rules.md")).isTrue();
+    }
+
+    @Test
+    void isPathDirtyRelativeToDetectsGitignoredUntrackedFile() throws Exception {
+        Path repo = tempDir.resolve("repo-ignored");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Files.writeString(repo.resolve(".gitignore"), ".steam/rules.md\n", StandardCharsets.UTF_8);
+        git(repo, "add", ".gitignore");
+        git(repo, "commit", "-m", "ignore rules");
+
+        Path rules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(rules.getParent());
+        Files.writeString(rules, "ignored-but-present", StandardCharsets.UTF_8);
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.isPathDirtyRelativeTo(repo, null, ".steam/rules.md")).isTrue();
+        assertThat(mgr.hasUncommittedChanges(repo)).isFalse();
+    }
+
+    @Test
+    void hasUncommittedChangesMatchesWorkspaceDiffFallbackGate() throws Exception {
+        Path repo = tempDir.resolve("repo-clean");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.hasUncommittedChanges(repo)).isFalse();
+        // initRepo creates a single root commit — no HEAD^ yet.
+        assertThat(mgr.hasParentCommit(repo)).isFalse();
+
+        Files.writeString(repo.resolve("second.txt"), "y\n", StandardCharsets.UTF_8);
+        git(repo, "add", "second.txt");
+        git(repo, "commit", "-m", "second");
+        assertThat(mgr.hasParentCommit(repo)).isTrue();
+        assertThat(mgr.hasUncommittedChanges(repo)).isFalse();
+
+        Files.writeString(repo.resolve("dirty.txt"), "x\n", StandardCharsets.UTF_8);
+        assertThat(mgr.hasUncommittedChanges(repo)).isFalse(); // untracked only
+        git(repo, "add", "dirty.txt");
+        assertThat(mgr.hasUncommittedChanges(repo)).isTrue();
+    }
+
+    private static void initRepo(Path repo) throws Exception {
+        git(repo, "init", "-b", "main");
+        git(repo, "config", "user.email", "steam@localhost");
+        git(repo, "config", "user.name", "steam");
+        git(repo, "config", "commit.gpgsign", "false");
+        git(repo, "config", "core.autocrlf", "false");
+        Path noHooks = repo.resolve("no-hooks");
+        Files.createDirectories(noHooks);
+        git(repo, "config", "core.hooksPath", noHooks.toAbsolutePath().toString());
+        Files.writeString(repo.resolve("README.md"), "init\n");
+        git(repo, "add", "README.md");
+        git(repo, "commit", "-m", "init");
+    }
+
+    private static String git(Path cwd, String... args) throws Exception {
+        List<String> command = new ArrayList<>();
+        command.add("git");
+        command.addAll(List.of(args));
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(cwd.toFile());
+        pb.environment().put("GIT_CONFIG_GLOBAL", "/dev/null");
+        pb.environment().put("GIT_CONFIG_SYSTEM", "/dev/null");
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        Process process = pb.start();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<String> outF = pool.submit(() -> new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            Future<String> errF = pool.submit(() -> new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+            if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                throw new IllegalStateException("git timed out: " + command);
+            }
+            String out = outF.get(5, TimeUnit.SECONDS);
+            String err = errF.get(5, TimeUnit.SECONDS);
+            if (process.exitValue() != 0) {
+                throw new IllegalStateException("git " + List.of(args) + " failed (" + process.exitValue() + "): " + err + out);
+            }
+            return out;
+        }
+    }
+}

@@ -4,7 +4,9 @@ import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.DeepSeekClient;
 import io.speedle.steam.agent.IntakeAgent;
+import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.agent.TeamConfigStore;
+import io.speedle.steam.agent.TerminalText;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
@@ -48,7 +50,7 @@ import org.jline.terminal.TerminalBuilder;
 public final class SteamRepl {
     private static final List<String> SLASH_COMMANDS = List.of(
             "/help", "/agents", "/team", "/coordinator", "/workers",
-            "/cooldowns", "/clear-cooldowns",
+            "/rules", "/cooldowns", "/clear-cooldowns",
             "/prefer", "/ask", "/plan", "/direct", "/run", "/race", "/review", "/clear", "/quit"
     );
 
@@ -70,6 +72,7 @@ public final class SteamRepl {
     private LineSource lines;
     private final Path workspace;
     private final TeamConfigStore teamStore = new TeamConfigStore();
+    private final PromptRulesLoader rulesLoader;
     private final AgentRegistry registry;
     private final CooldownStore cooldownStore;
     private final OrchestratorEngine engine;
@@ -149,6 +152,26 @@ public final class SteamRepl {
             IntakeAgent intake,
             RunStep runStep
     ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
+                new PromptRulesLoader());
+    }
+
+    SteamRepl(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            OrchestratorEngine engine,
+            ConsoleUi ui,
+            Set<String> allowedAgents,
+            String initialPreferredAgent,
+            boolean crossReviewEnabled,
+            Duration timeout,
+            TeamConfig team,
+            IntakeAgent intake,
+            RunStep runStep,
+            PromptRulesLoader rulesLoader
+    ) {
         this.intake = intake;
         this.runStep = runStep;
         this.workspace = workspace;
@@ -160,6 +183,7 @@ public final class SteamRepl {
         this.preferredAgent = initialPreferredAgent;
         this.crossReviewEnabled = crossReviewEnabled;
         this.timeout = timeout;
+        this.rulesLoader = rulesLoader == null ? new PromptRulesLoader() : rulesLoader;
         TeamConfig effective = team == null ? TeamConfig.autoDefaults() : team;
         this.coordinatorAgent = effective.isAutoCoordinator() ? null : effective.coordinator();
         this.backupCoordinators = new ArrayList<>(effective.backupCoordinators());
@@ -292,6 +316,10 @@ public final class SteamRepl {
         }
         if (input.equalsIgnoreCase("/team")) {
             printTeam();
+            return true;
+        }
+        if (input.equalsIgnoreCase("/rules")) {
+            printRules();
             return true;
         }
         if (input.equals("/coordinator") || input.startsWith("/coordinator ")) {
@@ -610,6 +638,37 @@ public final class SteamRepl {
         }
     }
 
+    private void printRules() {
+        PromptRulesLoader.LoadedRules loaded = rulesLoader.load(workspace);
+        if (loaded.sources().isEmpty()) {
+            System.out.println("No rules files configured.");
+            System.out.println("Looked for:");
+            System.out.println("  global:  "
+                    + TerminalText.sanitize(rulesLoader.globalFile().toAbsolutePath().normalize().toString()));
+            System.out.println("  project: "
+                    + TerminalText.sanitize(rulesLoader.projectFile(workspace).toString()));
+            return;
+        }
+        System.out.println("Active rule sources (global first, then project):");
+        for (PromptRulesLoader.RuleSource source : loaded.sources()) {
+            System.out.printf("  - %-7s %s (%d chars%s)%n",
+                    source.scope(),
+                    TerminalText.sanitize(source.path() == null ? "" : source.path().toString()),
+                    source.charCount(),
+                    source.truncated() ? ", truncated" : "");
+        }
+        if (loaded.truncated()) {
+            System.out.println("Note: assembled rules were truncated to fit the character bound.");
+        }
+        System.out.println();
+        if (!loaded.hasInjectableText()) {
+            System.out.println("Rules sources were found but none fit within the character bound.");
+            return;
+        }
+        System.out.println("Effective assembled rules:");
+        System.out.println(TerminalText.sanitize(loaded.combinedText()));
+    }
+
     private String coordinatorLabel() {
         if (coordinatorAgent == null || coordinatorAgent.isBlank()) {
             return "auto";
@@ -722,6 +781,7 @@ public final class SteamRepl {
                   /team                查看 Coordinator、故障转移链与 Workers 池（健康状态与特长分）
                   /coordinator <id|auto>  指定并保存 Coordinator（规划/探查/审查）到 .steam/team.json。auto 按 PLAN 特长选择
                   /workers <id1,id2|auto> 指定并保存 Worker 池到 .steam/team.json。auto 表示所有健康 CLI
+                  /rules               查看生效的全局 / 项目共享规则（~/.config/steam/rules.md 与 .steam/rules.md）
                   /prefer <id|auto>    优先指定主用 CLI（如 /prefer kiro 或 /prefer auto）
                   /cooldowns           查看处于 429/配额熔断冷却中的 CLI
                   /clear-cooldowns     一键解除所有熔断冷却记录

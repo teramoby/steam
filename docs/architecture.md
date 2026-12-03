@@ -14,15 +14,17 @@ Steam's Maven coordinates (`io.speedle:steam-cli`), Java packages (`io.speedle.s
 
 Team configuration precedence: CLI flags, then `<repo>/.steam/team.json`, then `$XDG_CONFIG_HOME/steam/team.json` (default `~/.config/steam/team.json`), then `auto`. Options such as `model` and `effort` are kept per agent and per role (`coordinatorOptions`, `workerOptions`).
 
+Shared engineering rules are optional Markdown files loaded by `PromptRulesLoader`: `$XDG_CONFIG_HOME/steam/rules.md` (default `~/.config/steam/rules.md`) then `<repo>/.steam/rules.md`. Config-home resolution prefers the optional JVM property `steam.config.home` (tests / advanced override), then `XDG_CONFIG_HOME`, then `~/.config`. Global rules are assembled first and project rules follow. `OrchestratorEngine` snapshots rules once per `run` / `reviewCurrentChanges` / `race` and injects them into `CODE` and `REVIEW` prompts under `SHARED PROJECT & GLOBAL RULES:` with explicit advisory framing before Steam's JSON/role contract. For `steam review`, if `.steam/rules.md` (or its symlink target) is dirty in the reviewed diff, the workspace file is ignored and project rules are taken from the trusted `baseRef` blob, or from `HEAD^` when the clean-worktree path falls back to reviewing `HEAD` itself (never from the reviewed `HEAD` blob; omitted when absent) so the revision under review cannot steer its own verdict. Rules are passed as an explicit per-call snapshot through CODE/REVIEW prompt builders rather than mutable engine fields. A total character bound (default 16,000) truncates with an explicit `...[truncated]` marker; fence markers inside rule bodies are neutralized. Rule files are read literally — environment variables are not expanded; malformed UTF-8 is replaced rather than skipped. Global rules may follow symlinks; project rules always resolve `toRealPath()` and must stay inside the workspace real path (symlinked `.steam` parents that escape are ignored). `steam rules` and the REPL `/rules` command show the active sources and sanitize paths plus control sequences for terminal display.
+
 ## Packages
 
 | Package | Contents |
 | --- | --- |
-| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
-| `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
+| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
+| `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
 | `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
-| `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
+| `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
 | `history` | `RunHistoryStore` appends run records to `<repo>/.steam/history.jsonl`. |
 | `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`. |
@@ -52,7 +54,7 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 
 1. `OrchestratorEngine.plan` asks the Coordinator for a JSON `TaskPlan` (`mode`, `summary`, `tasks` with `id`, `dependsOn`, `targetFiles`, `assignedWorker`). The prompt includes a compact file listing of up to 150 entries.
 2. Tasks run in dependency waves. Within a wave, only tasks with disjoint declared `targetFiles` run together, up to `--max-parallel` (default 3), on virtual threads.
-3. Each task gets a worktree under `<git-common-dir>/steam-worktrees/` on branch `steam/<run>/<task>`. A Worker codes there, its changes are committed, and a reviewer examines the diff against the task's acceptance criteria.
+3. Each task gets a worktree under `<git-common-dir>/steam-worktrees/` on branch `steam/<run>/<task>`. A Worker codes there, its changes are committed, and a reviewer examines the diff against the task's acceptance criteria. Worker (`CODE`) and reviewer (`REVIEW`) prompts include any configured shared rules from `PromptRulesLoader`.
 4. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, the branch stays for manual inspection.
 5. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
 

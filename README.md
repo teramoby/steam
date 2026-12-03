@@ -98,13 +98,15 @@ steam
    - 扫描本机 CLI、版本与 `PLAN` / `CODE` / `REVIEW` / `EXPLORE` / `JUDGE` 能力矩阵，支持 `--probe` 并发实测。内置 `cursor` 直接调用官方独立 CLI `cursor-agent`（不走 IDE shim `cursor agent`，也不使用 `~/.local/bin/agent`），并额外搜索 `/Applications/Cursor.app/Contents/Resources/app/bin`。
 2. **Coordinator-Worker 团队 (`steam team`)**
    - 固定 Coordinator 做规划与审查，Worker 池按 `assignedWorker` 接编码任务。`steam team` 展示当前 Coordinator、故障转移链，以及每个 Worker 的健康状态和特长分。
-3. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
+3. **共享项目 / 全局规则 (`steam rules`)**
+   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进 Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md`（含符号链接目标）已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef` 版本；在干净工作区回退审查 `HEAD` 时改用 `HEAD^`（绝不用正在审查的 `HEAD` 本身）。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
+4. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
    - 识别 HTTP 429、`RESOURCE_EXHAUSTED`、配额窗口（如 `Resets in 1h36m25s`）、鉴权失效（含 Cursor 的 `Authentication required` / `cursor_api_key`）与超时，持久化冷却并切到下一顺位健康 CLI。
-4. **Git Worktree 隔离 + Coordinator 审查**
+5. **Git Worktree 隔离 + Coordinator 审查**
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
-5. **DAG 并发与多 CLI 竞速 (`steam race`)**
+6. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
-6. **统一的 stderr 徽章（`agent:phase`）**
+7. **统一的 stderr 徽章（`agent:phase`）**
    - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
 
 ## 安装
@@ -211,11 +213,15 @@ steam race --top 2 "实现一个高性能线程安全 LRU 缓存并附带边界�
 # 对当前工作区变更做审查（优先使用 Coordinator）
 steam review
 
+# 查看注入到 CODE / REVIEW 提示词中的共享全局 / 项目规则
+steam rules
+steam rules --json
+
 # 429 冷却名单
 steam cooldowns
 steam cooldowns --clear
 
-# 交互会话：/team /coordinator /workers /race /review /prefer
+# 交互会话：/team /coordinator /workers /rules /race /review /prefer
 steam
 
 # bash/zsh 补全

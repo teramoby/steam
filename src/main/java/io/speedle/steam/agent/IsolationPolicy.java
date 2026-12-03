@@ -35,9 +35,28 @@ public final class IsolationPolicy {
             "Read(~/.claude/settings.json*)", "Read(~/.config/gh/**)", "Read(~/.config/gcloud/**)",
             "Read(~/.docker/**)", "Read(~/.kube/**)");
 
-    /** Normalized agent id used to pick CLI-specific behaviour. */
+    private static final Set<String> NATIVE_EXECUTABLES = Set.of("claude", "agy", "gemini");
+
+    /**
+     * Normalized key used to pick CLI-specific behaviour: the canonical id, or, for a custom profile
+     * id such as {@code claude-ds}, the executable basename when it is a natively enforced CLI.
+     */
     static String key(AgentSpec spec) {
-        return spec.id() == null ? "" : spec.id().trim().toLowerCase(Locale.ROOT);
+        String id = spec.id() == null ? "" : spec.id().trim().toLowerCase(Locale.ROOT);
+        if (NATIVE_EXECUTABLES.contains(id)) {
+            return id;
+        }
+        String base = executableBasename(spec.executable());
+        return NATIVE_EXECUTABLES.contains(base) ? base : id;
+    }
+
+    private static String executableBasename(String executable) {
+        if (executable == null || executable.isBlank()) {
+            return "";
+        }
+        String name = executable.trim().replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+        return name.endsWith(".exe") ? name.substring(0, name.length() - 4) : name;
     }
 
     private IsolationPolicy() {

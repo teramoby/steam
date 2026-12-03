@@ -241,9 +241,52 @@ source <(steam completion)
 
 未登录的 Cursor CLI（`Error: Authentication required. Please run 'cursor agent login' first.`）会记为 `AUTH_REQUIRED` 并自动换下一个健康 CLI，而不是把整次任务打失败。
 
+## 串行合并队列
+
+审查本地分支后，在集成工作区运行 `steam queue add <branch> [--base main] [--priority] [--summary "..."]`。用 `steam queue list [--json]` 查看队列，并通过 `steam queue` 的 `hold <id> [--reason "..."]`、`release <id>`、`priority <id> [--clear]` 和 `remove <id>` 管理条目。优先条目先处理；挂起条目保留原位置，不阻塞后续条目。
+
+`steam queue run [--all] [--json]` 逐项验证，通过后快进本地目标分支。刷新和检查在临时工作区内进行，不改源分支；若分支头变动、刷新冲突、补丁变化或检查失败，条目会挂起。分支变更后请重新审查，再移除旧条目并重新入队。可选的 `.steam/checks.json` 使用参数数组，例如 `{"checks":[["mvn","-B","test"]]}`。每条检查最多运行 10 分钟；检查会执行本地项目代码，临时工作区并非沙箱，请在可信的工作区运行。
+
 ## 自定义 CLI
 
 可在 `~/.config/steam/agents.json` 注册本地 CLI，或覆盖内置参数；项目 `.steam/agents.json` 只能为已有 Agent 追加禁用规则，未知 id 会被跳过并给出警告。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。
+
+### 多账号 / 多 Profile 轮换
+
+同一个 `executable` 可以在用户级 `~/.config/steam/agents.json` 中注册多个条目，每个条目拥有独立的 `id`、独立的配额冷却，并在 `steam agents` 与 `steam team` 中分别显示。可选字段 `env`（该 Agent 进程的环境变量，`~/` 开头的值会展开为用户主目录，不允许 `DEEPSEEK_API_KEY`）与 `extraArgs`（插入在子命令之后、模型与模板参数之前，例如 `["--settings", "~/.claude/settings.json.alt"]`）用于选择 Profile。`env` 设置 `CLAUDE_CONFIG_DIR` 时，会先移除继承的 Claude 登录令牌变量。Steam 不会读取这些设置文件，也不会在输出中打印 `env` 的值；项目级 `.steam/agents.json` 中的 `env` 与 `extraArgs` 会被忽略。
+
+```json
+[
+  {
+    "id": "claude-a",
+    "enabled": true,
+    "displayName": "Claude Code (account A)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}
+  },
+  {
+    "id": "claude-b",
+    "enabled": true,
+    "displayName": "Claude Code (account B)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}
+  }
+]
+```
+
+`claude-a` 触发 429 / `usage_limit_reached` 时只有 `claude-a` 进入冷却，故障转移会带着原提示切换到 `claude-b`：
+
+```bash
+steam team --set-coordinator claude-a --set-backups claude-b
+```
 
 ## Pull request 审查
 

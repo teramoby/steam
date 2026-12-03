@@ -200,8 +200,16 @@ public final class TeamConfigStore {
                 ? cliMaxParallel
                 : base.maxParallelWorkers();
 
-        TeamConfig config = new TeamConfig(coordinator, backups, workers, maxParallel, coordOpts, workerOpts);
+        TeamConfig config = new TeamConfig(
+                canonicalizeId(reg, coordinator),
+                backups.stream().map(id -> canonicalizeId(reg, id)).toList(),
+                workers.stream().map(id -> canonicalizeId(reg, id)).toList(),
+                maxParallel, coordOpts, workerOpts);
         return new EffectiveTeam(config, reg.requiringExplicitSelection(explicitSelectionRequired));
+    }
+
+    private static String canonicalizeId(AgentRegistry reg, String id) {
+        return reg.findSpec(id).map(AgentSpec::id).orElse(id);
     }
 
     private static boolean rejectProjectSelection(AgentRegistry registry, Set<String> excluded,

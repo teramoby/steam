@@ -1205,7 +1205,8 @@ public final class SteamCommand implements Callable<Integer> {
                 String canonicalId = registry.findSpec(rawAgent)
                         .orElseThrow(() -> new IllegalArgumentException(
                                 "Unknown agent for --worker-limit: " + rawAgent))
-                        .id();
+                        .id()
+                        .toLowerCase(Locale.ROOT);
                 int value;
                 try {
                     value = Integer.parseInt(rawValue);

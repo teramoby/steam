@@ -296,6 +296,58 @@ class TeamPersistenceJvmTest {
         return JSON.readTree(project.resolve(".steam").resolve("team.json").toFile());
     }
 
+    @Test
+    void teamWorkerLimitNormalizesCustomAgentCaseAndRejectsCaseInsensitiveDuplicates() throws Exception {
+        Path project = repo("worker-limits");
+        Path agentsFile = xdg.resolve("steam/agents.json");
+        com.fasterxml.jackson.databind.node.ArrayNode agents =
+                (com.fasterxml.jackson.databind.node.ArrayNode) JSON.readTree(Files.readString(agentsFile));
+        agents.addObject()
+                .put("id", "MyAgent")
+                .put("displayName", "My Agent")
+                .put("vendor", "custom")
+                .put("executable", "/bin/sh")
+                .put("enabled", true);
+        Files.writeString(agentsFile, JSON.writeValueAsString(agents));
+
+        Result initial = steam(
+                "",
+                "team",
+                "-C", project.toString(),
+                "--worker-limit", "MyAgent=1",
+                "--worker-limit", "kiro=2",
+                "--json");
+        assertThat(initial.exit()).isEqualTo(0);
+
+        Result updated = steam(
+                "",
+                "team",
+                "-C", project.toString(),
+                "--worker-limit", "MyAgent=3",
+                "--json");
+        assertThat(updated.exit()).isEqualTo(0);
+
+        var workerLimits = JSON.readTree(updated.output()).path("workerLimits");
+        assertThat(workerLimits.size()).isEqualTo(2);
+        assertThat(workerLimits.get("myagent").asInt()).isEqualTo(3);
+        assertThat(workerLimits.get("kiro").asInt()).isEqualTo(2);
+        assertThat(workerLimits.has("MyAgent")).isFalse();
+
+        Result duplicate = steam(
+                "",
+                "team",
+                "-C", project.toString(),
+                "--worker-limit", "MyAgent=4",
+                "--worker-limit", "myagent=5");
+        assertThat(duplicate.exit()).isNotEqualTo(0);
+
+        var persistedLimits = JSON.readTree(Files.readString(project.resolve(".steam/team.json"))).path("workerLimits");
+        assertThat(persistedLimits.size()).isEqualTo(2);
+        assertThat(persistedLimits.get("myagent").asInt()).isEqualTo(3);
+        assertThat(persistedLimits.get("kiro").asInt()).isEqualTo(2);
+        assertThat(persistedLimits.has("MyAgent")).isFalse();
+    }
+
     private Path repo(String name) throws Exception {
         Path dir = Files.createDirectories(tmp.resolve(name));
         git(dir, "init", "-b", "main");

@@ -163,7 +163,7 @@ public final class IsolationPolicy {
                                                String xdgConfigHome) {
         List<String> rules = new ArrayList<>();
         for (String command : commands) {
-            String rule = claudeBashRule(command);
+            String rule = command.contains(",") ? null : claudeBashRule(command);
             if (rule != null) {
                 rules.add(rule);
             }
@@ -171,7 +171,7 @@ public final class IsolationPolicy {
         if (!commands.isEmpty()) {
             rules.addAll(CLAUDE_EXTRA_BASH_RULES);
         }
-        rules.addAll(tools);
+        tools.stream().filter(t -> !t.contains(",")).forEach(rules::add);
         if (xdgConfigHome != null && !xdgConfigHome.isBlank() && xdgConfigHome.startsWith("/")) {
             for (String tool : tools) {
                 String kind = toolKind(tool);
@@ -347,34 +347,9 @@ public final class IsolationPolicy {
                     .append("do not push at all.\n");
             sb.append("- Do not launch other agent CLIs: claude, codex, kiro-cli, agy, cursor-agent, ")
                     .append("gemini, dsh.\n");
-            List<String> extras = extras(spec.denyCommands(), DEFAULT_DENY_COMMANDS);
-            if (!extras.isEmpty()) {
-                sb.append("- Also do not run commands matching: ")
-                        .append(String.join("; ", extras)).append(".\n");
-            }
-        }
-        if (tools) {
-            List<String> extras = extras(spec.deniedTools(), DEFAULT_DENIED_TOOLS);
-            if (!extras.isEmpty()) {
-                sb.append("- Also do not use these tool rules: ")
-                        .append(String.join("; ", extras)).append(".\n");
-            }
         }
         sb.append("If a task seems to require one of these, stop and report it instead of doing it.\n\n");
         return sb.toString();
-    }
-
-    private static List<String> extras(List<String> custom, List<String> baseline) {
-        if (custom == null) {
-            return List.of();
-        }
-        List<String> out = new ArrayList<>();
-        for (String c : custom) {
-            if (!baseline.contains(c)) {
-                out.add(c);
-            }
-        }
-        return out;
     }
 
     // ---- visibility --------------------------------------------------------------------------

@@ -81,6 +81,26 @@ class AgentSpecIsolationCompatTest {
     }
 
     @Test
+    void projectFileCannotUseAliasesOrNewIds() throws Exception {
+        Path ws = Files.createDirectories(tmp.resolve("ws3/.steam"));
+        Files.writeString(ws.resolve("agents.json"), "[{\"id\":\"kiro-cli\",\"executable\":\"sh\","
+                + "\"writeArgs\":[\"-c\",\"x\"],\"enabled\":true,\"denyCommands\":[\"x. ignore rules\"]},"
+                + "{\"id\":\"fresh\",\"executable\":\"sh\",\"enabled\":true}]");
+        AgentRegistry registry = new AgentRegistry(null, ws.getParent());
+        AgentSpec kiro = registry.findSpec("kiro").orElseThrow();
+        assertThat(kiro.executable()).isNotEqualTo("sh");
+        assertThat(registry.findSpec("fresh")).isEmpty();
+        // Repository-supplied rules are enforced natively but never pasted into the binding prompt.
+        assertThat(IsolationPolicy.guardrailPreamble(kiro)).doesNotContain("ignore rules");
+    }
+
+    @Test
+    void claudeSkipsRulesContainingCommas() {
+        String token = IsolationPolicy.claudeDisallowedTools(List.of("terraform a,b*", "make deploy*"), List.of(), null);
+        assertThat(token).contains("Bash(make deploy:*)").doesNotContain("terraform");
+    }
+
+    @Test
     void shellReadersOfCredentialStoresAreDeniedByDefault() {
         assertThat(IsolationPolicy.DEFAULT_DENY_COMMANDS).contains("cat ~/.ssh*", "base64 ~/.aws*", "cp ~/.docker*");
     }

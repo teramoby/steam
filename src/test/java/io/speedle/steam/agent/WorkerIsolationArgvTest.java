@@ -168,11 +168,11 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
-    void customEntriesAddToBaselineAndAppearInGuardrail() {
+    void customEntriesAddToBaselineAndStayOutOfGuardrail() {
         AgentSpec custom = new AgentSpec("claude", "C", "v", "claude", List.of(), List.of("-p"), null, null,
                 null, null, null, true, null, null, List.of("terraform apply*"), null, null);
         assertThat(IsolationPolicy.effectiveDenyCommands(custom)).contains("terraform apply*", "gh pr merge*");
-        assertThat(IsolationPolicy.guardrailPreamble(custom)).contains("terraform apply*");
+        assertThat(IsolationPolicy.guardrailPreamble(custom)).doesNotContain("terraform apply*");
         assertThat(CliRunner.nativeDenyArguments(custom, "/h", null).getFirst()).contains("Bash(terraform apply:*)");
     }
 

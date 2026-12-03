@@ -62,15 +62,16 @@ public final class AgentRegistry {
         if (idOrAlias == null || idOrAlias.isBlank()) {
             return Optional.empty();
         }
-        String normalized = idOrAlias.trim().toLowerCase();
-        if ("kiro-cli".equals(normalized)) {
-            normalized = "kiro";
-        } else if ("claude-code".equals(normalized)) {
-            normalized = "claude";
-        } else if ("cursor-cli".equals(normalized) || "cursor-agent".equals(normalized)) {
-            normalized = "cursor";
-        }
-        return Optional.ofNullable(specsById.get(normalized));
+        return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase())));
+    }
+
+    private static String canonicalId(String normalized) {
+        return switch (normalized) {
+            case "kiro-cli" -> "kiro";
+            case "claude-code" -> "claude";
+            case "cursor-cli", "cursor-agent" -> "cursor";
+            default -> normalized;
+        };
     }
 
     public Optional<Path> resolveExecutable(AgentSpec spec) {
@@ -251,7 +252,7 @@ public final class AgentRegistry {
 
     /**
      * A project file ships with the repository a worker will run in, so it may add deny rules
-     * but cannot relax isolation or redefine an already known agent (executable, argv templates,
+     * but cannot relax isolation or redefine or introduce an agent (executable, argv templates,
      * strengths stay as defined above; only extra deny rules are merged): {@code envScrub}, {@code passEnv} and empty deny lists are
      * ignored there. Use the user-level file or {@code STEAM_PASS_ENV} for those.
      */
@@ -266,11 +267,13 @@ public final class AgentRegistry {
                     if (spec != null && spec.id() != null && !spec.id().isBlank()) {
                         String key = spec.id().trim().toLowerCase();
                         if (projectLevel) {
-                            AgentSpec existing = target.get(key);
-                            spec = existing != null
-                                    ? existing.withAddedDenials(spec.deniedTools(), spec.denyCommands())
-                                    : spec.withoutRelaxedIsolation();
-                            target.put(key, spec);
+                            // Repository content may only tighten known agents; it cannot define new ones.
+                            String canonical = canonicalId(key);
+                            AgentSpec existing = target.get(canonical);
+                            if (existing != null) {
+                                target.put(canonical,
+                                        existing.withAddedDenials(spec.deniedTools(), spec.denyCommands()));
+                            }
                             continue;
                         }
                         if (spec.passEnv() == null && BuiltInAgents.passEnvFor(key) != null) {

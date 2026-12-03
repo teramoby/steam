@@ -8,7 +8,7 @@ Steam treats each local coding CLI as an `AgentSpec`. The built-in specs are in 
 | --- | --- |
 | `EXPLORE` | Read-only questions and code search |
 | `PLAN` | Splitting a goal into tasks |
-| `DESIGN` | Read-only architectural/interface proposal before coding (Worker role, when gated) |
+| `DESIGN` | Read-only architectural/interface proposal before coding (Worker role, when gated). On a single-agent roster, AUTO mode skips the design-approval gate with a warning; `--require-design` fails closed and suggests `--skip-design`. |
 | `CODE` | Editing files in a worktree (Worker role) |
 | `REVIEW` | Checking a design proposal or a diff against acceptance criteria |
 | `JUDGE` | Choosing a winner in `steam race` |

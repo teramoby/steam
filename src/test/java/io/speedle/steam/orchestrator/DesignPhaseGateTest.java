@@ -785,6 +785,201 @@ class DesignPhaseGateTest {
         assertThat(codeRepo.resolve("kept.txt")).doesNotExist();
     }
 
+    @Test
+    void singleAgentAutoModeWarnsAndProceedsToCodeWithoutDeadEnding() throws Exception {
+        Path repo = tempDir.resolve("single-auto-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path designLog = tempDir.resolve("single-auto-design.log");
+        Files.writeString(designLog, "");
+        Path codeLog = tempDir.resolve("single-auto-code.log");
+        Files.writeString(codeLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"complex","directResponse":null,"tasks":[{"id":"solo","title":"Solo complex","description":"Create solo.txt","acceptance":"solo.txt exists","dependsOn":[],"targetFiles":["solo.txt"],"preferredSpecialty":"architecture","assignedWorker":"solo","requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf 'DESIGN\\n' >> '__DESIGN_LOG__'
+                  printf '%s\\n' 'should-not-run'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"should not run","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"ok","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf 'CODE\\n' >> '__CODE_LOG__'
+                  printf '%s\\n' 'solo' > solo.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__DESIGN_LOG__", designLog.toAbsolutePath().toString())
+                .replace("__CODE_LOG__", codeLog.toAbsolutePath().toString());
+
+        Path soloBin = writeExecutable(tempDir.resolve("solo-auto-cli"), script);
+        AgentSpec solo = agent("solo", "vendor-solo", soloBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("single-auto-cd.json"), solo);
+        // --no-review equivalent: design gate must not dead-end; CODE proceeds without cross-review.
+        OrchestratorEngine.RunOutcome outcome =
+                engine.run("Solo complex", List.of(), options(DesignGateMode.AUTO, 3, false));
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(Files.readString(codeLog, StandardCharsets.UTF_8).trim()).isEqualTo("CODE");
+        assertThat(repo.resolve("solo.txt")).content(StandardCharsets.UTF_8).isEqualTo("solo\n");
+        assertThat(outcome.taskRecords().getFirst().haltedBeforeCode()).isFalse();
+    }
+
+    @Test
+    void singleAgentRequireDesignFailsClosedWithSkipDesignGuidance() throws Exception {
+        Path repo = tempDir.resolve("single-require-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path codeLog = tempDir.resolve("single-require-code.log");
+        Files.writeString(codeLog, "");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"forced","directResponse":null,"tasks":[{"id":"solo-req","title":"Solo require","description":"Create solo-req.txt","acceptance":"solo-req.txt exists","dependsOn":[],"targetFiles":["solo-req.txt"],"preferredSpecialty":"architecture","assignedWorker":"solo","requiresDesign":false}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf '%s\\n' 'should-not-matter'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf 'CODE\\n' >> '__CODE_LOG__'
+                  printf '%s\\n' 'SHOULD-NOT-RUN' > solo-req.txt
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """.replace("__CODE_LOG__", codeLog.toAbsolutePath().toString());
+
+        Path soloBin = writeExecutable(tempDir.resolve("solo-require-cli"), script);
+        AgentSpec solo = agent("solo", "vendor-solo", soloBin, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("single-require-cd.json"), solo);
+        OrchestratorEngine.RunOutcome outcome =
+                engine.run("Solo require", List.of(), options(DesignGateMode.REQUIRE, 3));
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
+        assertThat(rec.approved()).isFalse();
+        assertThat(rec.haltedBeforeCode()).isTrue();
+        assertThat(rec.summary())
+                .contains("独立设计审查者")
+                .contains("--skip-design");
+        assertThat(Files.readString(codeLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(repo.resolve("solo-req.txt")).doesNotExist();
+        assertThat(git(repo, "branch", "--list", "steam/*")).isBlank();
+    }
+
+    @Test
+    void failedCodeWithUncommittedEditsPreservesWorktreeWhileDesignHaltRemovesBranch() throws Exception {
+        Path designRepo = tempDir.resolve("design-halt-cleanup-repo");
+        Files.createDirectories(designRepo);
+        initRepo(designRepo);
+
+        String designRejectScript = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"complex","directResponse":null,"tasks":[{"id":"design-halt","title":"Halt design","description":"Create halt.txt","acceptance":"halt.txt exists","dependsOn":[],"targetFiles":["halt.txt"],"preferredSpecialty":"architecture","assignedWorker":"alpha","requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf '%s\\n' 'weak design'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '%s\\n' '{"decision":"REVISE","summary":"No","issues":["Incomplete"]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'SHOULD-NOT-RUN' > halt.txt
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        Path alphaDesign = writeExecutable(tempDir.resolve("alpha-halt-cli"), designRejectScript);
+        Path betaDesign = writeExecutable(tempDir.resolve("beta-halt-cli"), designRejectScript);
+        AgentSpec alphaD = agent("alpha", "vendor-a", alphaDesign, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec betaD = agent("beta", "vendor-b", betaDesign, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine designEngine = engine(designRepo, tempDir.resolve("design-halt-cd.json"), alphaD, betaD);
+        OrchestratorEngine.RunOutcome designOutcome =
+                designEngine.run("Halt design", List.of(), options(DesignGateMode.AUTO, 1));
+        assertThat(designOutcome.allSucceeded()).isFalse();
+        assertThat(designOutcome.taskRecords().getFirst().haltedBeforeCode()).isTrue();
+        assertThat(git(designRepo, "branch", "--list", "steam/*")).isBlank();
+
+        Path codeRepo = tempDir.resolve("code-crash-cleanup-repo");
+        Files.createDirectories(codeRepo);
+        initRepo(codeRepo);
+
+        String codeCrashScript = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"simple","directResponse":null,"tasks":[{"id":"code-crash","title":"Crash code","description":"Create crash.txt","acceptance":"crash.txt exists","dependsOn":[],"targetFiles":["crash.txt"],"preferredSpecialty":"docs","assignedWorker":"alpha","requiresDesign":false}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'uncommitted' > crash.txt
+                  printf '%s\\n' 'crashed' >&2
+                  exit 42
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        Path alphaCode = writeExecutable(tempDir.resolve("alpha-crash-cli"), codeCrashScript);
+        Path betaCode = writeExecutable(tempDir.resolve("beta-crash-cli"), codeCrashScript);
+        AgentSpec alphaC = agent("alpha", "vendor-a", alphaCode, Map.of(
+                TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec betaC = agent("beta", "vendor-b", betaCode, Map.of(
+                TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine codeEngine = engine(codeRepo, tempDir.resolve("code-crash-cd.json"), alphaC, betaC);
+        OrchestratorEngine.RunOutcome codeOutcome =
+                codeEngine.run("Crash code", List.of(), options(DesignGateMode.AUTO, 3));
+        assertThat(codeOutcome.allSucceeded()).isFalse();
+        OrchestratorEngine.TaskExecutionRecord crashRec = codeOutcome.taskRecords().getFirst();
+        assertThat(crashRec.approved()).isFalse();
+        assertThat(crashRec.haltedBeforeCode()).isFalse();
+        assertThat(crashRec.summary()).contains("编码执行失败");
+
+        // Branch tip still equals base (worker crashed before commitPending), but the steam/*
+        // branch must be retained — same as prior keepBranch=true behavior for CODE failures.
+        String keptBranches = git(codeRepo, "branch", "--list", "steam/*");
+        assertThat(keptBranches).isNotBlank();
+        String branchName = keptBranches.lines().findFirst().orElseThrow().replace("*", "").trim();
+        assertThat(git(codeRepo, "rev-list", "--count", "HEAD.." + branchName).trim()).isEqualTo("0");
+        assertThat(codeRepo.resolve("crash.txt")).doesNotExist();
+    }
+
     private static Path findDesignFile(Path repo, String taskId) throws Exception {
         Path runs = repo.resolve(".steam/runs");
         assertThat(runs).exists();
@@ -816,10 +1011,16 @@ class DesignPhaseGateTest {
     }
 
     private static OrchestratorEngine.OrchestrationOptions options(DesignGateMode mode, int maxDesignRounds) {
+        return options(mode, maxDesignRounds, true);
+    }
+
+    private static OrchestratorEngine.OrchestrationOptions options(
+            DesignGateMode mode, int maxDesignRounds, boolean enableCrossReview
+    ) {
         return new OrchestratorEngine.OrchestrationOptions(
                 Set.of(),
                 null,
-                true,
+                enableCrossReview,
                 true,
                 false,
                 3,

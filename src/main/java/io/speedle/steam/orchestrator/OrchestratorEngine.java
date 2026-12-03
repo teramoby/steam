@@ -233,8 +233,27 @@ public final class OrchestratorEngine {
             boolean merged,
             int reviewRounds,
             List<String> failoverTrail,
-            String summary
-    ) {}
+            String summary,
+            boolean haltedBeforeCode
+    ) {
+        /**
+         * Backward-compatible constructor; {@code haltedBeforeCode} defaults to {@code false}.
+         */
+        public TaskExecutionRecord(
+                String taskId,
+                String title,
+                String authorAgentId,
+                String reviewerAgentId,
+                boolean approved,
+                boolean merged,
+                int reviewRounds,
+                List<String> failoverTrail,
+                String summary
+        ) {
+            this(taskId, title, authorAgentId, reviewerAgentId, approved, merged, reviewRounds,
+                    failoverTrail, summary, false);
+        }
+    }
 
     public record RunOutcome(
             String mode,
@@ -825,17 +844,18 @@ public final class OrchestratorEngine {
                             ui.warn("git:merge", mr.message());
                         }
                     } else {
-                        // Keep rejected branches only when they contain CODE commits beyond the wave
-                        // base (e.g. code-review rejection). Pre-code DESIGN halts leave an empty
-                        // branch at baseSha and should be removed.
-                        keepBranch = branchHasCommitsBeyondBase(gitCtx.repoRoot(), handle);
+                        // Pre-code DESIGN halts remove the empty branch. Failed CODE attempts
+                        // (including crash/timeout with uncommitted edits and zero commits) keep
+                        // their worktree/branch for inspection — decide by phase, not tip==baseSha.
+                        keepBranch = !rec.haltedBeforeCode();
                     }
                     worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, !keepBranch);
                 }
 
                 TaskExecutionRecord finalized = new TaskExecutionRecord(
                         rec.taskId(), rec.title(), rec.authorAgentId(), rec.reviewerAgentId(),
-                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary
+                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary,
+                        rec.haltedBeforeCode()
                 );
                 allRecords.add(finalized);
                 if (finalized.approved() && finalized.merged()) {
@@ -866,21 +886,42 @@ public final class OrchestratorEngine {
         String approvedDesign = null;
 
         if (needsDesignGate(node, opts)) {
-            DesignGateOutcome designOutcome = runDesignApprovalLoop(
-                    node, execDir, assignedPrefer, opts, rules, runId);
-            combinedTrail.addAll(designOutcome.trail());
-            if (!designOutcome.approved()) {
-                return new TaskExecutionRecord(
-                        node.id(), node.title(),
-                        designOutcome.authorAgentId(),
-                        designOutcome.reviewerAgentId(),
-                        false, false, designOutcome.rounds(), combinedTrail,
-                        designOutcome.summary()
-                );
+            String designHint = node.title() + " " + node.description() + " "
+                    + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
+            Optional<AgentSpec> predictedDesigner = predictDesignAgent(designHint, assignedPrefer, opts);
+            if (predictedDesigner.isPresent()
+                    && !hasIndependentDesignReviewer(designHint, opts, predictedDesigner.get())) {
+                if (opts.designGateMode() == DesignGateMode.REQUIRE) {
+                    String message = "无可用的独立设计审查者（需与设计者不同的健康 CLI），"
+                            + "--require-design 无法在单 Agent 环境下完成；"
+                            + "请配置第二个 CLI，或使用 --skip-design 跳过设计门控";
+                    ui.warn("design", "任务 [" + node.id() + "] " + message);
+                    return new TaskExecutionRecord(
+                            node.id(), node.title(),
+                            predictedDesigner.get().id(), "",
+                            false, false, 0, combinedTrail, message, true
+                    );
+                }
+                ui.warn("design", "任务 [" + node.id() + "] 单 Agent 环境下无独立设计审查者，"
+                        + "已跳过设计门控并继续 CODE（可用 --skip-design 显式跳过，"
+                        + "或 --require-design 在缺少独立审查者时失败）");
+            } else {
+                DesignGateOutcome designOutcome = runDesignApprovalLoop(
+                        node, execDir, assignedPrefer, opts, rules, runId);
+                combinedTrail.addAll(designOutcome.trail());
+                if (!designOutcome.approved()) {
+                    return new TaskExecutionRecord(
+                            node.id(), node.title(),
+                            designOutcome.authorAgentId(),
+                            designOutcome.reviewerAgentId(),
+                            false, false, designOutcome.rounds(), combinedTrail,
+                            designOutcome.summary(), true
+                    );
+                }
+                approvedDesign = designOutcome.designDocument();
+                lastAuthor = designOutcome.authorAgentId();
+                lastAuthorVendor = designOutcome.authorVendor();
             }
-            approvedDesign = designOutcome.designDocument();
-            lastAuthor = designOutcome.authorAgentId();
-            lastAuthorVendor = designOutcome.authorVendor();
         }
 
         int maxRounds = opts.enableCrossReview() ? Math.max(1, opts.maxReviewRounds()) : 1;
@@ -998,6 +1039,39 @@ public final class OrchestratorEngine {
         };
     }
 
+    /**
+     * Predicts the DESIGN agent that failover would pick first for {@code assignedPrefer}.
+     */
+    private Optional<AgentSpec> predictDesignAgent(String hint, String assignedPrefer, OrchestrationOptions opts) {
+        StrengthRouter.RoutingCriteria designCriteria = new StrengthRouter.RoutingCriteria(
+                TaskPhase.DESIGN, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
+                codePreferenceChain(opts, assignedPrefer)
+        );
+        List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(designCriteria);
+        if (ranked.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(ranked.getFirst().spec());
+    }
+
+    /**
+     * True when {@link #reviewCriteriaFor} ranks at least one healthy REVIEW candidate whose id
+     * differs from {@code designer} (independent design reviewer).
+     */
+    private boolean hasIndependentDesignReviewer(String hint, OrchestrationOptions opts, AgentSpec designer) {
+        if (designer == null || designer.id() == null || designer.id().isBlank()) {
+            return false;
+        }
+        StrengthRouter.RoutingCriteria reviewCriteria =
+                reviewCriteriaFor(hint, opts, designer.id(), designer.vendor());
+        for (StrengthRouter.ScoredAgent candidate : router.rankCandidates(reviewCriteria)) {
+            if (!designer.id().equalsIgnoreCase(candidate.spec().id())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private record DesignGateOutcome(
             boolean approved,
             String designDocument,
@@ -1076,7 +1150,8 @@ public final class OrchestratorEngine {
                 return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
             }
             if (lastReviewer.isBlank() || lastReviewer.equalsIgnoreCase(lastAuthor)) {
-                String message = "设计审查者与设计作者相同，不属于独立审查，未进入编码";
+                String message = "设计审查者与设计作者相同，不属于独立审查，未进入编码"
+                        + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）";
                 ui.warn("review", "任务 [" + node.id() + "] " + message);
                 return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
             }
@@ -1686,8 +1761,8 @@ public final class OrchestratorEngine {
     }
 
     /**
-     * True when the task branch tip has moved past {@link WorktreeManager.WorktreeHandle#baseSha()},
-     * i.e. at least one CODE commit exists. Pre-code DESIGN halts leave the tip at baseSha.
+     * True when the task branch tip has moved past {@link WorktreeManager.WorktreeHandle#baseSha()}.
+     * Retained for diagnostics; branch retention on failure uses {@link TaskExecutionRecord#haltedBeforeCode()}.
      */
     boolean branchHasCommitsBeyondBase(Path repoRoot, WorktreeManager.WorktreeHandle handle) {
         if (handle == null || handle.baseSha() == null || handle.baseSha().isBlank()) {

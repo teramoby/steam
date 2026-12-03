@@ -36,6 +36,13 @@ public final class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final String PROMPT_TOKEN = "{prompt}";
 
+    /**
+     * Test-only overlay merged into the child {@link ProcessBuilder} environment before
+     * {@link #prepareEnvironment} so isolation scrubbing can be exercised end-to-end without
+     * mutating the JVM process environment (blocked by the module system).
+     */
+    static final ThreadLocal<Map<String, String>> TEST_ENV_OVERLAY = new ThreadLocal<>();
+
     private final AgentRegistry registry;
 
     public CliRunner(AgentRegistry registry) {
@@ -125,6 +132,10 @@ public final class CliRunner {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
+            }
+            Map<String, String> testOverlay = TEST_ENV_OVERLAY.get();
+            if (testOverlay != null && !testOverlay.isEmpty()) {
+                pb.environment().putAll(testOverlay);
             }
             prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
 

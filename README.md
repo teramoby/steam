@@ -105,7 +105,7 @@ Worker（`CODE` 与只读 `DESIGN` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、
 3. **共享项目 / 全局规则 (`steam rules`)**
    - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进设计（`DESIGN`）、Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md`（含符号链接目标）已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef` 版本；在干净工作区回退审查 `HEAD` 时改用 `HEAD^`（绝不用正在审查的 `HEAD` 本身）。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
 4. **DESIGN 阶段门控**
-   - 复杂任务可先只读产出设计提案，写入 `.steam/runs/<runId>/<taskId>.design.md`，经 Coordinator `APPROVE`/`REVISE` 后再编码。`--require-design` / `--skip-design` 可强制或跳过；`--max-design-rounds` 默认 3。简单任务零开销直达 `CODE`。
+   - 复杂任务可先只读产出设计提案，写入 `.steam/runs/<runId>/<taskId>.design.md`，经 Coordinator `APPROVE`/`REVISE` 后再编码。`--require-design` / `--skip-design` 可强制或跳过；`--max-design-rounds` 默认 3。简单任务零开销直达 `CODE`。单 Agent 安装（设计者与审查者只能是同一 CLI）在 AUTO 模式下会告警并跳过设计门控以免卡死；`--require-design` 则失败并提示使用 `--skip-design`。
 5. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
    - 识别 HTTP 429、`RESOURCE_EXHAUSTED`、配额窗口（如 `Resets in 1h36m25s`）、鉴权失效（含 Cursor 的 `Authentication required` / `cursor_api_key`）与超时，持久化冷却并切到下一顺位健康 CLI。
 6. **Git Worktree 隔离 + Coordinator 审查**

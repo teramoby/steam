@@ -108,29 +108,54 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
-    void designPhaseScrubsCredentialsAndUsesReadOnlyArgs() {
+    void designPhaseScrubsCredentialsAndUsesReadOnlyArgs() throws Exception {
         assertThat(IsolationPolicy.isWorker(TaskPhase.DESIGN, false)).isTrue();
         assertThat(IsolationPolicy.isWorker(TaskPhase.CODE, false)).isFalse();
         assertThat(IsolationPolicy.isWorker(TaskPhase.PLAN, false)).isFalse();
 
-        AgentSpec claude = spec("claude");
-        ExecutionResult r = run(claude, TaskPhase.DESIGN, false);
+        Path binDir = Files.createDirectories(tempDir.resolve("design-env-bin"));
+        Path script = binDir.resolve("claude");
+        Files.writeString(script, """
+                #!/bin/sh
+                for arg in "$@"; do
+                  printf 'ARG:%s\\n' "$arg"
+                done
+                printf 'STDIN_BEGIN\\n'
+                cat
+                printf '\\nSTDIN_END\\n'
+                [ -n "${GH_TOKEN+x}" ] && printf 'ENV_GH_TOKEN:present\\n' || printf 'ENV_GH_TOKEN:absent\\n'
+                [ -n "${AWS_SECRET_ACCESS_KEY+x}" ] && printf 'ENV_AWS_SECRET:present\\n' || printf 'ENV_AWS_SECRET:absent\\n'
+                """, StandardCharsets.UTF_8);
+        assertThat(script.toFile().setExecutable(true, false)).isTrue();
+
+        AgentRegistry designRegistry = new AgentRegistry(
+                new CooldownStore(tempDir.resolve("design-env-cd.json")),
+                BuiltInAgents.defaults(),
+                List.of(binDir));
+        CliRunner designRunner = new CliRunner(designRegistry);
+        AgentSpec claude = designRegistry.findSpec("claude").orElseThrow();
+
+        CliRunner.TEST_ENV_OVERLAY.set(java.util.Map.of(
+                "GH_TOKEN", "synthetic-not-a-secret",
+                "AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret"));
+        ExecutionResult r;
+        try {
+            r = designRunner.executeConfigured(claude, TaskPhase.DESIGN, "do the task", workDir, false,
+                    ModelOptions.EMPTY, TIMEOUT, null);
+        } finally {
+            CliRunner.TEST_ENV_OVERLAY.remove();
+        }
+
+        assertThat(r.isSuccess()).as("stderr=%s", r.stderr()).isTrue();
         List<String> argv = args(r.stdout());
         // DESIGN must stay on readOnlyArgs (plan mode), never writeArgs.
         assertThat(argv).contains("--permission-mode", "plan");
         assertThat(argv).doesNotContain("--allowedTools");
         assertThat(argv.stream().filter(a -> a.startsWith("--disallowedTools=")).count()).isEqualTo(1);
         assertThat(r.stdout()).contains("STEAM WORKER GUARDRAILS");
-
-        java.util.Map<String, String> env = new java.util.HashMap<>();
-        env.put("GH_TOKEN", "synthetic-not-a-secret");
-        env.put("AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret");
-        env.put("PATH", "/usr/bin");
-        env.put("HOME", "/tmp");
-        AgentSpec workerSpec = IsolationPolicy.isWorker(TaskPhase.DESIGN, false) ? claude : null;
-        CliRunner.prepareEnvironment(env, workerSpec);
-        assertThat(env).doesNotContainKeys("GH_TOKEN", "AWS_SECRET_ACCESS_KEY");
-        assertThat(env.get("PATH")).isNotBlank();
+        assertThat(r.stdout()).contains("ENV_GH_TOKEN:absent", "ENV_AWS_SECRET:absent");
+        assertThat(r.stdout()).doesNotContain("ENV_GH_TOKEN:present", "ENV_AWS_SECRET:present");
+        assertThat(r.stdout()).doesNotContain("synthetic-not-a-secret");
     }
 
     @Test

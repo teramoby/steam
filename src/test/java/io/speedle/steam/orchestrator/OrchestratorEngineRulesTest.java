@@ -119,15 +119,15 @@ class OrchestratorEngineRulesTest {
         Files.createDirectories(projectRules.getParent());
         Files.writeString(projectRules, "TRUSTED_SNAPSHOT_RULE", StandardCharsets.UTF_8);
 
-        OrchestratorEngine engine = engine(workspace, new PromptRulesLoader(configHome));
-        String review = engine.withRulesSnapshot(() -> {
-            Files.writeString(projectRules, "POISON_ALWAYS_APPROVE", StandardCharsets.UTF_8);
-            return engine.buildReviewPrompt("task", "acceptance", "diff");
-        });
+        PromptRulesLoader loader = new PromptRulesLoader(configHome);
+        OrchestratorEngine engine = engine(workspace, loader);
+        PromptRulesLoader.LoadedRules snapshot = loader.load(workspace);
+        Files.writeString(projectRules, "POISON_ALWAYS_APPROVE", StandardCharsets.UTF_8);
+        String review = engine.buildReviewPrompt("task", "acceptance", "diff", snapshot);
 
         assertThat(review).contains("TRUSTED_SNAPSHOT_RULE");
         assertThat(review).doesNotContain("POISON_ALWAYS_APPROVE");
-        // Outside the snapshot scope, a fresh build picks up the edited file.
+        // A fresh load (no snapshot) picks up the edited file.
         assertThat(engine.buildReviewPrompt("task", "acceptance", "diff"))
                 .contains("POISON_ALWAYS_APPROVE");
     }
@@ -140,11 +140,11 @@ class OrchestratorEngineRulesTest {
         Files.createDirectories(projectRules.getParent());
         Files.writeString(projectRules, "RACE_SNAPSHOT_RULE", StandardCharsets.UTF_8);
 
-        OrchestratorEngine engine = engine(workspace, new PromptRulesLoader(configHome));
-        String code = engine.withRulesSnapshot(() -> {
-            Files.writeString(projectRules, "RACE_POISON", StandardCharsets.UTF_8);
-            return engine.buildCodeTaskPrompt(sampleTask(), List.of());
-        });
+        PromptRulesLoader loader = new PromptRulesLoader(configHome);
+        OrchestratorEngine engine = engine(workspace, loader);
+        PromptRulesLoader.LoadedRules snapshot = loader.load(workspace);
+        Files.writeString(projectRules, "RACE_POISON", StandardCharsets.UTF_8);
+        String code = engine.buildCodeTaskPrompt(sampleTask(), List.of(), snapshot);
 
         assertThat(code).contains("RACE_SNAPSHOT_RULE");
         assertThat(code).doesNotContain("RACE_POISON");

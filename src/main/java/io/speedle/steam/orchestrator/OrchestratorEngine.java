@@ -64,8 +64,6 @@ public final class OrchestratorEngine {
     private final WorktreeManager worktreeManager;
     private final ConsoleUi ui;
     private final PromptRulesLoader rulesLoader;
-    /** Per-run snapshot so mid-run writers cannot rewrite REVIEW guidance after CODE starts. */
-    private PromptRulesLoader.LoadedRules rulesSnapshot;
 
     public OrchestratorEngine(
             Path workspace,
@@ -220,16 +218,16 @@ public final class OrchestratorEngine {
     }
 
     public RunOutcome run(String goal, List<String> history, OrchestrationOptions opts) {
-        PromptRulesLoader.LoadedRules previousRules = rulesSnapshot;
-        rulesSnapshot = rulesLoader.load(workspace);
-        try {
-            return runWithRulesSnapshot(goal, history, opts);
-        } finally {
-            rulesSnapshot = previousRules;
-        }
+        // Snapshot once per run and pass explicitly — never store on the engine instance.
+        return runWithRulesSnapshot(goal, history, opts, rulesLoader.load(workspace));
     }
 
-    private RunOutcome runWithRulesSnapshot(String goal, List<String> history, OrchestrationOptions opts) {
+    private RunOutcome runWithRulesSnapshot(
+            String goal,
+            List<String> history,
+            OrchestrationOptions opts,
+            PromptRulesLoader.LoadedRules rules
+    ) {
         if (!opts.directSingleTask() && isLikelyPureQuestion(goal)) {
             ui.step("triage", "识别为只读探查/提问，直接路由至最擅长的探查 CLI");
             ExecutionResult ans = ask(goal, history, opts);
@@ -286,7 +284,8 @@ public final class OrchestratorEngine {
                 : Optional.empty();
         String runId = UUID.randomUUID().toString().substring(0, 8);
 
-        List<TaskExecutionRecord> records = executeDagWaves(taskPlan.tasks(), gitOpt.orElse(null), runId, opts);
+        List<TaskExecutionRecord> records = executeDagWaves(
+                taskPlan.tasks(), gitOpt.orElse(null), runId, opts, rules);
         boolean allOk = records.stream().allMatch(r -> r.approved() && r.merged());
 
         StringBuilder summary = new StringBuilder();
@@ -306,15 +305,6 @@ public final class OrchestratorEngine {
     }
 
     public ReviewVerdict reviewCurrentChanges(String baseRef, OrchestrationOptions opts) {
-        PromptRulesLoader.LoadedRules previousRules = rulesSnapshot;
-        try {
-            return reviewCurrentChangesWithRulesSnapshot(baseRef, opts);
-        } finally {
-            rulesSnapshot = previousRules;
-        }
-    }
-
-    private ReviewVerdict reviewCurrentChangesWithRulesSnapshot(String baseRef, OrchestrationOptions opts) {
         Optional<WorktreeManager.GitContext> gitOpt = worktreeManager.detectContext(workspace);
         if (gitOpt.isEmpty()) {
             throw new IllegalStateException("当前目录不是有效 Git 仓库，无法提取代码变更进行 Review");
@@ -324,9 +314,13 @@ public final class OrchestratorEngine {
         if (diff.isBlank()) {
             return new ReviewVerdict(ReviewVerdict.Decision.APPROVE, "当前工作区无待审查的差异变更。", List.of(), "none", "workspace");
         }
-        // Never let the revision under review steer its own REVIEW via a dirty .steam/rules.md.
-        rulesSnapshot = loadRulesForReview(repoRoot, baseRef);
-        String prompt = buildReviewPrompt("Current workspace changes", "Code is correct, safe, and free of regressions.", diff);
+        // Snapshot once per review call; never let the revision under review steer REVIEW.
+        PromptRulesLoader.LoadedRules rules = loadRulesForReview(repoRoot, baseRef);
+        String prompt = buildReviewPrompt(
+                "Current workspace changes",
+                "Code is correct, safe, and free of regressions.",
+                diff,
+                rules);
         String coord = explicitCoordinatorId(opts);
         StrengthRouter.RoutingCriteria criteria = coord == null
                 ? new StrengthRouter.RoutingCriteria(
@@ -470,31 +464,15 @@ public final class OrchestratorEngine {
 
     private record ProjectRulesGitPaths(String configuredRel, String contentRel) {}
 
-    /**
-     * Test helper mirroring the per-run snapshot scope used by {@link #run}, {@link #race}, and
-     * {@link #reviewCurrentChanges}.
-     */
-    <T> T withRulesSnapshot(java.util.concurrent.Callable<T> action) throws Exception {
-        PromptRulesLoader.LoadedRules previous = rulesSnapshot;
-        rulesSnapshot = rulesLoader.load(workspace);
-        try {
-            return action.call();
-        } finally {
-            rulesSnapshot = previous;
-        }
-    }
-
     public RaceOutcome race(String goal, OrchestrationOptions opts) {
-        PromptRulesLoader.LoadedRules previousRules = rulesSnapshot;
-        rulesSnapshot = rulesLoader.load(workspace);
-        try {
-            return raceWithRulesSnapshot(goal, opts);
-        } finally {
-            rulesSnapshot = previousRules;
-        }
+        return raceWithRulesSnapshot(goal, opts, rulesLoader.load(workspace));
     }
 
-    private RaceOutcome raceWithRulesSnapshot(String goal, OrchestrationOptions opts) {
+    private RaceOutcome raceWithRulesSnapshot(
+            String goal,
+            OrchestrationOptions opts,
+            PromptRulesLoader.LoadedRules rules
+    ) {
         StrengthRouter.RoutingCriteria criteria = new StrengthRouter.RoutingCriteria(
                 TaskPhase.CODE, goal, opts.allowedAgents(), null, null, null
         );
@@ -529,7 +507,8 @@ public final class OrchestratorEngine {
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<Callable<RaceOutcome.CandidateResult>> jobs = new ArrayList<>();
                 for (AgentSpec spec : contestants) {
-                    jobs.add(() -> runSingleRaceContestant(spec, goal, gitOpt.orElse(null), runId, baseSha, codeMode, opts, handles));
+                    jobs.add(() -> runSingleRaceContestant(
+                            spec, goal, gitOpt.orElse(null), runId, baseSha, codeMode, opts, handles, rules));
                 }
                 for (Future<RaceOutcome.CandidateResult> f : pool.invokeAll(jobs)) {
                     candidates.add(f.get());
@@ -614,7 +593,8 @@ public final class OrchestratorEngine {
             String baseSha,
             boolean codeMode,
             OrchestrationOptions opts,
-            Map<String, WorktreeManager.WorktreeHandle> handles
+            Map<String, WorktreeManager.WorktreeHandle> handles,
+            PromptRulesLoader.LoadedRules rules
     ) {
         Path execDir = workspace;
         WorktreeManager.WorktreeHandle handle = null;
@@ -626,7 +606,7 @@ public final class OrchestratorEngine {
             }
             String prompt = codeMode
                     ? buildCodeTaskPrompt(new TaskNode("race-" + spec.id(), summarizeGoal(goal), goal,
-                    "Deliver a clean, complete, verified solution.", List.of(), List.of(), ""), List.of())
+                    "Deliver a clean, complete, verified solution.", List.of(), List.of(), ""), List.of(), rules)
                     : buildExplorePrompt(goal, List.of());
 
             ModelOptions modelOptions = opts.workerOptions().getOrDefault(spec.id(), ModelOptions.EMPTY);
@@ -690,7 +670,8 @@ public final class OrchestratorEngine {
             List<TaskNode> tasks,
             WorktreeManager.GitContext gitCtx,
             String runId,
-            OrchestrationOptions opts
+            OrchestrationOptions opts,
+            PromptRulesLoader.LoadedRules rules
     ) {
         Map<String, TaskNode> byId = new LinkedHashMap<>();
         for (TaskNode t : tasks) {
@@ -760,7 +741,8 @@ public final class OrchestratorEngine {
                             handle = worktreeManager.createWorktree(gitCtx, runId, node.id(), waveBaseSha);
                             createdHandles.add(handle);
                         }
-                        TaskExecutionRecord rec = executeSingleTaskWithReview(node, gitCtx, handle, assignedPrefer, opts);
+                        TaskExecutionRecord rec = executeSingleTaskWithReview(
+                                node, gitCtx, handle, assignedPrefer, opts, rules);
                         return new WaveItemOutcome(node, rec, handle);
                     });
                 }
@@ -822,7 +804,8 @@ public final class OrchestratorEngine {
             WorktreeManager.GitContext gitCtx,
             WorktreeManager.WorktreeHandle handle,
             String assignedPrefer,
-            OrchestrationOptions opts
+            OrchestrationOptions opts,
+            PromptRulesLoader.LoadedRules rules
     ) {
         Path execDir = handle != null ? handle.worktreePath() : workspace;
         List<String> reviewFeedback = new ArrayList<>();
@@ -834,7 +817,7 @@ public final class OrchestratorEngine {
 
         for (int round = 1; round <= maxRounds; round++) {
             String hint = node.title() + " " + node.description() + " " + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
-            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback);
+            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer)
@@ -883,7 +866,8 @@ public final class OrchestratorEngine {
             }
 
             String diff = worktreeManager.diffAgainstBase(handle.worktreePath(), handle.baseSha(), 80_000);
-            String reviewPrompt = buildReviewPrompt(node.title() + "\n" + node.description(), node.acceptance(), diff);
+            String reviewPrompt = buildReviewPrompt(
+                    node.title() + "\n" + node.description(), node.acceptance(), diff, rules);
             StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
 
             ExecutionResult revRes = failover.executeWithFailover(
@@ -1282,12 +1266,19 @@ public final class OrchestratorEngine {
         return raw == null || raw.isBlank() ? null : raw.trim();
     }
 
+    /**
+     * Test helper: builds a CODE prompt using a fresh workspace rules load (not a run snapshot).
+     */
     String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback) {
+        return buildCodeTaskPrompt(node, reviewFeedback, rulesLoader.load(workspace));
+    }
+
+    String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback, PromptRulesLoader.LoadedRules rules) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
         sb.append("Do NOT run `git push` or switch branches (`steam` manages worktrees and branch merges).\n");
-        appendSharedRules(sb);
+        appendSharedRules(sb, rules);
         sb.append("\nTASK ID: ").append(node.id()).append("\n");
         sb.append("TITLE: ").append(node.title()).append("\n");
         sb.append("INSTRUCTIONS:\n").append(node.description()).append("\n\n");
@@ -1304,8 +1295,22 @@ public final class OrchestratorEngine {
         return sb.toString();
     }
 
+    /**
+     * Test helper: builds a REVIEW prompt using a fresh workspace rules load (not a run snapshot).
+     */
     String buildReviewPrompt(String taskSpec, String acceptance, String diff) {
-        PromptRulesLoader.LoadedRules loaded = activeRules();
+        return buildReviewPrompt(taskSpec, acceptance, diff, rulesLoader.load(workspace));
+    }
+
+    String buildReviewPrompt(
+            String taskSpec,
+            String acceptance,
+            String diff,
+            PromptRulesLoader.LoadedRules rules
+    ) {
+        PromptRulesLoader.LoadedRules loaded = rules == null
+                ? new PromptRulesLoader.LoadedRules(List.of(), "", false)
+                : rules;
         boolean hasRules = loaded.hasInjectableText();
         StringBuilder sb = new StringBuilder();
         sb.append("You are an independent heterogeneous code reviewer in `steam`.\n");
@@ -1326,13 +1331,8 @@ public final class OrchestratorEngine {
         return sb.toString();
     }
 
-    private PromptRulesLoader.LoadedRules activeRules() {
-        return rulesSnapshot != null ? rulesSnapshot : rulesLoader.load(workspace);
-    }
-
-    private void appendSharedRules(StringBuilder sb) {
-        PromptRulesLoader.LoadedRules loaded = activeRules();
-        if (!loaded.hasInjectableText()) {
+    private static void appendSharedRules(StringBuilder sb, PromptRulesLoader.LoadedRules loaded) {
+        if (loaded == null || !loaded.hasInjectableText()) {
             return;
         }
         appendSharedRulesContent(sb, loaded);

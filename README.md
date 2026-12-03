@@ -246,6 +246,7 @@ source <(steam completion)
 [
   {
     "id": "claude-a",
+    "enabled": true,
     "displayName": "Claude Code (account A)",
     "vendor": "anthropic",
     "executable": "claude",
@@ -256,6 +257,7 @@ source <(steam completion)
   },
   {
     "id": "claude-b",
+    "enabled": true,
     "displayName": "Claude Code (account B)",
     "vendor": "anthropic",
     "executable": "claude",

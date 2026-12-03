@@ -251,6 +251,7 @@ Register several entries that share one `executable` in the user-level `~/.confi
 [
   {
     "id": "claude-a",
+    "enabled": true,
     "displayName": "Claude Code (account A)",
     "vendor": "anthropic",
     "executable": "claude",
@@ -261,6 +262,7 @@ Register several entries that share one `executable` in the user-level `~/.confi
   },
   {
     "id": "claude-b",
+    "enabled": true,
     "displayName": "Claude Code (account B)",
     "vendor": "anthropic",
     "executable": "claude",

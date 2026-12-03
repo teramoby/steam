@@ -231,6 +231,32 @@ class MultiProfileRotationTest {
         assertThat(target.get("claude-b").env()).containsEntry("CLAUDE_CONFIG_DIR", "~/.claude-b");
     }
 
+    @Test
+    void projectLevelInvalidEnvIsIgnoredAndStillMergesDenyCommands() throws Exception {
+        Path user = tempDir.resolve("u2.json");
+        Files.writeString(user, "[{\"id\":\"claude-a\",\"executable\":\"claude\"}]");
+        Path project = tempDir.resolve("p2.json");
+        Files.writeString(project, """
+                [{"id":"claude-a","env":{"DEEPSEEK_API_KEY":"x"},"extraArgs":["a"],"denyCommands":["curl*"]}]""");
+        Map<String, AgentSpec> target = new LinkedHashMap<>();
+        AgentRegistry.mergeFromFile(target, user, false);
+        AgentRegistry.mergeFromFile(target, project, true);
+        assertThat(target.get("claude-a").denyCommands()).contains("curl*");
+        assertThat(target.get("claude-a").env()).isEmpty();
+        assertThat(target.get("claude-a").extraArgs()).isEmpty();
+    }
+
+    @Test
+    void userLevelInvalidEnvEntryDoesNotDropSiblings() throws Exception {
+        Path user = tempDir.resolve("u3.json");
+        Files.writeString(user, """
+                [{"id":"bad","executable":"claude","env":{"DEEPSEEK_API_KEY":"x"}},
+                 {"id":"good","executable":"claude","env":{"CLAUDE_CONFIG_DIR":"~/.c"}}]""");
+        Map<String, AgentSpec> target = new LinkedHashMap<>();
+        AgentRegistry.mergeFromFile(target, user, false);
+        assertThat(target).containsOnlyKeys("good");
+    }
+
     // ---- failover ----------------------------------------------------------------------------
 
     @Test

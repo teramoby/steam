@@ -76,6 +76,7 @@ Two optional fields select the profile:
 [
   {
     "id": "claude-a",
+    "enabled": true,
     "displayName": "Claude Code (account A)",
     "vendor": "anthropic",
     "executable": "claude",
@@ -86,6 +87,7 @@ Two optional fields select the profile:
   },
   {
     "id": "claude-b",
+    "enabled": true,
     "displayName": "Claude Code (account B)",
     "vendor": "anthropic",
     "executable": "claude",

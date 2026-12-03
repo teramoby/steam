@@ -211,11 +211,13 @@ public final class WorktreeManager {
                 if (merge.exitCode == 0) {
                     CmdOut mergedTarget = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
                     String mergedSha = localBranchHead(repo, baseBranch).orElse(null);
-                    // A hook or concurrent writer may cleanly advance the base on top of the verified
-                    // head; that still integrates the checked commit. Any reset or repoint is held.
+                    // A hook or concurrent writer may advance the base on top of the verified head with
+                    // commits that leave the checked tree unchanged; that still integrates exactly the
+                    // checked content. Any content change, reset or repoint is held.
                     if (mergedTarget.exitCode != 0 || !baseRef.equals(trimmed(mergedTarget.stdout))
                             || mergedSha == null
-                            || !(verifiedSha.equals(mergedSha) || containsCommit(repo, verifiedSha, mergedSha))) {
+                            || !(verifiedSha.equals(mergedSha) || (containsCommit(repo, verifiedSha, mergedSha)
+                                    && treesEqual(repo, verifiedSha, mergedSha)))) {
                         // Held items must not stay integrated: if the base ref was left at the verified
                         // head (e.g. a hook detached or switched HEAD), compare-and-swap it back. The CAS
                         // is a no-op when a concurrent writer already moved the ref elsewhere.
@@ -232,8 +234,13 @@ public final class WorktreeManager {
                                     + " moved to an unrelated commit and was not overwritten; inspect "
                                     + baseWorktree + " manually");
                         }
-                        // The base worktree had no tracked changes right before the merge, so re-attaching
-                        // HEAD and resetting to the checked base only discards the held merge content.
+                        // Only reset when the index and working tree hold exactly the verified tree, so
+                        // the reset discards the held merge content and nothing a concurrent writer made.
+                        if (!matchesTree(baseWorktree, verifiedSha)) {
+                            return new MergeResult(false, held
+                                    + "; the base worktree has unexpected tracked modifications and was not reset;"
+                                    + " inspect " + baseWorktree + " manually");
+                        }
                         if (!restoreBaseWorktree(baseWorktree, baseRef, baseSha)) {
                             return new MergeResult(false, held
                                     + "; automatic restoration of the base worktree failed; inspect "
@@ -253,6 +260,30 @@ public final class WorktreeManager {
         try {
             if (runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef)).exitCode != 0) return false;
             return runGit(baseWorktree, List.of("reset", "--hard", baseSha)).exitCode == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Fail-closed tree identity check: any git error or blank output counts as different. */
+    private boolean treesEqual(Path repo, String shaA, String shaB) {
+        try {
+            CmdOut a = runGit(repo, List.of("rev-parse", "--verify", "--quiet", shaA + "^{tree}"));
+            CmdOut b = runGit(repo, List.of("rev-parse", "--verify", "--quiet", shaB + "^{tree}"));
+            if (a.exitCode != 0 || b.exitCode != 0) return false;
+            String treeA = trimmed(a.stdout);
+            return !treeA.isEmpty() && treeA.equals(trimmed(b.stdout));
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** True only if both the index and the tracked working tree are identical to the commit's tree. */
+    private boolean matchesTree(Path worktree, String sha) {
+        try {
+            return runGit(worktree, List.of("diff", "--quiet", "--no-ext-diff", sha, "--")).exitCode == 0
+                    && runGit(worktree, List.of("diff", "--cached", "--quiet", "--no-ext-diff", sha, "--"))
+                    .exitCode == 0;
         } catch (RuntimeException e) {
             return false;
         }

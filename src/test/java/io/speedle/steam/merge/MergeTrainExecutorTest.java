@@ -116,6 +116,53 @@ class MergeTrainExecutorTest {
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 
+    @Test
+    void descendantAdvanceThatChangesContentIsHeldAndNotOverwritten() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Commit an unchecked content change on top of the fast-forwarded head.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "echo unchecked > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m unchecked\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/descendant-sha\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void concurrentTrackedEditInBaseWorktreeIsPreservedOnRollback() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Rewind the base ref and leave a concurrent edit to a tracked file in the base worktree.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git update-ref refs/heads/main ORIG_HEAD\n"
+                + "echo concurrent > shared.txt\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unexpected tracked modifications"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("concurrent\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
     private void assertBaseWorktreeRestored(String base) throws Exception {
         Files.writeString(repo.resolve(".git/info/exclude"), "test-hooks/\n.steam/\n");
         assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));

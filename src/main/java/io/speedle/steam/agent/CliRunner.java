@@ -377,8 +377,9 @@ public class CliRunner {
 
     /**
      * {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent;
-     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing. Neither
-     * path can re-introduce {@code DEEPSEEK_API_KEY}.
+     * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing.
+     * Only provider mode flags from the profile affect scrubbing. Neither path can
+     * re-introduce {@code DEEPSEEK_API_KEY}.
      */
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
                                    String home) {
@@ -387,9 +388,14 @@ public class CliRunner {
         if (workerSpec == null) {
             ChildEnvironment.scrub(env);
         } else {
-            IsolationPolicy.scrubWorkerEnvironment(workerSpec, env);
+            IsolationPolicy.scrubWorkerEnvironment(workerSpec, env,
+                    IsolationPolicy.withProfileProviderMode(profileSpec, env));
         }
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code
+        String extraPath = AgentRegistry.defaultSearchDirs().stream()
+                .map(Path::toString)
+                .collect(Collectors.joining(File.pathSeparator));
+        env.put("PATH", extraPath);
         if (profileSpec != null && !profileSpec.env().isEmpty()) {
             boolean switchesClaudeProfile = profileSpec.env().keySet().stream()
                     .anyMatch(k -> k.equalsIgnoreCase("CLAUDE_CONFIG_DIR"));
@@ -398,15 +404,45 @@ public class CliRunner {
                 env.keySet().removeIf(k -> CLAUDE_PARENT_AUTH_MARKERS.stream().anyMatch(k::equalsIgnoreCase));
             }
             for (Map.Entry<String, String> e : profileSpec.env().entrySet()) {
+                if ("PATH".equalsIgnoreCase(e.getKey())) {
+                    List<String> dirs = absolutePathEntries(e.getValue(), home);
+                    if (!dirs.isEmpty()) {
+                        String joined = String.join(File.pathSeparator, dirs);
+                        env.keySet().removeIf(k -> k.equalsIgnoreCase("PATH"));
+                        env.put("PATH", extraPath.isEmpty() ? joined : joined + File.pathSeparator + extraPath);
+                    }
+                    continue;
+                }
                 env.keySet().removeIf(k -> k.equalsIgnoreCase(e.getKey()));
                 env.put(e.getKey(), expandHome(e.getValue(), home));
             }
         }
-        String extraPath = AgentRegistry.defaultSearchDirs().stream()
-                .map(Path::toString)
-                .collect(Collectors.joining(File.pathSeparator));
-        env.put("PATH", extraPath);
         env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));
+    }
+
+    /**
+     * Absolute, de-duplicated entries of a profile {@code PATH}. Blank, relative and malformed
+     * entries are dropped so a profile cannot put the worker's working directory on the search path.
+     */
+    static List<String> absolutePathEntries(String value, String home) {
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> dirs = new java.util.LinkedHashSet<>();
+        for (String segment : value.split(Pattern.quote(File.pathSeparator), -1)) {
+            String entry = expandHome(segment.trim(), home);
+            if (entry == null || entry.isBlank()) {
+                continue;
+            }
+            try {
+                if (Path.of(entry).isAbsolute()) {
+                    dirs.add(entry);
+                }
+            } catch (java.nio.file.InvalidPathException ignored) {
+                // Malformed entries are dropped.
+            }
+        }
+        return List.copyOf(dirs);
     }
 
     private enum WaitOutcome { EXITED, TIMEOUT, STALLED }

@@ -18,6 +18,7 @@ import io.speedle.steam.router.FailoverExecutor;
 import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
 import io.speedle.steam.util.JsonExtractor;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -323,23 +324,21 @@ public final class OrchestratorEngine {
             throw new IllegalStateException("当前目录不是有效 Git 仓库，无法提取代码变更进行 Review");
         }
         Path repoRoot = gitOpt.get().repoRoot();
-        String diff = worktreeManager.workspaceDiff(repoRoot, baseRef, 80_000);
-        if (diff.isBlank()) {
+        WorktreeManager.WorkspaceDiff diffResult = worktreeManager.workspaceDiffWithSource(repoRoot, baseRef, 80_000);
+        if (diffResult.error() != null) {
+            return new ReviewVerdict(ReviewVerdict.Decision.REVISE, diffResult.error(), List.of(), "none", "workspace");
+        }
+        if (diffResult.diff().isBlank()) {
             return new ReviewVerdict(ReviewVerdict.Decision.APPROVE, "当前工作区无待审查的差异变更。", List.of(), "none", "workspace");
         }
         // Snapshot once per review call; never let the revision under review steer REVIEW.
-        PromptRulesLoader.LoadedRules rules = loadRulesForReview(repoRoot, baseRef);
+        PromptRulesLoader.LoadedRules rules = loadRulesForReview(repoRoot, baseRef, diffResult.reviewedHeadCommit());
         String prompt = buildReviewPrompt(
                 "Current workspace changes",
                 "Code is correct, safe, and free of regressions.",
-                diff,
+                diffResult.diff(),
                 rules);
-        String coord = explicitCoordinatorId(opts);
-        StrengthRouter.RoutingCriteria criteria = coord == null
-                ? new StrengthRouter.RoutingCriteria(
-                        TaskPhase.REVIEW, prompt, opts.allowedAgents(), blankToNull(opts.preferredAgent()), null, null)
-                : new StrengthRouter.RoutingCriteria(
-                        TaskPhase.REVIEW, prompt, coordinatorAllowed(opts), coord, null, null, coordinatorChain(opts));
+        StrengthRouter.RoutingCriteria criteria = coordinatorCriteria(TaskPhase.REVIEW, prompt, opts);
         ExecutionResult res = failover.executeWithFailover(criteria, prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
         String reviewer = res.agentId() == null ? "" : res.agentId();
         if (!res.isSuccess()) {
@@ -354,128 +353,39 @@ public final class OrchestratorEngine {
 
     /**
      * Loads rules for {@code steam review}. Never lets the revision under review steer REVIEW via
-     * its own {@code .steam/rules.md}: dirty/untracked workspace rules (including symlink targets)
-     * are replaced with the trusted {@code baseRef}/HEAD blob, and the clean-worktree {@code HEAD}
-     * fallback loads from {@code HEAD^} only (never {@code HEAD}).
+     * its own {@code .steam/rules.md}. Resolve the rules entirely in the trusted
+     * baseline tree of the diff, or in {@code HEAD^} when reviewing HEAD itself.
      */
-    private PromptRulesLoader.LoadedRules loadRulesForReview(Path repoRoot, String baseRef) {
-        Optional<ProjectRulesGitPaths> pathsOpt = projectRulesGitPaths(repoRoot);
-        if (pathsOpt.isEmpty()) {
-            // Cannot safely map workspace project rules into this repo — fail closed.
-            return rulesLoader.load(workspace, false, null);
-        }
-        ProjectRulesGitPaths paths = pathsOpt.get();
-
-        boolean reviewingHeadFallback = (baseRef == null || baseRef.isBlank())
-                && !worktreeManager.hasUncommittedChanges(repoRoot);
-        if (reviewingHeadFallback) {
-            // workspaceDiff fell back to reviewing HEAD itself — never load HEAD's project rules.
-            if (!worktreeManager.hasParentCommit(repoRoot)) {
-                return rulesLoader.load(workspace, false, null);
-            }
-            Optional<String> parentBody = worktreeManager.showFileAtRef(repoRoot, "HEAD^", paths.contentRel());
-            if (parentBody.isPresent()) {
-                return rulesLoader.load(workspace, false, parentBody.get());
-            }
-            return rulesLoader.load(workspace, false, null);
-        }
-
-        boolean dirty = worktreeManager.isPathDirtyRelativeTo(repoRoot, baseRef, paths.configuredRel())
-                || worktreeManager.isPathDirtyRelativeTo(repoRoot, baseRef, paths.contentRel());
-        if (!dirty) {
-            return rulesLoader.load(workspace);
-        }
-        String trustedRef = (baseRef != null && !baseRef.isBlank()) ? baseRef.trim() : "HEAD";
-        // Load the content path blob (symlink target), not the symlink blob text.
-        Optional<String> trustedBody = worktreeManager.showFileAtRef(repoRoot, trustedRef, paths.contentRel());
-        if (trustedBody.isPresent()) {
-            return rulesLoader.load(workspace, false, trustedBody.get());
-        }
-        return rulesLoader.load(workspace, false, null);
+    private PromptRulesLoader.LoadedRules loadRulesForReview(Path repoRoot, String baseRef,
+                                                            boolean reviewingHeadFallback) {
+        String trustedRef = reviewingHeadFallback ? "HEAD^"
+                : (baseRef == null || baseRef.isBlank()) ? "HEAD" : baseRef;
+        String trustedBody = repoRelativeRulesPath(repoRoot)
+                .flatMap(path -> worktreeManager.resolveTrustedBaseCommit(repoRoot, trustedRef)
+                        .flatMap(commit -> worktreeManager.showResolvedFileAtRef(repoRoot, commit, path)))
+                .orElse(null);
+        return rulesLoader.load(workspace, false, trustedBody);
     }
 
     /**
-     * Resolves the repo-relative configured project-rules path and the content path the loader
-     * would actually read (symlink target when the link stays inside the repo). Empty when the
-     * mapping is unsafe.
+     * Maps the workspace into the repo without looking up the rules path on disk.
      */
-    private Optional<ProjectRulesGitPaths> projectRulesGitPaths(Path repoRoot) {
-        Optional<String> configuredRelOpt = repoRelativePath(repoRoot, rulesLoader.projectFile(workspace));
-        if (configuredRelOpt.isEmpty()) {
-            return Optional.empty();
-        }
-        String configuredRel = configuredRelOpt.get();
-        Path configuredAbs = repoRoot.toAbsolutePath().normalize().resolve(configuredRel).normalize();
-        if (!Files.exists(configuredAbs) && !Files.exists(configuredAbs, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return Optional.of(new ProjectRulesGitPaths(configuredRel, configuredRel));
-        }
+    private Optional<String> repoRelativeRulesPath(Path repoRoot) {
         try {
-            Path realRepo = repoRoot.toRealPath();
-            Path realFile = configuredAbs.toRealPath();
-            if (!realFile.startsWith(realRepo) || !Files.isRegularFile(realFile)) {
-                return Optional.empty();
+            Path root = repoRoot.toAbsolutePath().normalize();
+            Path project = workspace.toAbsolutePath().normalize();
+            if (!project.startsWith(root)) {
+                // Git may canonicalize the workspace prefix (for example /var on macOS).
+                root = root.toRealPath();
+                project = project.toRealPath();
             }
-            String contentRel = realRepo.relativize(realFile).toString().replace('\\', '/');
-            if (contentRel.isBlank() || contentRel.startsWith("../") || contentRel.equals("..")) {
-                return Optional.empty();
-            }
-            return Optional.of(new ProjectRulesGitPaths(configuredRel, contentRel));
+            if (!project.startsWith(root)) return Optional.empty();
+            Path rel = root.relativize(rulesLoader.projectFile(project));
+            return Optional.of(rel.toString().replace(File.separatorChar, '/'));
         } catch (IOException | SecurityException | IllegalArgumentException e) {
             return Optional.empty();
         }
     }
-
-    /**
-     * Repo-relative path (forward slashes) for {@code absoluteOrWorkspacePath} inside
-     * {@code repoRoot}. Empty when the path cannot be safely contained in the repository.
-     */
-    private static Optional<String> repoRelativePath(Path repoRoot, Path absoluteOrWorkspacePath) {
-        if (repoRoot == null || absoluteOrWorkspacePath == null) {
-            return Optional.empty();
-        }
-        try {
-            Path absRepo = repoRoot.toAbsolutePath().normalize();
-            Path realRepo;
-            try {
-                realRepo = absRepo.toRealPath();
-            } catch (IOException e) {
-                realRepo = absRepo;
-            }
-            Path candidate = absoluteOrWorkspacePath.toAbsolutePath().normalize();
-            Path relBase = absRepo;
-            if (!candidate.startsWith(absRepo)) {
-                Path probe = candidate;
-                while (probe != null && !Files.exists(probe) && !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    probe = probe.getParent();
-                }
-                if (probe == null) {
-                    return Optional.empty();
-                }
-                Path realProbe = probe.toRealPath();
-                if (!realProbe.startsWith(realRepo)) {
-                    return Optional.empty();
-                }
-                Path realCandidate = realProbe;
-                if (!candidate.equals(probe)) {
-                    realCandidate = realProbe.resolve(probe.relativize(candidate)).normalize();
-                }
-                if (!realCandidate.startsWith(realRepo)) {
-                    return Optional.empty();
-                }
-                relBase = realRepo;
-                candidate = realCandidate;
-            }
-            String rel = relBase.relativize(candidate).toString().replace('\\', '/');
-            if (rel.isBlank() || rel.startsWith("../") || rel.equals("..") || rel.startsWith("/")) {
-                return Optional.empty();
-            }
-            return Optional.of(rel);
-        } catch (IOException | SecurityException | IllegalArgumentException e) {
-            return Optional.empty();
-        }
-    }
-
-    private record ProjectRulesGitPaths(String configuredRel, String contentRel) {}
 
     public RaceOutcome race(String goal, OrchestrationOptions opts) {
         return raceWithRulesSnapshot(goal, opts, rulesLoader.load(workspace));
@@ -487,7 +397,7 @@ public final class OrchestratorEngine {
             PromptRulesLoader.LoadedRules rules
     ) {
         StrengthRouter.RoutingCriteria criteria = new StrengthRouter.RoutingCriteria(
-                TaskPhase.CODE, goal, opts.allowedAgents(), null, null, null
+                TaskPhase.CODE, goal, opts.allowedAgents(), null, null, null, List.of(), explicitSelections(opts)
         );
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         int count = Math.min(Math.max(2, opts.raceCompetitors()), ranked.size());
@@ -550,9 +460,10 @@ public final class OrchestratorEngine {
                 StrengthRouter.RoutingCriteria judgeCriteria = (coord != null && !coordCompeted)
                         ? new StrengthRouter.RoutingCriteria(
                                 TaskPhase.JUDGE, goal, coordinatorAllowed(opts), coord,
-                                firstContestant, firstVendor, coordinatorChain(opts))
+                                firstContestant, firstVendor, coordinatorChain(opts), explicitSelections(opts))
                         : new StrengthRouter.RoutingCriteria(
-                                TaskPhase.JUDGE, goal, Set.of(), null, firstContestant, firstVendor);
+                                TaskPhase.JUDGE, goal, Set.of(), null, firstContestant, firstVendor,
+                                List.of(), explicitSelections(opts));
                 ExecutionResult judgeRes = failover.executeWithFailover(
                         judgeCriteria, judgePrompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
                 judgeId = judgeRes.agentId();
@@ -736,7 +647,8 @@ public final class OrchestratorEngine {
             // Distribute parallel tasks across distinct healthy Workers when the user didn't pin one.
             Set<String> codeAllowed = codeAllowedAgents(opts);
             List<StrengthRouter.ScoredAgent> healthyCoders = router.rankCandidates(
-                    new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", codeAllowed, null, null, null)
+                    new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", codeAllowed, null, null, null,
+                            List.of(), explicitSelections(opts))
             );
 
             record WaveItemOutcome(TaskNode node, TaskExecutionRecord record, WorktreeManager.WorktreeHandle handle) {}
@@ -834,7 +746,7 @@ public final class OrchestratorEngine {
             String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
-                    codePreferenceChain(opts, assignedPrefer)
+                    codePreferenceChain(opts, assignedPrefer), explicitSelections(opts)
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
@@ -1083,6 +995,7 @@ public final class OrchestratorEngine {
 
     private String describeWorkerPool(OrchestrationOptions opts) {
         Set<String> workers = opts.workerAgents() == null ? Set.of() : opts.workerAgents();
+        Set<String> explicit = explicitSelections(opts);
         long now = Instant.now().getEpochSecond();
         StringBuilder sb = new StringBuilder();
         for (AgentHealth health : registry.inspectFast()) {
@@ -1090,6 +1003,9 @@ public final class OrchestratorEngine {
                 continue;
             }
             AgentSpec spec = health.spec();
+            if (registry.requiresExplicitSelection(spec.id()) && !explicit.contains(spec.id())) {
+                continue;
+            }
             if (!workers.isEmpty() && !containsId(workers, spec.id())) {
                 continue;
             }
@@ -1100,6 +1016,21 @@ public final class OrchestratorEngine {
                     .append('\n');
         }
         return sb.toString();
+    }
+
+    // Use the effective roster, which has already been checked against project-level selections.
+    // Planner-provided task assignments can rank eligible Workers but cannot authorize profiles.
+    private Set<String> explicitSelections(OrchestrationOptions opts) {
+        Set<String> selected = new LinkedHashSet<>(opts.allowedAgents());
+        selected.addAll(opts.workerAgents());
+        selected.addAll(opts.backupCoordinators());
+        selected.add(opts.coordinatorAgent());
+        selected.add(opts.preferredAgent());
+        Set<String> canonical = new LinkedHashSet<>();
+        for (String id : selected) {
+            registry.findSpec(id).ifPresent(spec -> canonical.add(spec.id()));
+        }
+        return canonical;
     }
 
     private StrengthRouter.RoutingCriteria coordinatorCriteria(
@@ -1114,7 +1045,8 @@ public final class OrchestratorEngine {
                 coordinatorPreferred(opts),
                 null,
                 null,
-                coordinatorChain(opts)
+                coordinatorChain(opts),
+                explicitSelections(opts)
         );
     }
 
@@ -1128,10 +1060,11 @@ public final class OrchestratorEngine {
         if (coord != null && (lastAuthor == null || !coord.equalsIgnoreCase(lastAuthor))) {
             return new StrengthRouter.RoutingCriteria(
                     TaskPhase.REVIEW, hint, coordinatorAllowed(opts), coord,
-                    lastAuthor, lastAuthorVendor, coordinatorChain(opts));
+                    lastAuthor, lastAuthorVendor, coordinatorChain(opts), explicitSelections(opts));
         }
         return new StrengthRouter.RoutingCriteria(
-                TaskPhase.REVIEW, hint, opts.allowedAgents(), null, lastAuthor, lastAuthorVendor);
+                TaskPhase.REVIEW, hint, opts.allowedAgents(), null, lastAuthor, lastAuthorVendor,
+                List.of(), explicitSelections(opts));
     }
 
     private String explicitCoordinatorId(OrchestrationOptions opts) {
@@ -1274,10 +1207,6 @@ public final class OrchestratorEngine {
             }
         }
         return false;
-    }
-
-    private static String blankToNull(String raw) {
-        return raw == null || raw.isBlank() ? null : raw.trim();
     }
 
     /**

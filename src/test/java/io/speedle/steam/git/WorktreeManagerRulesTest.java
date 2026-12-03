@@ -3,6 +3,7 @@ package io.speedle.steam.git;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.speedle.steam.agent.PromptRulesLoader;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -45,6 +47,121 @@ class WorktreeManagerRulesTest {
                 .isLessThanOrEqualTo(PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4);
         assertThat(body.get()).startsWith("HEAD");
         assertThat(body.get()).doesNotContain("never-reached-tail");
+    }
+
+    @Test
+    void trustedTreeResolutionRejectsEscapingAndCyclicLinks() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-links"));
+        initRepo(repo);
+        Path steam = Files.createDirectories(repo.resolve(".steam"));
+        try {
+            Files.createSymbolicLink(steam.resolve("escape.md"), Path.of("../../repo-links/README.md"));
+            Files.createSymbolicLink(steam.resolve("cycle.md"), Path.of("cycle.md"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        git(repo, "add", ".steam");
+        git(repo, "commit", "-m", "add invalid links");
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", ".steam/escape.md")).isEmpty();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", ".steam/cycle.md")).isEmpty();
+    }
+
+    @Test
+    void trustedTreeResolutionRejectsAbsoluteLinkTarget() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-abs"));
+        initRepo(repo);
+        Path steam = Files.createDirectories(repo.resolve(".steam"));
+        try {
+            Files.createSymbolicLink(steam.resolve("abs.md"), Path.of("/etc/passwd"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        git(repo, "add", ".steam");
+        git(repo, "commit", "-m", "add absolute link");
+
+        assertThat(new WorktreeManager().showResolvedFileAtRef(repo, "HEAD", ".steam/abs.md")).isEmpty();
+    }
+
+    @Test
+    void trustedTreeResolutionRejectsEscapeThroughSymlinkedDirectory() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-dirlink"));
+        initRepo(repo);
+        Path nested = Files.createDirectories(repo.resolve("nested"));
+        Path steam = Files.createDirectories(repo.resolve(".steam"));
+        try {
+            Files.createSymbolicLink(nested.resolve("escape.md"), Path.of("../../outside.md"));
+            Files.createSymbolicLink(steam.resolve("linked"), Path.of("../nested"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        Files.writeString(tempDir.resolve("outside.md"), "outside\n", StandardCharsets.UTF_8);
+        git(repo, "add", "nested", ".steam");
+        git(repo, "commit", "-m", "add directory link");
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", ".steam/linked/escape.md")).isEmpty();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", "nested/escape.md")).isEmpty();
+    }
+
+    @Test
+    void trustedTreeResolutionFailsClosedOnNullRootOrPath() {
+        WorktreeManager.BoundedGitRunner noGit = (cwd, args, limit) -> {
+            throw new AssertionError("Git must not run: " + args);
+        };
+
+        assertThat(WorktreeManager.showResolvedFileAtRef(null, "HEAD", "rules.md", noGit)).isEmpty();
+        assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", null, noGit)).isEmpty();
+        assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, null, "rules.md", noGit)).isEmpty();
+        assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, " ", "rules.md", noGit)).isEmpty();
+        assertThat(new WorktreeManager().showResolvedFileAtRef(null, "HEAD", "rules.md")).isEmpty();
+        assertThat(new WorktreeManager().showResolvedFileAtRef(tempDir, "HEAD", null)).isEmpty();
+    }
+
+    @Test
+    void trustedTreeResolutionFailsClosedWhenGitReturnsNoStdout() {
+        for (int exitCode : List.of(128, 0)) {
+            var missingOutput = new WorktreeManager.CmdOut(exitCode, null, "");
+            var tree = new WorktreeManager.CmdOut(0, "tree-sha\n", "");
+            var entry = new WorktreeManager.CmdOut(0, "120000 blob link-sha\trules.md\0", "");
+
+            assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", "rules.md",
+                    (cwd, args, limit) -> switch (args.getFirst()) {
+                        case "rev-parse" -> tree;
+                        case "--literal-pathspecs" -> missingOutput;
+                        default -> throw new AssertionError("Unexpected Git command: " + args);
+                    })).isEmpty();
+
+            assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", "rules.md",
+                    (cwd, args, limit) -> switch (args.getFirst()) {
+                        case "rev-parse" -> tree;
+                        case "--literal-pathspecs" -> entry;
+                        case "cat-file" -> missingOutput;
+                        default -> throw new AssertionError("Unexpected Git command: " + args);
+                    })).isEmpty();
+        }
+    }
+
+    @Test
+    void trustedTreeResolutionCountsComponentsAddedBySymlinks() {
+        for (int depth : List.of(126, 127)) {
+            String target = "dir/".repeat(depth) + "rules.md";
+            Optional<String> result = WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", "link.md",
+                    (cwd, args, limit) -> switch (args.getFirst()) {
+                        case "rev-parse" -> new WorktreeManager.CmdOut(0, "tree-sha\n", "");
+                        case "--literal-pathspecs" -> {
+                            String path = args.getLast();
+                            String entry = path.equals("link.md") ? "120000 blob link-sha"
+                                    : path.equals(target) ? "100644 blob rules-sha" : "040000 tree dir-sha";
+                            yield new WorktreeManager.CmdOut(0, entry + "\t" + path + "\0", "");
+                        }
+                        case "cat-file" -> new WorktreeManager.CmdOut(0,
+                                args.getLast().equals("link-sha") ? target : "trusted rules", "");
+                        default -> throw new AssertionError("Unexpected Git command: " + args);
+                    });
+            assertThat(result).isEqualTo(depth == 126 ? Optional.of("trusted rules") : Optional.empty());
+        }
     }
 
     @Test

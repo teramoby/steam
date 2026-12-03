@@ -1,0 +1,72 @@
+package io.speedle.steam.agent;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.AgentSpec.EnvScrub;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class AgentSpecIsolationCompatTest {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    @TempDir
+    Path tmp;
+
+    @Test
+    void legacyJsonDeserializesWithDefaults() throws Exception {
+        AgentSpec spec = MAPPER.readValue(
+                "{\"id\":\"x\",\"executable\":\"x\",\"writeArgs\":[\"-p\"],\"enabled\":true,\"future\":1}",
+                AgentSpec.class);
+        assertThat(spec.deniedTools()).isNull();
+        assertThat(spec.denyCommands()).isNull();
+        assertThat(spec.passEnv()).isNull();
+        assertThat(spec.envScrub()).isEqualTo(EnvScrub.DEFAULT);
+    }
+
+    @Test
+    void newFieldsRoundTrip() throws Exception {
+        AgentSpec spec = MAPPER.readValue("{\"id\":\"x\",\"executable\":\"x\",\"enabled\":true,"
+                + "\"denyCommands\":[\"rm -rf*\"],\"deniedTools\":[],\"passEnv\":[\"X_*\"],\"envScrub\":\"OFF\"}",
+                AgentSpec.class);
+        AgentSpec back = MAPPER.readValue(MAPPER.writeValueAsString(spec), AgentSpec.class);
+        assertThat(back).isEqualTo(spec);
+        assertThat(back.deniedTools()).isEmpty();
+        assertThat(back.envScrub()).isEqualTo(EnvScrub.OFF);
+    }
+
+    @Test
+    void blankAndControlCharacterEntriesAreRejected() {
+        assertThatThrownBy(() -> MAPPER.readValue("{\"id\":\"x\",\"denyCommands\":[\" \"]}", AgentSpec.class))
+                .hasMessageContaining("denyCommands");
+        assertThatThrownBy(() -> MAPPER.readValue("{\"id\":\"x\",\"passEnv\":[\"A\\nB\"]}", AgentSpec.class))
+                .hasMessageContaining("passEnv");
+    }
+
+    @Test
+    void overrideOfBuiltInInheritsPassEnvUnlessSetExplicitly() throws Exception {
+        Path ws = Files.createDirectories(tmp.resolve("ws/.steam"));
+        Files.writeString(ws.resolve("agents.json"), "[{\"id\":\"claude\",\"executable\":\"claude\","
+                + "\"writeArgs\":[\"-p\"],\"enabled\":true},"
+                + "{\"id\":\"codex\",\"executable\":\"codex\",\"writeArgs\":[\"-\"],\"enabled\":true,\"passEnv\":[]}]");
+        AgentRegistry registry = new AgentRegistry(null, ws.getParent());
+        assertThat(registry.findSpec("claude").orElseThrow().passEnv()).containsExactly("ANTHROPIC_*", "CLAUDE_*");
+        assertThat(registry.findSpec("codex").orElseThrow().passEnv()).isEmpty();
+    }
+
+    @Test
+    void visibilityDescribesPostureWithoutEnvironmentData() {
+        AgentSpec claude = BuiltInAgents.defaults().getFirst();
+        assertThat(IsolationPolicy.summary(claude)).isEqualTo("env:strict deny:native");
+        assertThat(IsolationPolicy.describe(claude)).containsEntry("enforcement", "native")
+                .containsEntry("nativeMechanism", "--disallowedTools").containsEntry("envScrub", "DEFAULT");
+        AgentSpec codex = BuiltInAgents.defaults().get(1);
+        assertThat(IsolationPolicy.describe(codex)).containsEntry("enforcement", "sandbox");
+        assertThat(IsolationPolicy.describe(codex).toString()).doesNotContain(System.getProperty("user.home"));
+    }
+}

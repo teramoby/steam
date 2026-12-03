@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CliRunner;
+import io.speedle.steam.agent.IsolationPolicy;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.TeamConfigStore;
 import io.speedle.steam.model.AgentHealth;
@@ -456,6 +457,7 @@ public final class SteamCommand implements Callable<Integer> {
                     m.put("strengths", h.spec().strengths());
                     m.put("specialties", h.spec().specialties());
                     m.put("cooldown", h.cooldown());
+                    m.put("isolation", IsolationPolicy.describe(h.spec()));
                     if (liveProbe.containsKey(h.spec().id())) {
                         m.put("probe", liveProbe.get(h.spec().id()));
                     }
@@ -494,6 +496,7 @@ public final class SteamCommand implements Callable<Integer> {
                         scores,
                         ver,
                         h.resolvedPath() == null ? "-" : h.resolvedPath());
+                System.out.println("          isolation: " + IsolationPolicy.summary(h.spec()));
             }
             return 0;
         }

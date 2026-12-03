@@ -258,7 +258,12 @@ public final class AgentRegistry {
             if (custom != null) {
                 for (AgentSpec spec : custom) {
                     if (spec != null && spec.id() != null && !spec.id().isBlank()) {
-                        target.put(spec.id().trim().toLowerCase(), spec);
+                        String key = spec.id().trim().toLowerCase();
+                        if (spec.passEnv() == null && BuiltInAgents.passEnvFor(key) != null) {
+                            // An override keeps the built-in's own auth variables unless it sets passEnv.
+                            spec = spec.withPassEnv(BuiltInAgents.passEnvFor(key));
+                        }
+                        target.put(key, spec);
                     }
                 }
             }

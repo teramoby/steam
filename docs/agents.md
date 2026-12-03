@@ -14,7 +14,7 @@ Steam treats each local coding CLI as an `AgentSpec`. The built-in specs are in 
 
 ## AgentSpec
 
-An `AgentSpec` has `id`, `displayName`, `vendor`, `executable`, `readOnlyArgs` (used outside `CODE`), `writeArgs` (used for `CODE`), `versionArgs` (default `--version`), `modelFlag`, `defaultModel`, `strengths` (0-100 per phase, 70 when omitted), `specialties` (keywords), `enabled` and an optional `effort` declaration.
+An `AgentSpec` has `id`, `displayName`, `vendor`, `executable`, `readOnlyArgs` (used outside `CODE`), `writeArgs` (used for `CODE`), `versionArgs` (default `--version`), `modelFlag`, `defaultModel`, `strengths` (0-100 per phase, 70 when omitted), `specialties` (keywords), `enabled`, an optional `effort` declaration and the optional isolation fields `deniedTools`, `denyCommands`, `passEnv` and `envScrub` (see Isolation).
 
 If an argument list contains `{prompt}`, the prompt replaces that token. Otherwise the prompt is written to the process's standard input. When a model is configured, `modelFlag` and the model are added to the command line.
 
@@ -66,6 +66,32 @@ An agent is healthy when it is enabled, installed and not in a cooldown.
 ## Running a CLI
 
 `CliRunner` starts the process in the target directory, writes the prompt on a virtual thread, reads stdout and stderr on separate virtual threads so neither pipe can fill, strips ANSI escape codes and enforces the step timeout (`--timeout`, default 300 seconds). On timeout it terminates the process and its descendants.
+
+## Isolation
+
+Worker invocations (`CODE` phase with write access) run with a reduced environment and a deny list. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), version checks and `--probe` keep the previous environment and receive no deny arguments, so `git diff`, `git log` and `gh pr view` keep working.
+
+**Environment.** A worker does not inherit common host credentials: `GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `ARK_API_KEY`, `SSH_AUTH_SOCK`, `AWS_*`, `AZURE_*`, `GCP_*`, `CF_*`, `CLOUDFLARE_*` and any name containing a `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` or `CREDENTIAL` word. `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, `JAVA_HOME`, `XDG_*` and other toolchain variables are kept. `DEEPSEEK_API_KEY` is removed for every child process and cannot be re-enabled.
+
+Each built-in agent keeps the variables its own CLI uses for authentication (for example `ANTHROPIC_*` and `CLAUDE_*` for `claude`, `OPENAI_*` and `CODEX_*` for `codex`). Users who sign in through the CLI's own login need none of them. To pass more variables:
+
+- `passEnv` in an `agents.json` entry: exact names or `PREFIX_*` globs. An entry that overrides a built-in `id` and omits `passEnv` inherits the built-in list; `[]` clears it.
+- `STEAM_PASS_ENV=NAME1,PREFIX_*` in the environment that starts `steam`, for all workers.
+- `"envScrub": "OFF"` disables worker scrubbing for one agent. `DEEPSEEK_API_KEY` is still removed.
+
+**Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. When omitted, the default list applies: destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`. Your entries are added to the default list. An explicit empty list turns the default off.
+
+| Agent | Enforcement |
+| --- | --- |
+| `claude` | `--disallowedTools=...` |
+| `agy` | `--settings` with `permissions.deny` rules |
+| `gemini` | `--policy` with a temporary policy file outside the worktree, deleted after the run |
+| `codex` | The `workspace-write` sandbox in the default write template |
+| `kiro`, `cursor`, `dsh`, custom | No native deny option; the worker prompt carries binding guardrails |
+
+Every worker prompt starts with the same guardrail text. These measures reduce risk but are not a security boundary: command patterns are prefix matches and a determined process can evade them. The boundaries that matter are the missing credentials, the sandbox where one exists, coordinator review before merge and branch protection on the remote.
+
+`steam agents` shows an `isolation:` line per agent, and `steam agents --json` an `isolation` object with the enforcement mode, rule counts and `passEnv` patterns. It never prints environment names or values.
 
 ## Failures and cooldowns
 

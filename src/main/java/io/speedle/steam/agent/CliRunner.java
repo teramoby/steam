@@ -82,23 +82,29 @@ public final class CliRunner {
             );
         }
 
-        boolean usesPromptArg = template.contains(PROMPT_TOKEN);
-        List<String> cmd = new ArrayList<>();
-        cmd.add(resolved.get().toString());
+        boolean worker = IsolationPolicy.isWorker(phase, allowWrite);
+        String effectivePrompt = prompt;
+        if (worker && prompt != null) {
+            effectivePrompt = IsolationPolicy.guardrailPreamble(spec) + prompt;
+        }
+        String home = System.getProperty("user.home");
+        String xdg = System.getenv("XDG_CONFIG_HOME");
+        List<String> nativeDeny = worker ? nativeDenyArguments(spec, home, xdg) : List.of();
+        boolean geminiPolicy = worker && "gemini".equals(IsolationPolicy.key(spec));
+        String policyToml = geminiPolicy ? IsolationPolicy.geminiPolicyToml(
+                IsolationPolicy.effectiveDenyCommands(spec), IsolationPolicy.effectiveDeniedTools(spec),
+                home, xdg) : null;
 
-        int firstOption = 0;
-        if (!template.isEmpty() && !template.getFirst().startsWith("-") && !PROMPT_TOKEN.equals(template.getFirst())) {
-            cmd.add(template.getFirst()); // e.g. codex exec or kiro chat
-            firstOption = 1;
-        }
-        cmd.addAll(selection.tokens());
-        for (String arg : template.subList(firstOption, template.size())) {
-            cmd.add(PROMPT_TOKEN.equals(arg) ? prompt : arg);
-        }
+        boolean usesPromptArg = template.contains(PROMPT_TOKEN);
+        List<String> cmd = buildCommand(resolved.get(), template, selection.tokens(), nativeDeny,
+                effectivePrompt);
+        int denyInsertAt = 1 + firstOptionIndex(template) + selection.tokens().size() + nativeDeny.size();
+        final String stdinPrompt = effectivePrompt;
 
         long startNanos = System.nanoTime();
         Process process = null;
         Path dshPatch = null;
+        Path policyFile = null;
         ExecutorService ioPool = Executors.newVirtualThreadPerTaskExecutor();
         Future<?> stdinWriter = null;
         try {
@@ -107,19 +113,24 @@ public final class CliRunner {
                 DshOverlay.write(dshPatch, selection.dshConfig());
                 cmd.addAll(dshInsertAt, List.of("--patch", dshPatch.toString()));
             }
+            if (policyToml != null) {
+                policyFile = Files.createTempFile("steam-gemini-", ".policy.toml"); // owner-only, outside the worktree
+                Files.writeString(policyFile, policyToml, StandardCharsets.UTF_8);
+                cmd.addAll(denyInsertAt, List.of("--policy", policyFile.toString()));
+            }
             ProcessBuilder pb = new ProcessBuilder(cmd);
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
             }
-            prepareEnvironment(pb.environment());
+            prepareEnvironment(pb.environment(), worker ? spec : null);
 
             process = pb.start();
             final Process procRef = process;
 
             stdinWriter = ioPool.submit(() -> {
                 try (OutputStream os = procRef.getOutputStream()) {
-                    if (!usesPromptArg && prompt != null) {
-                        os.write(prompt.getBytes(StandardCharsets.UTF_8));
+                    if (!usesPromptArg && stdinPrompt != null) {
+                        os.write(stdinPrompt.getBytes(StandardCharsets.UTF_8));
                         os.flush();
                     }
                 } catch (Exception ignored) {
@@ -198,6 +209,13 @@ public final class CliRunner {
                     dshPatch.toFile().deleteOnExit();
                 }
             }
+            if (policyFile != null) {
+                try {
+                    Files.deleteIfExists(policyFile);
+                } catch (IOException e) {
+                    policyFile.toFile().deleteOnExit();
+                }
+            }
             ioPool.shutdownNow();
             try {
                 ioPool.awaitTermination(3, TimeUnit.SECONDS);
@@ -205,6 +223,47 @@ public final class CliRunner {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    private static int firstOptionIndex(List<String> template) {
+        return !template.isEmpty() && !template.getFirst().startsWith("-")
+                && !PROMPT_TOKEN.equals(template.getFirst()) ? 1 : 0;
+    }
+
+    /** Native deny-list tokens for CLIs that accept them inline (claude, agy). */
+    static List<String> nativeDenyArguments(AgentSpec spec, String home, String xdgConfigHome) {
+        List<String> commands = IsolationPolicy.effectiveDenyCommands(spec);
+        List<String> tools = IsolationPolicy.effectiveDeniedTools(spec);
+        switch (IsolationPolicy.key(spec)) {
+            case "claude" -> {
+                String token = IsolationPolicy.claudeDisallowedTools(commands, tools);
+                return token == null ? List.of() : List.of(token);
+            }
+            case "agy" -> {
+                String json = IsolationPolicy.agySettingsJson(commands, tools, home, xdgConfigHome);
+                return json == null ? List.of() : List.of("--settings", json);
+            }
+            default -> {
+                return List.of();
+            }
+        }
+    }
+
+    /** Assembles argv: executable, optional subcommand, provider tokens, deny tokens, template. */
+    static List<String> buildCommand(Path executable, List<String> template, List<String> providerTokens,
+                                     List<String> denyTokens, String prompt) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(executable.toString());
+        int firstOption = firstOptionIndex(template);
+        if (firstOption == 1) {
+            cmd.add(template.getFirst()); // e.g. codex exec or kiro chat
+        }
+        cmd.addAll(providerTokens);
+        cmd.addAll(denyTokens);
+        for (String arg : template.subList(firstOption, template.size())) {
+            cmd.add(PROMPT_TOKEN.equals(arg) ? prompt : arg);
+        }
+        return cmd;
     }
 
     private static String modelUnavailableMessage(AgentSpec spec, ModelOptions options) {
@@ -232,9 +291,18 @@ public final class CliRunner {
     }
 
     static void prepareEnvironment(Map<String, String> env) {
+        prepareEnvironment(env, null);
+    }
+
+    /** {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent. */
+    static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec) {
         env.put("GIT_TERMINAL_PROMPT", "0");
         env.put("NO_COLOR", "1");
-        ChildEnvironment.scrub(env);
+        if (workerSpec == null) {
+            ChildEnvironment.scrub(env);
+        } else {
+            IsolationPolicy.scrubWorkerEnvironment(workerSpec, env);
+        }
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code
         String extraPath = AgentRegistry.defaultSearchDirs().stream()
                 .map(Path::toString)

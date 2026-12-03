@@ -93,6 +93,10 @@ Steam does not add a global, cross-workspace persistent user transcript. Source 
 
 Details: [architecture](docs/architecture.md), [agents](docs/agents.md), [router](docs/router.md).
 
+## Worker isolation
+
+Workers (the `CODE` phase) do not inherit host credentials such as `GH_TOKEN`, `AWS_*`, `NPM_TOKEN` or `SSH_AUTH_SOCK`, and run under a deny list for destructive Git/GitHub actions, nested agent CLIs and edits to host configuration files. `DEEPSEEK_API_KEY` is removed for every child process. Each built-in CLI keeps its own authentication variables; add more with `passEnv` in `agents.json` or `STEAM_PASS_ENV=NAME,PREFIX_*`, or set `"envScrub": "OFF"` for one agent. Native deny arguments are used for `claude`, `agy` and `gemini`, the sandbox for `codex`, and prompt guardrails for the rest. These are defence in depth, not a security boundary. `steam agents` shows each agent's isolation posture. See [docs/agents.md](docs/agents.md#isolation).
+
 ## Features
 
 1. **Automatic CLI discovery (`steam agents` / `steam doctor`)**

@@ -24,7 +24,11 @@ public record AgentSpec(
         Map<TaskPhase, Integer> strengths,
         List<String> specialties,
         boolean enabled,
-        EffortSpec effort
+        EffortSpec effort,
+        List<String> deniedTools,
+        List<String> denyCommands,
+        List<String> passEnv,
+        EnvScrub envScrub
 ) {
     public AgentSpec {
         readOnlyArgs = readOnlyArgs == null ? List.of() : List.copyOf(readOnlyArgs);
@@ -32,6 +36,46 @@ public record AgentSpec(
         versionArgs = versionArgs == null ? List.of("--version") : List.copyOf(versionArgs);
         strengths = strengths == null ? Map.of() : Map.copyOf(strengths);
         specialties = specialties == null ? List.of() : List.copyOf(specialties);
+        // null means "use the global default policy"; an explicit empty list means "none".
+        deniedTools = cleanRules("deniedTools", deniedTools);
+        denyCommands = cleanRules("denyCommands", denyCommands);
+        passEnv = cleanRules("passEnv", passEnv);
+        envScrub = envScrub == null ? EnvScrub.DEFAULT : envScrub;
+    }
+
+    /** Whether worker subprocesses of this agent get credential-scrubbed environments. */
+    public enum EnvScrub { DEFAULT, OFF }
+
+    private static List<String> cleanRules(String field, List<String> values) {
+        if (values == null) {
+            return null;
+        }
+        for (String v : values) {
+            if (v == null || v.isBlank()) {
+                throw new IllegalArgumentException(field + " must not contain blank entries");
+            }
+            for (int i = 0; i < v.length(); i++) {
+                if (Character.isISOControl(v.charAt(i))) {
+                    throw new IllegalArgumentException(field + " must not contain control characters");
+                }
+            }
+        }
+        return List.copyOf(values);
+    }
+
+    public AgentSpec(String id, String displayName, String vendor, String executable,
+                     List<String> readOnlyArgs, List<String> writeArgs, List<String> versionArgs,
+                     String modelFlag, String defaultModel, Map<TaskPhase, Integer> strengths,
+                     List<String> specialties, boolean enabled, EffortSpec effort) {
+        this(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs, modelFlag,
+                defaultModel, strengths, specialties, enabled, effort, null, null, null, null);
+    }
+
+    /** Returns a copy with {@code passEnv} replaced. */
+    public AgentSpec withPassEnv(List<String> newPassEnv) {
+        return new AgentSpec(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,
+                modelFlag, defaultModel, strengths, specialties, enabled, effort, deniedTools,
+                denyCommands, newPassEnv, envScrub);
     }
 
     public AgentSpec(String id, String displayName, String vendor, String executable,
@@ -39,7 +83,7 @@ public record AgentSpec(
                      String modelFlag, String defaultModel, Map<TaskPhase, Integer> strengths,
                      List<String> specialties, boolean enabled) {
         this(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs, modelFlag,
-                defaultModel, strengths, specialties, enabled, null);
+                defaultModel, strengths, specialties, enabled, null, null, null, null, null);
     }
 
     /** Empty values defer validation to the provider's model catalog. */

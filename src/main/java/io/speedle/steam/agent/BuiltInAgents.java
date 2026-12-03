@@ -17,7 +17,31 @@ public final class BuiltInAgents {
 
     private BuiltInAgents() {}
 
+    /**
+     * Environment variables each CLI needs for its own authentication. Worker processes keep
+     * these and lose unrelated host credentials. Most users sign in through the CLI's own login
+     * (keychain or config files) and need none of them.
+     */
+    private static final Map<String, List<String>> PASS_ENV = Map.of(
+            "claude", List.of("ANTHROPIC_*", "CLAUDE_*"),
+            "codex", List.of("OPENAI_*", "CODEX_*"),
+            "kiro", List.of("KIRO_*"),
+            "cursor", List.of("CURSOR_*"),
+            "agy", List.of("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_*", "ANTIGRAVITY_*"),
+            "gemini", List.of("GEMINI_*", "GOOGLE_API_KEY", "GOOGLE_GENAI_*",
+                    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"),
+            "dsh", List.of("DSH_*"));
+
+    /** Built-in {@code passEnv} for {@code id}, or {@code null} when none is defined. */
+    public static List<String> passEnvFor(String id) {
+        return PASS_ENV.get(id);
+    }
+
     public static List<AgentSpec> defaults() {
+        return specs().stream().map(a -> a.withPassEnv(PASS_ENV.get(a.id()))).toList();
+    }
+
+    private static List<AgentSpec> specs() {
         return List.of(
                 new AgentSpec(
                         "claude",

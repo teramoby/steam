@@ -224,12 +224,37 @@ public final class WorktreeManager {
                             runGit(repo, List.of("update-ref", "-m", "steam queue rollback",
                                     baseRef, baseSha, rollbackOld));
                         }
-                        return new MergeResult(false, "Base checkout does not match the verified head after merge");
+                        String held = "Base checkout does not match the verified head after merge";
+                        String afterRollback = localBranchHead(repo, baseBranch).orElse(null);
+                        if (!baseSha.equals(afterRollback)) {
+                            // Never overwrite a commit some other writer placed on the base ref.
+                            return new MergeResult(false, held + "; " + baseRef
+                                    + " moved to an unrelated commit and was not overwritten; inspect "
+                                    + baseWorktree + " manually");
+                        }
+                        // The base worktree had no tracked changes right before the merge, so re-attaching
+                        // HEAD and resetting to the checked base only discards the held merge content.
+                        if (!restoreBaseWorktree(baseWorktree, baseRef, baseSha)) {
+                            return new MergeResult(false, held
+                                    + "; automatic restoration of the base worktree failed; inspect "
+                                    + baseWorktree + " manually");
+                        }
+                        return new MergeResult(false, held);
                     }
                 }
             }
             return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
                     : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
+        }
+    }
+
+    /** Re-attaches the base worktree to its branch and restores its index and tree; false on any failure. */
+    private boolean restoreBaseWorktree(Path baseWorktree, String baseRef, String baseSha) {
+        try {
+            if (runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef)).exitCode != 0) return false;
+            return runGit(baseWorktree, List.of("reset", "--hard", baseSha)).exitCode == 0;
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 

@@ -68,8 +68,7 @@ class MergeTrainExecutorTest {
         var result = train.runNext();
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
         assertTrue(result.message().contains("after merge"));
-        assertEquals(base, command("rev-parse", "main"));
-        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertBaseWorktreeRestored(base);
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 
@@ -90,8 +89,39 @@ class MergeTrainExecutorTest {
         var result = train.runNext();
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
         assertTrue(result.message().contains("after merge"));
-        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertBaseWorktreeRestored(base);
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
+    void unrelatedBaseRefMoveAfterMergeIsHeldAndNotOverwritten() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Point the base ref at a parentless commit that neither is the base nor contains the verified head.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "c=$(git -c user.name=hook -c user.email=hook@localhost commit-tree -m unrelated HEAD^{tree})\n"
+                + "git update-ref refs/heads/main \"$c\"\n"
+                + "echo \"$c\" > \"$(git rev-parse --git-dir)/unrelated-sha\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unrelated commit"), result.message());
+        String unrelated = Files.readString(repo.resolve(".git/unrelated-sha")).strip();
+        assertEquals(unrelated, command("rev-parse", "refs/heads/main"));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    private void assertBaseWorktreeRestored(String base) throws Exception {
+        Files.writeString(repo.resolve(".git/info/exclude"), "test-hooks/\n.steam/\n");
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("", command("status", "--porcelain"));
+        assertFalse(Files.exists(repo.resolve("feature.txt")));
     }
 
     @Test

@@ -184,38 +184,30 @@ public final class WorktreeManager {
     /**
      * Returns true when {@code relativePath} is modified, staged, or untracked in the revision
      * range being reviewed ({@code baseRef}..worktree, or worktree vs {@code HEAD} when
-     * {@code baseRef} is blank). Gitignored files that exist on disk but are not tracked are
-     * treated as dirty so review cannot load untrusted workspace rules.
+     * {@code baseRef} is blank). Uses {@code git diff --quiet} exit status so pathname quoting
+     * ({@code core.quotePath}) cannot hide dirty rules. Gitignored files that exist on disk but
+     * are not tracked are treated as dirty so review cannot load untrusted workspace rules.
      */
     public boolean isPathDirtyRelativeTo(Path repoRoot, String baseRef, String relativePath) {
         if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
             return false;
         }
         String normalized = relativePath.replace('\\', '/');
+        // git diff --quiet implies --exit-code: 1 = differences, 0 = clean, other = error.
         if (baseRef != null && !baseRef.isBlank()) {
-            CmdOut named = runGit(repoRoot, List.of("diff", "--name-only", baseRef.trim(), "--", normalized));
-            if (named.exitCode == 0 && containsPath(named.stdout, normalized)) {
+            CmdOut named = runGit(repoRoot, List.of("diff", "--quiet", baseRef.trim(), "--", normalized));
+            if (named.exitCode == 1) {
                 return true;
             }
         } else {
-            CmdOut unstaged = runGit(repoRoot, List.of("diff", "--name-only", "HEAD", "--", normalized));
-            if (unstaged.exitCode == 0 && containsPath(unstaged.stdout, normalized)) {
-                return true;
-            }
-            CmdOut staged = runGit(repoRoot, List.of("diff", "--name-only", "--cached", "--", normalized));
-            if (staged.exitCode == 0 && containsPath(staged.stdout, normalized)) {
+            CmdOut vsHead = runGit(repoRoot, List.of("diff", "--quiet", "HEAD", "--", normalized));
+            if (vsHead.exitCode == 1) {
                 return true;
             }
         }
-        CmdOut untracked = runGit(repoRoot, List.of(
-                "ls-files", "--others", "--exclude-standard", "--", normalized));
-        if (untracked.exitCode == 0 && containsPath(untracked.stdout, normalized)) {
-            return true;
-        }
-        // Gitignored (or otherwise untracked) files still exist on disk and would be read by the
-        // rules loader — treat them as untrusted during review.
+        // Gitignored / untracked on-disk files are still readable by the rules loader.
         Path onDisk = repoRoot.resolve(normalized).normalize();
-        if (Files.exists(onDisk)) {
+        if (Files.exists(onDisk) || Files.exists(onDisk, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             CmdOut tracked = runGit(repoRoot, List.of("ls-files", "--error-unmatch", "--", normalized));
             if (tracked.exitCode != 0) {
                 return true;
@@ -242,18 +234,6 @@ public final class WorktreeManager {
             return Optional.empty();
         }
         return Optional.of(out.stdout == null ? "" : out.stdout);
-    }
-
-    private static boolean containsPath(String stdout, String relativePath) {
-        if (stdout == null || stdout.isBlank()) {
-            return false;
-        }
-        for (String line : stdout.split("\\R")) {
-            if (relativePath.equals(line.trim().replace('\\', '/'))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     public MergeResult mergeBranch(Path repoRoot, String branchName, String mergeTitle) {

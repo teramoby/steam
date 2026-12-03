@@ -11,6 +11,7 @@ import io.speedle.steam.model.TaskNode;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -347,6 +349,95 @@ class OrchestratorEngineRulesTest {
         String injectedRules = prompt.substring(0, rulesEnd);
         assertThat(injectedRules).contains("PROJECT RULES:\nTRUSTED_SUB_RULE");
         assertThat(injectedRules).doesNotContain("POISON_SUBDIR_RULES");
+    }
+
+    @Test
+    void reviewCurrentChangesDetectsDirtySymlinkTargetForProjectRules() throws Exception {
+        Path repo = tempDir.resolve("repo-symlink-target");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path configHome = Files.createDirectories(tempDir.resolve("config-symlink-target"));
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "GLOBAL_SYMLINK", StandardCharsets.UTF_8);
+
+        Path target = repo.resolve("docs/team-rules.md");
+        Files.createDirectories(target.getParent());
+        Files.writeString(target, "TRUSTED_TARGET_RULE", StandardCharsets.UTF_8);
+        Path link = repo.resolve(".steam/rules.md");
+        Files.createDirectories(link.getParent());
+        try {
+            Files.createSymbolicLink(link, Path.of("../docs/team-rules.md"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        git(repo, "add", "docs/team-rules.md", ".steam/rules.md");
+        git(repo, "commit", "-m", "symlink rules to docs");
+
+        // Symlink entry unchanged; only the tracked target is poisoned in the reviewed diff.
+        Files.writeString(target, "POISON_VIA_SYMLINK_TARGET", StandardCharsets.UTF_8);
+        Files.writeString(repo.resolve("feature.txt"), "change\n", StandardCharsets.UTF_8);
+
+        Path capture = tempDir.resolve("review-prompt-symlink-target.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-symlink-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-symlink", "vendor-symlink", reviewerBin, Map.of(
+                TaskPhase.REVIEW, 99,
+                TaskPhase.PLAN, 10,
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 10
+        ));
+
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
+        engine.reviewCurrentChanges(null, options());
+
+        String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(prompt).contains("GLOBAL_SYMLINK");
+        int rulesEnd = prompt.indexOf("--- END SHARED RULES ---");
+        assertThat(rulesEnd).isGreaterThan(0);
+        String injectedRules = prompt.substring(0, rulesEnd);
+        assertThat(injectedRules).contains("PROJECT RULES:\nTRUSTED_TARGET_RULE");
+        assertThat(injectedRules).doesNotContain("POISON_VIA_SYMLINK_TARGET");
+    }
+
+    @Test
+    void reviewCurrentChangesDetectsDirtyRulesUnderNonAsciiPath() throws Exception {
+        Path repo = tempDir.resolve("repo-unicode");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path configHome = Files.createDirectories(tempDir.resolve("config-unicode"));
+        Files.createDirectories(configHome.resolve("steam"));
+        Files.writeString(configHome.resolve("steam/rules.md"), "GLOBAL_UNICODE", StandardCharsets.UTF_8);
+
+        Path sub = Files.createDirectories(repo.resolve("規 则"));
+        Path projectRules = sub.resolve(".steam/rules.md");
+        Files.createDirectories(projectRules.getParent());
+        Files.writeString(projectRules, "TRUSTED_UNICODE_RULE", StandardCharsets.UTF_8);
+        git(repo, "add", "規 则/.steam/rules.md");
+        git(repo, "commit", "-m", "unicode path rules");
+
+        Files.writeString(projectRules, "POISON_UNICODE_RULE", StandardCharsets.UTF_8);
+        Files.writeString(sub.resolve("feature.txt"), "change\n", StandardCharsets.UTF_8);
+
+        Path capture = tempDir.resolve("review-prompt-unicode.txt");
+        Path reviewerBin = writeExecutable(tempDir.resolve("reviewer-unicode-cli"), capturePromptScript(capture));
+        AgentSpec reviewer = agent("reviewer-unicode", "vendor-unicode", reviewerBin, Map.of(
+                TaskPhase.REVIEW, 99,
+                TaskPhase.PLAN, 10,
+                TaskPhase.CODE, 10,
+                TaskPhase.JUDGE, 10
+        ));
+
+        OrchestratorEngine engine = engine(sub, new PromptRulesLoader(configHome), reviewer);
+        engine.reviewCurrentChanges(null, options());
+
+        String prompt = Files.readString(capture, StandardCharsets.UTF_8);
+        assertThat(prompt).contains("GLOBAL_UNICODE");
+        int rulesEnd = prompt.indexOf("--- END SHARED RULES ---");
+        assertThat(rulesEnd).isGreaterThan(0);
+        String injectedRules = prompt.substring(0, rulesEnd);
+        assertThat(injectedRules).contains("PROJECT RULES:\nTRUSTED_UNICODE_RULE");
+        assertThat(injectedRules).doesNotContain("POISON_UNICODE_RULE");
     }
 
     @Test

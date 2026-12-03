@@ -347,17 +347,17 @@ public final class OrchestratorEngine {
 
     /**
      * Loads rules for {@code steam review}. Never lets the revision under review steer REVIEW via
-     * its own {@code .steam/rules.md}: dirty/untracked workspace rules are replaced with the
-     * trusted {@code baseRef}/HEAD blob, and the clean-worktree {@code HEAD} fallback loads from
-     * {@code HEAD^} only (never {@code HEAD}).
+     * its own {@code .steam/rules.md}: dirty/untracked workspace rules (including symlink targets)
+     * are replaced with the trusted {@code baseRef}/HEAD blob, and the clean-worktree {@code HEAD}
+     * fallback loads from {@code HEAD^} only (never {@code HEAD}).
      */
     private PromptRulesLoader.LoadedRules loadRulesForReview(Path repoRoot, String baseRef) {
-        Optional<String> projectRelOpt = projectRulesRepoRelativePath(repoRoot);
-        if (projectRelOpt.isEmpty()) {
+        Optional<ProjectRulesGitPaths> pathsOpt = projectRulesGitPaths(repoRoot);
+        if (pathsOpt.isEmpty()) {
             // Cannot safely map workspace project rules into this repo — fail closed.
             return rulesLoader.load(workspace, false, null);
         }
-        String projectRel = projectRelOpt.get();
+        ProjectRulesGitPaths paths = pathsOpt.get();
 
         boolean reviewingHeadFallback = (baseRef == null || baseRef.isBlank())
                 && !worktreeManager.hasUncommittedChanges(repoRoot);
@@ -366,18 +366,21 @@ public final class OrchestratorEngine {
             if (!worktreeManager.hasParentCommit(repoRoot)) {
                 return rulesLoader.load(workspace, false, null);
             }
-            Optional<String> parentBody = worktreeManager.showFileAtRef(repoRoot, "HEAD^", projectRel);
+            Optional<String> parentBody = worktreeManager.showFileAtRef(repoRoot, "HEAD^", paths.contentRel());
             if (parentBody.isPresent()) {
                 return rulesLoader.load(workspace, false, parentBody.get());
             }
             return rulesLoader.load(workspace, false, null);
         }
 
-        if (!worktreeManager.isPathDirtyRelativeTo(repoRoot, baseRef, projectRel)) {
+        boolean dirty = worktreeManager.isPathDirtyRelativeTo(repoRoot, baseRef, paths.configuredRel())
+                || worktreeManager.isPathDirtyRelativeTo(repoRoot, baseRef, paths.contentRel());
+        if (!dirty) {
             return rulesLoader.load(workspace);
         }
         String trustedRef = (baseRef != null && !baseRef.isBlank()) ? baseRef.trim() : "HEAD";
-        Optional<String> trustedBody = worktreeManager.showFileAtRef(repoRoot, trustedRef, projectRel);
+        // Load the content path blob (symlink target), not the symlink blob text.
+        Optional<String> trustedBody = worktreeManager.showFileAtRef(repoRoot, trustedRef, paths.contentRel());
         if (trustedBody.isPresent()) {
             return rulesLoader.load(workspace, false, trustedBody.get());
         }
@@ -385,12 +388,42 @@ public final class OrchestratorEngine {
     }
 
     /**
-     * Repo-relative path (forward slashes) of the project rules file {@link PromptRulesLoader}
-     * would read for {@link #workspace}. Empty when the path cannot be safely contained in
-     * {@code repoRoot}.
+     * Resolves the repo-relative configured project-rules path and the content path the loader
+     * would actually read (symlink target when the link stays inside the repo). Empty when the
+     * mapping is unsafe.
      */
-    private Optional<String> projectRulesRepoRelativePath(Path repoRoot) {
-        if (repoRoot == null) {
+    private Optional<ProjectRulesGitPaths> projectRulesGitPaths(Path repoRoot) {
+        Optional<String> configuredRelOpt = repoRelativePath(repoRoot, rulesLoader.projectFile(workspace));
+        if (configuredRelOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        String configuredRel = configuredRelOpt.get();
+        Path configuredAbs = repoRoot.toAbsolutePath().normalize().resolve(configuredRel).normalize();
+        if (!Files.exists(configuredAbs) && !Files.exists(configuredAbs, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.of(new ProjectRulesGitPaths(configuredRel, configuredRel));
+        }
+        try {
+            Path realRepo = repoRoot.toRealPath();
+            Path realFile = configuredAbs.toRealPath();
+            if (!realFile.startsWith(realRepo) || !Files.isRegularFile(realFile)) {
+                return Optional.empty();
+            }
+            String contentRel = realRepo.relativize(realFile).toString().replace('\\', '/');
+            if (contentRel.isBlank() || contentRel.startsWith("../") || contentRel.equals("..")) {
+                return Optional.empty();
+            }
+            return Optional.of(new ProjectRulesGitPaths(configuredRel, contentRel));
+        } catch (IOException | SecurityException | IllegalArgumentException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Repo-relative path (forward slashes) for {@code absoluteOrWorkspacePath} inside
+     * {@code repoRoot}. Empty when the path cannot be safely contained in the repository.
+     */
+    private static Optional<String> repoRelativePath(Path repoRoot, Path absoluteOrWorkspacePath) {
+        if (repoRoot == null || absoluteOrWorkspacePath == null) {
             return Optional.empty();
         }
         try {
@@ -401,14 +434,11 @@ public final class OrchestratorEngine {
             } catch (IOException e) {
                 realRepo = absRepo;
             }
-            Path rulesFile = rulesLoader.projectFile(workspace).toAbsolutePath().normalize();
+            Path candidate = absoluteOrWorkspacePath.toAbsolutePath().normalize();
             Path relBase = absRepo;
-            Path candidate = rulesFile;
             if (!candidate.startsWith(absRepo)) {
-                // Workspace may be reached via a different symlink path — compare real paths when
-                // the rules file (or its parent chain) exists.
-                Path probe = rulesFile;
-                while (probe != null && !Files.exists(probe)) {
+                Path probe = candidate;
+                while (probe != null && !Files.exists(probe) && !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                     probe = probe.getParent();
                 }
                 if (probe == null) {
@@ -418,17 +448,15 @@ public final class OrchestratorEngine {
                 if (!realProbe.startsWith(realRepo)) {
                     return Optional.empty();
                 }
-                // Rebuild rules path under realRepo using the relative suffix from the existing ancestor.
-                Path realRules = realProbe;
-                if (!rulesFile.equals(probe)) {
-                    Path suffix = probe.relativize(rulesFile);
-                    realRules = realProbe.resolve(suffix).normalize();
+                Path realCandidate = realProbe;
+                if (!candidate.equals(probe)) {
+                    realCandidate = realProbe.resolve(probe.relativize(candidate)).normalize();
                 }
-                if (!realRules.startsWith(realRepo)) {
+                if (!realCandidate.startsWith(realRepo)) {
                     return Optional.empty();
                 }
                 relBase = realRepo;
-                candidate = realRules;
+                candidate = realCandidate;
             }
             String rel = relBase.relativize(candidate).toString().replace('\\', '/');
             if (rel.isBlank() || rel.startsWith("../") || rel.equals("..") || rel.startsWith("/")) {
@@ -439,6 +467,8 @@ public final class OrchestratorEngine {
             return Optional.empty();
         }
     }
+
+    private record ProjectRulesGitPaths(String configuredRel, String contentRel) {}
 
     /**
      * Test helper mirroring the per-run snapshot scope used by {@link #run}, {@link #race}, and

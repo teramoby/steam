@@ -48,6 +48,24 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void isPathDirtyRelativeToDetectsDirtyFileUnderQuotedPath() throws Exception {
+        Path repo = tempDir.resolve("repo-quoted");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        Path nested = Files.createDirectories(repo.resolve("docs with space/子目录"));
+        Path rules = nested.resolve("rules.md");
+        Files.writeString(rules, "trusted", StandardCharsets.UTF_8);
+        git(repo, "add", "docs with space/子目录/rules.md");
+        git(repo, "commit", "-m", "add unicode spaced path");
+
+        Files.writeString(rules, "dirty", StandardCharsets.UTF_8);
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.isPathDirtyRelativeTo(repo, null, "docs with space/子目录/rules.md")).isTrue();
+    }
+
+    @Test
     void isPathDirtyRelativeToDetectsGitignoredUntrackedFile() throws Exception {
         Path repo = tempDir.resolve("repo-ignored");
         Files.createDirectories(repo);

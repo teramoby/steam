@@ -22,7 +22,7 @@ Shared engineering rules are optional Markdown files loaded by `PromptRulesLoade
 | --- | --- |
 | `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
 | `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
-| `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
+| `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, worker exit protocol, stuck-loop escalation, review rounds, merging and racing. `StuckLoopDetector` normalizes repeated failure/review signatures. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
 | `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
@@ -56,8 +56,9 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 1. `OrchestratorEngine.plan` asks the Coordinator for a JSON `TaskPlan` (`mode`, `summary`, `tasks` with `id`, `dependsOn`, `targetFiles`, `assignedWorker`). The prompt includes a compact file listing of up to 150 entries.
 2. Tasks run in dependency waves. Within a wave, only tasks with disjoint declared `targetFiles` run together, up to `--max-parallel` (default 3), on virtual threads.
 3. Each task gets a worktree under `<git-common-dir>/steam-worktrees/` on branch `steam/<run>/<task>`. A Worker codes there, its changes are committed, and a reviewer examines the diff against the task's acceptance criteria. Worker (`CODE`) and reviewer (`REVIEW`) prompts include any configured shared rules from `PromptRulesLoader`.
-4. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, the branch stays for manual inspection.
-5. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
+4. Workers report completion through a structured exit protocol (`WorkerReport`): prefer `.steam/runs/<runId>/<taskId>.last.md`, else the final stdout line, with headers `READY:`, `QUESTION:`, `BLOCKED:`, or `FAILED:` (legacy exit-0 output without a header still counts as `READY`). `QUESTION` asks the Coordinator (read-only `EXPLORE`, max 2 turns) and re-dispatches in the same worktree without counting as a review failure. `BLOCKED` / `FAILED` get one Coordinator diagnostic-guided retry; a repeated identical review or blocker signature (`StuckLoopDetector`) escalates and halts with the branch/worktree preserved instead of burning remaining `--max-rounds`.
+5. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, or exit-protocol escalation fires, the branch stays for manual inspection and is never silently approved or merged.
+6. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
 
 ## Serial merge queue
 

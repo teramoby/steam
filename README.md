@@ -108,9 +108,11 @@ Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_
    - 识别 HTTP 429、`RESOURCE_EXHAUSTED`、配额窗口（如 `Resets in 1h36m25s`）、鉴权失效（含 Cursor 的 `Authentication required` / `cursor_api_key`）与超时，持久化冷却并切到下一顺位健康 CLI。
 5. **Git Worktree 隔离 + Coordinator 审查**
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
-6. **DAG 并发与多 CLI 竞速 (`steam race`)**
+6. **结构化 Worker 退出协议 + 卡死环路升级**
+   - Worker 以 `READY:` / `QUESTION:` / `BLOCKED:` / `FAILED:` 结束（优先写 `.steam/runs/<runId>/<taskId>.last.md`）。`QUESTION` 由 Coordinator 只读澄清后同 Worktree 续跑（每任务最多 2 轮）；`BLOCKED`/`FAILED` 或重复相同审查意见时，Coordinator 给出一次诊断引导重试，若仍重复则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。无状态头且 exit 0 的旧 Worker 仍视为 `READY`。
+7. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
-7. **统一的 stderr 徽章（`agent:phase`）**
+8. **统一的 stderr 徽章（`agent:phase`）**
    - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
 
 ## 安装

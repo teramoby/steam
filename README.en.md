@@ -109,9 +109,11 @@ Workers (the `CODE` phase) do not inherit host credentials such as `GH_TOKEN`, `
    - Recognize HTTP 429, `RESOURCE_EXHAUSTED`, quota-reset windows such as `Resets in 1h36m25s`, authentication failures including Cursor's `Authentication required` / `cursor_api_key`, and timeouts. Persist cooldown state and select the next healthy CLI.
 5. **Isolated Git worktrees and coordinator review**
    - Workers commit in temporary worktrees. The coordinator reviews each diff, using a different agent for cross-review when the reviewer would otherwise be the author. `REVISE` returns the work for changes; `APPROVE` allows integration into the current branch.
-6. **Dependency-aware parallelism and CLI races (`steam race`)**
+6. **Structured worker exit protocol and stuck-loop escalation**
+   - Workers finish with `READY:`, `QUESTION:`, `BLOCKED:`, or `FAILED:` (prefer `.steam/runs/<runId>/<taskId>.last.md`). `QUESTION` gets a read-only Coordinator answer and resumes in the same worktree (max 2 turns per task). `BLOCKED` / `FAILED` or repeated identical review feedback get one Coordinator diagnostic-guided retry; if the same issue persists, Steam halts early, preserves the branch/worktree, and never silently approves or merges. Legacy exit-0 output without a status header still counts as `READY`.
+7. **Dependency-aware parallelism and CLI races (`steam race`)**
    - Run independent tasks concurrently with virtual threads, accounting for dependencies and file conflicts. `steam race` lets multiple CLIs implement the same task in separate worktrees, then uses an independent judge to select the result to integrate.
-7. **Consistent stderr badges (`agent:phase`)**
+8. **Consistent stderr badges (`agent:phase`)**
    - Start, retry, failure, plan completion, review revise/approve and race contestant lines that name a real agent+phase pair share one `agent:phase` formatter (for example `cursor:code`, `claude:review`). Task ids and workflow labels such as `task:t1`, `git:merge`, `race` and `race:winner` stay distinct.
 
 ## Installation

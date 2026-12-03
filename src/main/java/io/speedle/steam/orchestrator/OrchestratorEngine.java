@@ -8,12 +8,14 @@ import io.speedle.steam.git.WorktreeManager;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.RaceOutcome;
 import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskNode;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
+import io.speedle.steam.model.WorkerReport;
 import io.speedle.steam.router.FailoverExecutor;
 import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
@@ -742,7 +744,7 @@ public final class OrchestratorEngine {
                             createdHandles.add(handle);
                         }
                         TaskExecutionRecord rec = executeSingleTaskWithReview(
-                                node, gitCtx, handle, assignedPrefer, opts, rules);
+                                node, gitCtx, handle, assignedPrefer, opts, rules, runId);
                         return new WaveItemOutcome(node, rec, handle);
                     });
                 }
@@ -805,19 +807,30 @@ public final class OrchestratorEngine {
             WorktreeManager.WorktreeHandle handle,
             String assignedPrefer,
             OrchestrationOptions opts,
-            PromptRulesLoader.LoadedRules rules
+            PromptRulesLoader.LoadedRules rules,
+            String runId
     ) {
         Path execDir = handle != null ? handle.worktreePath() : workspace;
+        Path reportFile = WorkerReport.reportPath(execDir, runId, node.id());
         List<String> reviewFeedback = new ArrayList<>();
+        List<String> clarificationNotes = new ArrayList<>();
+        List<String> recoveryGuidance = new ArrayList<>();
         List<String> combinedTrail = new ArrayList<>();
         String lastAuthor = "";
         String lastAuthorVendor = "";
         String lastReviewer = "";
         int maxRounds = opts.enableCrossReview() ? Math.max(1, opts.maxReviewRounds()) : 1;
+        int reviewRoundsUsed = 0;
+        int qaTurns = 0;
+        boolean protocolGuidanceUsed = false;
+        StuckLoopDetector stuck = new StuckLoopDetector();
+        String hint = node.title() + " " + node.description() + " "
+                + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
 
-        for (int round = 1; round <= maxRounds; round++) {
-            String hint = node.title() + " " + node.description() + " " + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
-            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules);
+        while (true) {
+            deleteQuietly(reportFile);
+            String codePrompt = buildCodeTaskPrompt(
+                    node, reviewFeedback, rules, runId, clarificationNotes, recoveryGuidance);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer)
@@ -829,19 +842,87 @@ public final class OrchestratorEngine {
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();
 
-            if (!codeRes.isSuccess()) {
+            if (isInfrastructureFailure(codeRes.failureKind())) {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, lastReviewer,
-                        false, false, round, combinedTrail,
+                        false, false, Math.max(1, reviewRoundsUsed), combinedTrail,
                         "编码执行失败: " + codeRes.failureKind()
                 );
+            }
+
+            WorkerReport report = WorkerReport.parse(reportFile, codeRes.stdout(), codeRes.exitCode());
+            int reportedRound = Math.max(1, reviewRoundsUsed);
+
+            switch (report.status()) {
+                case QUESTION -> {
+                    if (qaTurns >= 2) {
+                        return haltPreserved(
+                                node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
+                                "Worker QUESTION budget exhausted (max 2): " + report.headline());
+                    }
+                    String answer = askCoordinatorClarification(node, report, opts, combinedTrail);
+                    if (answer == null) {
+                        return haltPreserved(
+                                node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
+                                "Coordinator failed to answer QUESTION: " + report.headline());
+                    }
+                    clarificationNotes.add("Q: " + report.headline());
+                    if (!report.body().isBlank() && !report.body().equals(report.headline())) {
+                        clarificationNotes.add("Q-details: " + summarizeOutput(report.body(), report.headline()));
+                    }
+                    clarificationNotes.add("A: " + answer);
+                    qaTurns++;
+                    ui.step("clarify", "任务 [" + node.id() + "] Coordinator 已回答 QUESTION，重新派发 Worker");
+                    continue;
+                }
+                case FAILED -> {
+                    StuckLoopDetector.Action failAction = stuck.evaluate(
+                            "FAILED:" + report.headline() + "\n" + report.body());
+                    if (!protocolGuidanceUsed && failAction != StuckLoopDetector.Action.ESCALATE) {
+                        String guidance = askCoordinatorRecovery(
+                                node, "FAILED", report.headline(), report.body(), opts, combinedTrail);
+                        if (guidance != null && !guidance.isBlank()) {
+                            recoveryGuidance.clear();
+                            recoveryGuidance.add(guidance);
+                        }
+                        protocolGuidanceUsed = true;
+                        stuck.markGuidanceIssued();
+                        ui.warn("recover", "任务 [" + node.id() + "] Worker FAILED，尝试一次诊断引导重试");
+                        continue;
+                    }
+                    return haltPreserved(
+                            node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
+                            "Worker FAILED (escalated): " + blankAs(report.headline(), "no headline"));
+                }
+                case BLOCKED -> {
+                    StuckLoopDetector.Action blockedAction = stuck.evaluate(
+                            "BLOCKED:" + report.headline() + "\n" + report.body());
+                    if (!protocolGuidanceUsed && blockedAction != StuckLoopDetector.Action.ESCALATE) {
+                        String guidance = askCoordinatorRecovery(
+                                node, "BLOCKED", report.headline(), report.body(), opts, combinedTrail);
+                        if (guidance != null && !guidance.isBlank()) {
+                            recoveryGuidance.clear();
+                            recoveryGuidance.add(guidance);
+                        }
+                        protocolGuidanceUsed = true;
+                        stuck.markGuidanceIssued();
+                        ui.warn("recover", "任务 [" + node.id() + "] Worker BLOCKED，尝试一次诊断引导重试");
+                        continue;
+                    }
+                    return haltPreserved(
+                            node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
+                            "Worker BLOCKED (escalated): " + blankAs(report.headline(), "no headline"));
+                }
+                case READY -> {
+                    // proceed to commit / review below
+                }
             }
 
             if (gitCtx == null || handle == null) {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
-                        true, true, round, combinedTrail,
-                        summarizeOutput(codeRes.stdout(), "执行完成")
+                        true, true, Math.max(1, reviewRoundsUsed), combinedTrail,
+                        summarizeOutput(blankAs(report.headline(), codeRes.stdout()), "执行完成")
                 );
             }
 
@@ -852,15 +933,15 @@ public final class OrchestratorEngine {
             if (!hasDiff) {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
-                        true, true, round, combinedTrail,
-                        summarizeOutput(codeRes.stdout(), "无需额外文件变更")
+                        true, true, Math.max(1, reviewRoundsUsed), combinedTrail,
+                        summarizeOutput(blankAs(report.headline(), codeRes.stdout()), "无需额外文件变更")
                 );
             }
 
             if (!opts.enableCrossReview()) {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
-                        true, false, round, combinedTrail,
+                        true, false, Math.max(1, reviewRoundsUsed), combinedTrail,
                         "编码完成（已跳过交叉审查）"
                 );
             }
@@ -871,9 +952,11 @@ public final class OrchestratorEngine {
             StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
 
             ExecutionResult revRes = failover.executeWithFailover(
-                    reviewCriteria, reviewPrompt, handle.worktreePath(), false, opts.stepTimeout(), opts.coordinatorOptions());
+                    reviewCriteria, reviewPrompt, handle.worktreePath(), false, opts.stepTimeout(),
+                    opts.coordinatorOptions());
             combinedTrail.addAll(revRes.failoverTrail());
             lastReviewer = revRes.agentId() == null ? "" : revRes.agentId();
+            int round = Math.max(1, reviewRoundsUsed + 1);
 
             if (!revRes.isSuccess()) {
                 return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
@@ -893,7 +976,8 @@ public final class OrchestratorEngine {
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
             if (verdict.isApproved()) {
                 ui.success(reviewBadge,
-                        "异构交叉审查通过 [author=" + lastAuthor + " → reviewer=" + lastReviewer + "]: " + verdict.summary());
+                        "异构交叉审查通过 [author=" + lastAuthor + " → reviewer=" + lastReviewer + "]: "
+                                + verdict.summary());
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, lastReviewer,
                         true, false, round, combinedTrail,
@@ -901,20 +985,42 @@ public final class OrchestratorEngine {
                 );
             }
 
-            ui.warn(reviewBadge,
-                    "第 " + round + " 轮审查要求修订: " + verdict.summary());
+            ui.warn(reviewBadge, "第 " + round + " 轮审查要求修订: " + verdict.summary());
             reviewFeedback.clear();
             if (!verdict.summary().isBlank()) {
                 reviewFeedback.add(verdict.summary());
             }
             reviewFeedback.addAll(verdict.issues());
-        }
+            reviewRoundsUsed = round;
 
-        return new TaskExecutionRecord(
-                node.id(), node.title(), lastAuthor, lastReviewer,
-                false, false, maxRounds, combinedTrail,
-                "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查"
-        );
+            String feedbackSignature = String.join("\n", reviewFeedback);
+            StuckLoopDetector.Action stuckAction = stuck.evaluate(feedbackSignature);
+            if (stuckAction == StuckLoopDetector.Action.ESCALATE) {
+                return haltPreserved(
+                        node, lastAuthor, lastReviewer, reviewRoundsUsed, combinedTrail,
+                        "Stuck review loop escalated after guidance: " + summarizeOutput(feedbackSignature, "same issues"));
+            }
+            if (stuckAction == StuckLoopDetector.Action.OFFER_GUIDANCE) {
+                String guidance = askCoordinatorRecovery(
+                        node, "REPEATED_REVIEW", summarizeOutput(feedbackSignature, "repeated review issues"),
+                        feedbackSignature, opts, combinedTrail);
+                if (guidance != null && !guidance.isBlank()) {
+                    recoveryGuidance.clear();
+                    recoveryGuidance.add(guidance);
+                }
+                stuck.markGuidanceIssued();
+                protocolGuidanceUsed = true;
+                ui.warn("recover", "任务 [" + node.id() + "] 审查意见重复，注入一次诊断引导后重试");
+                continue;
+            }
+            if (reviewRoundsUsed >= maxRounds) {
+                return new TaskExecutionRecord(
+                        node.id(), node.title(), lastAuthor, lastReviewer,
+                        false, false, maxRounds, combinedTrail,
+                        "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查"
+                );
+            }
+        }
     }
 
     private static List<TaskNode> selectDisjointBatch(List<TaskNode> ready, int maxParallel) {
@@ -1020,6 +1126,101 @@ public final class OrchestratorEngine {
         ui.warn("review", "任务 [" + node.id() + "] " + message);
         return new TaskExecutionRecord(
                 node.id(), node.title(), author, reviewer, false, false, round, trail, message);
+    }
+
+    private TaskExecutionRecord haltPreserved(
+            TaskNode node, String author, String reviewer, int round, List<String> trail, String reason
+    ) {
+        String message = reason + " — 未批准、未合入，分支/worktree 已保留供人工检查";
+        ui.warn("escalate", "任务 [" + node.id() + "] " + message);
+        return new TaskExecutionRecord(
+                node.id(), node.title(), author, reviewer, false, false, round, trail, message);
+    }
+
+    private static boolean isInfrastructureFailure(FailureKind kind) {
+        if (kind == null || kind == FailureKind.NONE || kind == FailureKind.EXECUTION_ERROR) {
+            return false;
+        }
+        return kind == FailureKind.RATE_LIMITED
+                || kind == FailureKind.QUOTA_EXHAUSTED
+                || kind == FailureKind.AUTH_REQUIRED
+                || kind == FailureKind.MODEL_UNAVAILABLE
+                || kind == FailureKind.TIMEOUT
+                || kind == FailureKind.UNAVAILABLE;
+    }
+
+    private static void deleteQuietly(Path path) {
+        if (path == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException ignored) {
+            // best-effort stale report cleanup
+        }
+    }
+
+    private static String blankAs(String value, String fallback) {
+        return value == null || value.isBlank() ? fallback : value;
+    }
+
+    private String askCoordinatorClarification(
+            TaskNode node,
+            WorkerReport report,
+            OrchestrationOptions opts,
+            List<String> combinedTrail
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("You are the Coordinator for `steam` in READ-ONLY clarification mode.\n");
+        sb.append("A worker stopped with QUESTION and needs an unambiguous decision. Do NOT edit files.\n");
+        sb.append("Answer concisely in the worker's language so they can resume implementation.\n\n");
+        sb.append("TASK ID: ").append(node.id()).append("\n");
+        sb.append("TITLE: ").append(node.title()).append("\n");
+        sb.append("INSTRUCTIONS:\n").append(node.description()).append("\n\n");
+        sb.append("ACCEPTANCE CRITERIA:\n").append(node.acceptance()).append("\n\n");
+        sb.append("WORKER QUESTION:\n").append(report.headline()).append("\n");
+        if (!report.body().isBlank()) {
+            sb.append("\nWORKER REPORT:\n").append(report.body()).append("\n");
+        }
+        ExecutionResult res = failover.executeWithFailover(
+                coordinatorCriteria(TaskPhase.EXPLORE, node.title() + " " + report.headline(), opts),
+                sb.toString(), workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
+        combinedTrail.addAll(res.failoverTrail());
+        if (!res.isSuccess() || res.stdout().isBlank()) {
+            return null;
+        }
+        return summarizeOutput(res.stdout(), res.stdout().trim());
+    }
+
+    private String askCoordinatorRecovery(
+            TaskNode node,
+            String kind,
+            String headline,
+            String details,
+            OrchestrationOptions opts,
+            List<String> combinedTrail
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("You are the Coordinator for `steam` in READ-ONLY recovery mode.\n");
+        sb.append("Diagnose the root cause and give concrete recovery steps for ONE guided worker retry.\n");
+        sb.append("Do NOT edit files. Be specific and actionable; avoid vague advice.\n\n");
+        sb.append("SYMPTOM KIND: ").append(kind).append("\n");
+        sb.append("TASK ID: ").append(node.id()).append("\n");
+        sb.append("TITLE: ").append(node.title()).append("\n");
+        sb.append("INSTRUCTIONS:\n").append(node.description()).append("\n\n");
+        sb.append("ACCEPTANCE CRITERIA:\n").append(node.acceptance()).append("\n\n");
+        sb.append("SYMPTOM:\n").append(blankAs(headline, "(none)")).append("\n");
+        if (details != null && !details.isBlank()) {
+            sb.append("\nDETAILS:\n").append(details).append("\n");
+        }
+        ExecutionResult res = failover.executeWithFailover(
+                coordinatorCriteria(TaskPhase.EXPLORE, node.title() + " " + kind, opts),
+                sb.toString(), workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
+        combinedTrail.addAll(res.failoverTrail());
+        if (!res.isSuccess() || res.stdout().isBlank()) {
+            return null;
+        }
+        return summarizeOutput(res.stdout(), res.stdout().trim());
     }
 
     private String buildExplorePrompt(String question, List<String> history) {
@@ -1274,10 +1475,32 @@ public final class OrchestratorEngine {
     }
 
     String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback, PromptRulesLoader.LoadedRules rules) {
+        return buildCodeTaskPrompt(node, reviewFeedback, rules, "local", List.of(), List.of());
+    }
+
+    String buildCodeTaskPrompt(
+            TaskNode node,
+            List<String> reviewFeedback,
+            PromptRulesLoader.LoadedRules rules,
+            String runId,
+            List<String> clarificationNotes,
+            List<String> recoveryGuidance
+    ) {
+        String reportRel = ".steam/runs/"
+                + WorkerReport.sanitizeTaskId(runId == null || runId.isBlank() ? "local" : runId)
+                + "/"
+                + WorkerReport.sanitizeTaskId(node.id())
+                + ".last.md";
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
         sb.append("Do NOT run `git push` or switch branches (`steam` manages worktrees and branch merges).\n");
+        sb.append("STRUCTURED EXIT PROTOCOL: end by writing ").append(reportRel)
+                .append(" (and/or printing a final status line) that starts with exactly one of:\n");
+        sb.append("- READY: <summary> when the task is implemented and ready for review\n");
+        sb.append("- QUESTION: <concise question> when requirements are ambiguous — do NOT guess\n");
+        sb.append("- BLOCKED: <what you tried> - <what you need> after hitting the same error repeatedly\n");
+        sb.append("- FAILED: <reason> when you cannot complete the task\n");
         appendSharedRules(sb, rules);
         sb.append("\nTASK ID: ").append(node.id()).append("\n");
         sb.append("TITLE: ").append(node.title()).append("\n");
@@ -1285,6 +1508,18 @@ public final class OrchestratorEngine {
         sb.append("ACCEPTANCE CRITERIA:\n").append(node.acceptance()).append("\n");
         if (!node.targetFiles().isEmpty()) {
             sb.append("TARGET FILES: ").append(String.join(", ", node.targetFiles())).append("\n");
+        }
+        if (clarificationNotes != null && !clarificationNotes.isEmpty()) {
+            sb.append("\nCOORDINATOR CLARIFICATIONS (from prior QUESTION turns):\n");
+            for (String item : clarificationNotes) {
+                sb.append("- ").append(item).append("\n");
+            }
+        }
+        if (recoveryGuidance != null && !recoveryGuidance.isEmpty()) {
+            sb.append("\nCOORDINATOR RECOVERY GUIDANCE (apply on this retry):\n");
+            for (String item : recoveryGuidance) {
+                sb.append("- ").append(item).append("\n");
+            }
         }
         if (reviewFeedback != null && !reviewFeedback.isEmpty()) {
             sb.append("\nPREVIOUS CROSS-REVIEW FEEDBACK TO FIX:\n");

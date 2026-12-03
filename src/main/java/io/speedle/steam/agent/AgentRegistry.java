@@ -251,7 +251,8 @@ public final class AgentRegistry {
 
     /**
      * A project file ships with the repository a worker will run in, so it may add deny rules
-     * but cannot relax isolation: {@code envScrub}, {@code passEnv} and empty deny lists are
+     * but cannot relax isolation or redefine an already known agent (executable, argv templates,
+     * strengths stay as defined above; only extra deny rules are merged): {@code envScrub}, {@code passEnv} and empty deny lists are
      * ignored there. Use the user-level file or {@code STEAM_PASS_ENV} for those.
      */
     private static void mergeFromFile(Map<String, AgentSpec> target, Path file, boolean projectLevel) {
@@ -263,10 +264,15 @@ public final class AgentRegistry {
             if (custom != null) {
                 for (AgentSpec spec : custom) {
                     if (spec != null && spec.id() != null && !spec.id().isBlank()) {
-                        if (projectLevel) {
-                            spec = spec.withoutRelaxedIsolation();
-                        }
                         String key = spec.id().trim().toLowerCase();
+                        if (projectLevel) {
+                            AgentSpec existing = target.get(key);
+                            spec = existing != null
+                                    ? existing.withAddedDenials(spec.deniedTools(), spec.denyCommands())
+                                    : spec.withoutRelaxedIsolation();
+                            target.put(key, spec);
+                            continue;
+                        }
                         if (spec.passEnv() == null && BuiltInAgents.passEnvFor(key) != null) {
                             // An override keeps the built-in's own auth variables unless it sets passEnv.
                             spec = spec.withPassEnv(BuiltInAgents.passEnvFor(key));

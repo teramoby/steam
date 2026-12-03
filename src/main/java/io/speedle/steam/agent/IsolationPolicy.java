@@ -57,6 +57,13 @@ public final class IsolationPolicy {
             out.add("git push * refs/heads/" + branch);
             out.add("git push * *:refs/heads/" + branch);
         }
+        // Best-effort shell readers for credential stores; shell quoting or $HOME spellings can evade them.
+        for (String reader : List.of("cat", "head", "tail", "less", "more", "base64", "cp", "scp", "tar", "xxd")) {
+            for (String dir : List.of("~/.ssh", "~/.aws", "~/.docker", "~/.kube", "~/.config/gh",
+                    "~/.config/gcloud", "~/.netrc", "~/.npmrc")) {
+                out.add(reader + " " + dir + "*");
+            }
+        }
         for (String cli : NESTED_AGENT_CLIS) {
             out.add(cli);
             out.add(cli + " *");

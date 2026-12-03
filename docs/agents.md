@@ -81,7 +81,7 @@ Each built-in agent keeps the variables its own CLI uses for authentication (for
 
 **Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. When omitted, the default list applies: destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`, `auth`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`, plus reads of stored credentials in `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker` and `~/.kube`. Your entries are added to the default list. An explicit empty list turns the default off.
 
-The isolation fields in `<repo>/.steam/agents.json` can only add deny rules. `envScrub`, `passEnv` and empty lists are ignored there, because that file comes with the repository a worker runs in. Put them in the user-level `agents.json` instead.
+The isolation fields in `<repo>/.steam/agents.json` can only add deny rules. `envScrub`, `passEnv` and empty lists are ignored there, because that file comes with the repository a worker runs in. Put them in the user-level `agents.json` instead. For built-in agent ids, the project file also cannot change the executable, argument templates or strengths. Shell reads of credential directories (`cat ~/.ssh*` and similar) are denied on a best-effort basis; quoting or `$HOME` spellings can evade them.
 
 | Agent | Enforcement |
 | --- | --- |

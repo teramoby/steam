@@ -80,6 +80,26 @@ public record AgentSpec(
                 null, EnvScrub.DEFAULT);
     }
 
+    /** Keeps every field and appends extra deny rules (null/empty additions change nothing). */
+    public AgentSpec withAddedDenials(List<String> extraTools, List<String> extraCommands) {
+        return new AgentSpec(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,
+                modelFlag, defaultModel, strengths, specialties, enabled, effort,
+                union(deniedTools, extraTools),
+                union(denyCommands, extraCommands),
+                passEnv, envScrub);
+    }
+
+    private static List<String> union(List<String> base, List<String> extra) {
+        if (extra == null || extra.isEmpty()) {
+            return base;
+        }
+        if (base == null) {
+            return extra;
+        }
+        return List.copyOf(new java.util.LinkedHashSet<>(
+                java.util.stream.Stream.concat(base.stream(), extra.stream()).toList()));
+    }
+
     /** Returns a copy with {@code passEnv} replaced. */
     public AgentSpec withPassEnv(List<String> newPassEnv) {
         return new AgentSpec(id, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,

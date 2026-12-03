@@ -478,8 +478,28 @@ public final class OrchestratorEngine {
     }
 
     public RunOutcome run(String goal, List<String> history, OrchestrationOptions opts) {
+        return run(goal, history, opts, null);
+    }
+
+    /**
+     * Notified on the run thread once this engine has registered the run's task inbox, with the
+     * run ID and the in-process operator credential for exactly that run. Only the caller that
+     * started the run receives it; it must stay in this process and never be printed or persisted.
+     */
+    @FunctionalInterface
+    public interface RunRegistrationListener {
+        void registered(String runId, TaskInboxStore.OperatorCredential operator);
+    }
+
+    /**
+     * Runs {@code goal} and reports the inbox registration of this specific run to {@code listener}
+     * (when non-null), so an interactive caller can address directives to the run it started
+     * instead of whichever run is latest on disk.
+     */
+    public RunOutcome run(String goal, List<String> history, OrchestrationOptions opts,
+                          RunRegistrationListener listener) {
         // Snapshot once per run and pass explicitly — never store on the engine instance.
-        return runWithRulesSnapshot(goal, history, opts, rulesLoader.load(workspace));
+        return runWithRulesSnapshot(goal, history, opts, rulesLoader.load(workspace), listener);
     }
 
     private RunOutcome runWithRulesSnapshot(
@@ -487,6 +507,16 @@ public final class OrchestratorEngine {
             List<String> history,
             OrchestrationOptions opts,
             PromptRulesLoader.LoadedRules rules
+    ) {
+        return runWithRulesSnapshot(goal, history, opts, rules, null);
+    }
+
+    private RunOutcome runWithRulesSnapshot(
+            String goal,
+            List<String> history,
+            OrchestrationOptions opts,
+            PromptRulesLoader.LoadedRules rules,
+            RunRegistrationListener listener
     ) {
         if (!opts.directSingleTask() && isLikelyPureQuestion(goal)) {
             ui.step("triage", "识别为只读探查/提问，直接路由至最擅长的探查 CLI");
@@ -535,6 +565,16 @@ public final class OrchestratorEngine {
 
         String runId = startTaskInbox(taskPlan.tasks());
         try {
+            if (runId != null && listener != null) {
+                TaskInboxStore.OperatorCredential operator = runOperators.get(runId);
+                if (operator != null) {
+                    try {
+                        listener.registered(runId, operator);
+                    } catch (RuntimeException e) {
+                        ui.warn("inbox", "Run registration listener failed for run " + runId);
+                    }
+                }
+            }
             return runTaskPlan(taskPlan, plannerId, runId, opts, rules);
         } finally {
             if (runId != null) {

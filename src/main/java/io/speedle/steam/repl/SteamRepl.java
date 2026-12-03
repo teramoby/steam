@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
@@ -63,6 +64,44 @@ public final class SteamRepl {
                 OrchestratorEngine.OrchestrationOptions opts) throws Exception;
     }
 
+    /**
+     * Run step that also reports the inbox registration of the run it started, so inbox commands
+     * typed while that run is active address exactly that run with its in-process credential.
+     */
+    @FunctionalInterface
+    interface TrackedRunStep {
+        OrchestratorEngine.RunOutcome run(String goal, List<String> history,
+                OrchestratorEngine.OrchestrationOptions opts,
+                OrchestratorEngine.RunRegistrationListener onRegistered) throws Exception;
+    }
+
+    private static final String RUN_ACTIVE_MESSAGE = "A run is in progress; until it finishes only /tell, "
+            + "/withdraw, /inbox, /help and /quit are available. / 运行进行中，结束前仅可使用 /tell、/withdraw、"
+            + "/inbox、/help 与 /quit。";
+
+    /** Inbox registration of the active run: its run ID and the in-process credential for that run only. */
+    private record Registration(String runId, TaskInboxStore.OperatorCredential operator) {}
+
+    /** The one engine run this REPL started. Created and retired only on the input thread. */
+    private static final class ActiveRun {
+        final String goal;
+        final CompletableFuture<OrchestratorEngine.RunOutcome> done = new CompletableFuture<>();
+        /** Set once by the run thread when the engine has registered this run's task inbox. */
+        volatile Registration registration;
+
+        ActiveRun(String goal) {
+            this.goal = goal;
+        }
+    }
+
+    private static TrackedRunStep tracked(RunStep step) {
+        return step == null ? null : (goal, history, opts, onRegistered) -> step.run(goal, history, opts);
+    }
+
+    private static TrackedRunStep engineStep(OrchestratorEngine engine) {
+        return (goal, history, opts, onRegistered) -> engine.run(goal, history, opts, onRegistered);
+    }
+
     /** Reads one confirmation line. Returns null at end of input. */
     @FunctionalInterface
     private interface LineSource {
@@ -70,8 +109,15 @@ public final class SteamRepl {
     }
 
     private final IntakeAgent intake;
-    private final RunStep runStep;
+    private final TrackedRunStep runStep;
     private LineSource lines;
+    /**
+     * Piped (non-TTY) input: a turn that cannot run beside the active run waits for it, preserving
+     * sequential batch behavior. Interactive terminals reject such turns instead. Input thread only.
+     */
+    private boolean serialInput;
+    /** At most one active run; read and replaced only on the input thread. */
+    private ActiveRun activeRun;
     private final Path workspace;
     private final TeamConfigStore teamStore = new TeamConfigStore();
     private final PromptRulesLoader rulesLoader;
@@ -168,7 +214,7 @@ public final class SteamRepl {
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
                 initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace),
-                (goal, history, opts) -> engine.run(goal, history, opts), new PromptRulesLoader(),
+                engineStep(engine), new PromptRulesLoader(),
                 designGateMode, maxDesignRounds, stallTimeout);
     }
 
@@ -208,8 +254,8 @@ public final class SteamRepl {
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
                 initialPreferredAgent, crossReviewEnabled, timeout, team, intake,
-                (goal, history, opts) -> engine.run(goal, history, opts),
-                designGateMode, maxDesignRounds);
+                engineStep(engine), new PromptRulesLoader(),
+                designGateMode, maxDesignRounds, (Duration) null);
     }
 
     SteamRepl(
@@ -290,14 +336,21 @@ public final class SteamRepl {
             int maxDesignRounds
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
-                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
-                rulesLoader, designGateMode, maxDesignRounds, null);
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, tracked(runStep),
+                rulesLoader, designGateMode, maxDesignRounds, (Duration) null);
+    }
+
+    /** Test seam: a REPL with no engine whose runs go through {@code runStep}. */
+    SteamRepl(Path workspace, ConsoleUi ui, PromptRulesLoader rulesLoader, TrackedRunStep runStep) {
+        this(workspace, null, null, null, ui, Set.of(), null, true, Duration.ofSeconds(5),
+                TeamConfig.autoDefaults(), null, runStep, rulesLoader,
+                OrchestratorEngine.DesignGateMode.AUTO, 3, (Duration) null);
     }
 
     private SteamRepl(
             Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
             ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
-            Duration timeout, TeamConfig team, IntakeAgent intake, RunStep runStep, PromptRulesLoader rulesLoader,
+            Duration timeout, TeamConfig team, IntakeAgent intake, TrackedRunStep runStep, PromptRulesLoader rulesLoader,
             OrchestratorEngine.DesignGateMode designGateMode, int maxDesignRounds,
             Duration stallTimeout
     ) {
@@ -350,19 +403,24 @@ public final class SteamRepl {
                     return null;
                 }
             };
-            while (true) {
-                String promptLabel = preferredAgent == null ? "steam> " : "steam[" + preferredAgent + "]> ";
-                String line;
-                try {
-                    line = reader.readLine(promptLabel);
-                } catch (UserInterruptException e) {
-                    continue;
-                } catch (EndOfFileException e) {
-                    break;
+            serialInput = false;
+            try {
+                while (true) {
+                    String promptLabel = preferredAgent == null ? "steam> " : "steam[" + preferredAgent + "]> ";
+                    String line;
+                    try {
+                        line = reader.readLine(promptLabel);
+                    } catch (UserInterruptException e) {
+                        continue;
+                    } catch (EndOfFileException e) {
+                        break;
+                    }
+                    if (!handleTurn(line, history)) {
+                        break;
+                    }
                 }
-                if (!handleTurn(line, history)) {
-                    break;
-                }
+            } finally {
+                awaitActiveRun(history);
             }
             return 0;
         } catch (Exception e) {
@@ -390,6 +448,7 @@ public final class SteamRepl {
                 return null;
             }
         };
+        serialInput = true;
         try {
             String line;
             while ((line = br.readLine()) != null) {
@@ -401,13 +460,93 @@ public final class SteamRepl {
         } catch (Exception e) {
             ui.error("repl", e.getMessage());
             return 1;
+        } finally {
+            // End of input and /quit both wait for the started run, as the synchronous REPL did.
+            awaitActiveRun(history);
         }
+    }
+
+    /**
+     * Starts {@code goal} on a background run thread so the input thread keeps serving inbox
+     * commands. At most one run is active; the run gets a history snapshot and the options computed
+     * now, and its outcome is recorded into {@code history} only on the input thread.
+     */
+    private void startRun(String goal, List<String> history, OrchestratorEngine.OrchestrationOptions opts) {
+        reconcileRun(history);
+        if (activeRun != null) {
+            System.out.println(RUN_ACTIVE_MESSAGE);
+            return;
+        }
+        List<String> snapshot = List.copyOf(history);
+        ActiveRun run = new ActiveRun(goal);
+        Runnable body = () -> {
+            try {
+                OrchestratorEngine.RunOutcome out = runStep.run(goal, snapshot, opts, (runId, operator) -> {
+                    if (runId != null && operator != null && run.registration == null) {
+                        run.registration = new Registration(runId, operator);
+                    }
+                });
+                System.out.println(out.finalAnswer());
+                System.out.flush();
+                run.done.complete(out);
+            } catch (Throwable e) {
+                ui.error("steam", e.getMessage());
+                run.done.completeExceptionally(e);
+            }
+        };
+        activeRun = run;
+        try {
+            Thread.ofPlatform().name("steam-repl-run").daemon(true).start(body);
+        } catch (RuntimeException | Error e) {
+            activeRun = null;
+            ui.error("steam", "Could not start the run: " + e.getMessage());
+        }
+    }
+
+    /** Input thread only: retires a finished run and records its outcome in the session history. */
+    private void reconcileRun(List<String> history) {
+        ActiveRun run = activeRun;
+        if (run == null || !run.done.isDone()) {
+            return;
+        }
+        activeRun = null;
+        if (!run.done.isCompletedExceptionally()) {
+            OrchestratorEngine.RunOutcome out = run.done.join();
+            recordTurn(history, run.goal, out.finalAnswer());
+        }
+    }
+
+    /** Input thread only: waits for the active run, then reconciles it. */
+    private void awaitActiveRun(List<String> history) {
+        ActiveRun run = activeRun;
+        if (run == null) {
+            return;
+        }
+        if (!run.done.isDone()) {
+            System.out.println("等待当前运行结束… / Waiting for the active run to finish...");
+            System.out.flush();
+        }
+        try {
+            run.done.join();
+        } catch (RuntimeException ignored) {
+            // The run thread already reported the failure.
+        }
+        reconcileRun(history);
+    }
+
+    private boolean runInProgress(List<String> history) {
+        reconcileRun(history);
+        return activeRun != null;
     }
 
     private boolean handleTurn(String rawLine, List<String> history) {
         if (rawLine == null) {
             return false;
         }
+        reconcileRun(history);
+        // The run active at dispatch, captured once: inbox commands keep addressing it even if it
+        // completes while they are handled, and never re-reconcile into idle (latest-run) routing.
+        ActiveRun dispatchRun = activeRun;
         String input = rawLine.trim();
         if (input.isEmpty()) {
             return true;
@@ -422,8 +561,16 @@ public final class SteamRepl {
         String[] inboxCommand = input.split("\\s+", 3);
         if (inboxCommand[0].equals("/tell") || inboxCommand[0].equals("/inbox")
                 || inboxCommand[0].equals("/withdraw")) {
-            handleInboxCommand(inboxCommand);
+            handleInboxCommand(inboxCommand, dispatchRun);
             return true;
+        }
+        if (runInProgress(history)) {
+            // Never start a second run or change run options beside the active one.
+            if (!serialInput) {
+                System.out.println(RUN_ACTIVE_MESSAGE);
+                return true;
+            }
+            awaitActiveRun(history);
         }
         if (input.equalsIgnoreCase("/clear")) {
             history.clear();
@@ -553,9 +700,7 @@ public final class SteamRepl {
                 }
             } else if (input.startsWith("/direct ")) {
                 String g = input.substring(8).trim();
-                OrchestratorEngine.RunOutcome out = engine.run(g, history, currentOptions(true));
-                System.out.println(out.finalAnswer());
-                recordTurn(history, g, out.finalAnswer());
+                startRun(g, history, currentOptions(true));
             } else if (input.equals("/run")) {
                 System.out.println("用法 / Usage: /run <目标 / goal>");
             } else if (input.startsWith("/run ")) {
@@ -582,9 +727,7 @@ public final class SteamRepl {
                         return true;
                     }
                 }
-                OrchestratorEngine.RunOutcome out = engine.run(input, history, baseOpts);
-                System.out.println(out.finalAnswer());
-                recordTurn(history, input, out.finalAnswer());
+                startRun(input, history, baseOpts);
             }
         } catch (Exception e) {
             ui.error("steam", e.getMessage());
@@ -684,9 +827,8 @@ public final class SteamRepl {
             // Exact whole-line affirmatives only — sentences, negations and free text do not start work.
             if (Set.of("y", "yes", "是", "是的", "确认", "好", "好的", "执行", "ok", "confirm")
                     .contains(lower)) {
-                OrchestratorEngine.RunOutcome out = runStep.run(pending, history, opts);
-                System.out.println(out.finalAnswer());
-                recordTurn(history, pending, out.finalAnswer());
+                // Confirmation stays on the input thread; only the confirmed run goes to the background.
+                startRun(pending, history, opts);
                 return;
             }
             if (Set.of("", "n", "no", "cancel", "否", "取消").contains(lower)) {
@@ -913,7 +1055,12 @@ public final class SteamRepl {
         }
     }
 
-    private void handleInboxCommand(String[] parts) {
+    /**
+     * Serves an inbox command against {@code dispatchRun}, the run active when the command was
+     * dispatched (null when idle). That run stays the target even if it completes meanwhile; the
+     * store rejects late writes to a finished run instead of falling back to the latest run on disk.
+     */
+    private void handleInboxCommand(String[] parts, ActiveRun dispatchRun) {
         boolean tell = parts[0].equals("/tell");
         boolean withdraw = parts[0].equals("/withdraw");
         if ((tell && parts.length != 3) || (withdraw && parts.length != 3) || (!tell && !withdraw && parts.length > 2)) {
@@ -921,12 +1068,23 @@ public final class SteamRepl {
                     : withdraw ? "Usage: /withdraw <taskId> <seq>" : "Usage: /inbox [taskId]");
             return;
         }
+        // While this REPL's run is active, address exactly that run, never whichever run is latest.
+        Registration active = null;
+        if (dispatchRun != null) {
+            active = dispatchRun.registration;
+            if (active == null) {
+                System.out.println("当前运行尚未就绪（任务收件箱未注册），请在运行就绪后重试 " + parts[0]
+                        + "。 / The active run is not ready yet (its task inbox is not registered); retry "
+                        + parts[0] + " when the run is ready.");
+                return;
+            }
+        }
         var store = new TaskInboxStore(workspace);
         try {
-            String runId = store.resolveRunId(null);
+            String runId = active != null ? active.runId() : store.resolveRunId(null);
             if (tell) {
                 Path path = store.inboxPath(runId, parts[1]);
-                var message = store.append(runId, parts[1], parts[2], operatorFor(runId));
+                var message = store.append(runId, parts[1], parts[2], operatorFor(runId, active));
                 System.out.println(TaskInboxText.sent(message.sequence(), path));
             } else if (withdraw) {
                 int sequence;
@@ -936,7 +1094,7 @@ public final class SteamRepl {
                     throw new IllegalArgumentException("Directive sequence must be a positive number.");
                 }
                 store.inboxPath(runId, parts[1]);
-                var result = store.withdraw(runId, parts[1], sequence, operatorFor(runId));
+                var result = store.withdraw(runId, parts[1], sequence, operatorFor(runId, active));
                 System.out.println(TaskInboxText.withdrawn(parts[1], result.sequence(), result.alreadyWithdrawn()));
             } else {
                 var statuses = parts.length == 1 ? store.statuses(runId) : List.of(store.status(runId, parts[1]));
@@ -951,11 +1109,15 @@ public final class SteamRepl {
     }
 
     /**
-     * Operator proof for signing in the REPL: an explicitly provided {@code STEAM_INBOX_OPERATOR_TOKEN},
-     * otherwise the in-process authorization of a run that this REPL's engine started. A REPL never
+     * Operator proof for signing in the REPL. For this REPL's active run it is that run's in-process
+     * credential, bound to its run ID. Otherwise: an explicitly provided {@code STEAM_INBOX_OPERATOR_TOKEN},
+     * then the in-process authorization of a run that this REPL's engine started. A REPL never
      * gains authority over a run started elsewhere; the store fails closed when this returns null.
      */
-    private TaskInboxStore.OperatorCredential operatorFor(String runId) {
+    private TaskInboxStore.OperatorCredential operatorFor(String runId, Registration active) {
+        if (active != null) {
+            return active.runId().equals(runId) ? active.operator() : null;
+        }
         var explicit = TaskInboxStore.OperatorCredential.fromEnvironment(environment);
         if (explicit.isPresent()) {
             return explicit.get();
@@ -976,6 +1138,8 @@ public final class SteamRepl {
                   /tell <taskId> <消息>  向最近一次运行的任务发送指令（需要 STEAM_INBOX_OPERATOR_TOKEN，或本 REPL 启动的运行）
                   /withdraw <taskId> <seq>  撤回尚未 ACK 的指令（同样需要操作员授权）
                   /inbox [taskId]      查看最近一次运行的指令、ACK、撤回状态和待确认数量（只读，无需授权）
+                                       本 REPL 的运行在后台执行；运行期间 /tell、/withdraw、/inbox 指向该运行，
+                                       其余命令需等待运行结束。 / While this REPL's run is active, these address that run.
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态
                   /team                查看 Coordinator、故障转移链与 Workers 池（健康状态与特长分）
                   /coordinator <id|auto>  指定并保存 Coordinator（规划/探查/审查）到 .steam/team.json。auto 按 PLAN 特长选择

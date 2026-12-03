@@ -170,6 +170,9 @@ public final class CliRunner {
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
             String rawOut = stripAnsi(awaitReader(stdoutReader, 15));
             String rawErr = stripAnsi(awaitReader(stderrReader, 15));
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException();
+            }
             int exitCode = finished ? process.exitValue() : 124;
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 

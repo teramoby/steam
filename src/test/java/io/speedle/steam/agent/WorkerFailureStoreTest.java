@@ -121,6 +121,20 @@ class WorkerFailureStoreTest {
     }
 
     @Test
+    void nullRecentOutcomesAreIgnoredWithoutLosingValidHistory() throws Exception {
+        Path file = tempDir.resolve("w.json");
+        Files.writeString(file, """
+                {"kiro":{"recent":[false,null,false]},"codex":{"recent":[null]}}
+                """);
+        WorkerFailureStore s = store(file);
+        s.recordOutcome("kiro", false);
+        s.recordOutcome("codex", false);
+
+        assertThat(s.isDemoted("kiro")).isTrue();
+        assertThat(s.isDemoted("codex")).isFalse();
+    }
+
+    @Test
     void defaultsMatchDocumentedValues() {
         WorkerFailureStore s = new WorkerFailureStore(tempDir.resolve("d.json"), 5, 3, 600, null);
         assertThat(WorkerFailureStore.DEFAULT_WINDOW).isEqualTo(5);

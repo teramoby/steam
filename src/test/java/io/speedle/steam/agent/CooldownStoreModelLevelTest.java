@@ -7,6 +7,12 @@ import io.speedle.steam.model.FailureKind;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -32,6 +38,39 @@ class CooldownStoreModelLevelTest {
         assertThat(new CooldownStore(file).isModelCoolingDown("a", "m1", now)).isTrue();
         assertThat(store.listActive(now)).hasSize(1);
         assertThat(store.activeModelCooldown("a", "m1", now + 901)).isEmpty();
+    }
+
+    @Test
+    void concurrentInstancesPreserveAllModelCooldowns() throws Exception {
+        Path file = tempDir.resolve("cooldowns.json");
+        Path alias = Files.createDirectories(tempDir.resolve("sub")).resolve("../cooldowns.json");
+        int workers = 6;
+        int models = 10;
+        var start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(workers);
+        try {
+            List<Future<?>> writes = new ArrayList<>();
+            for (int i = 0; i < workers; i++) {
+                String agent = "agent-" + i;
+                CooldownStore store = new CooldownStore(i % 2 == 0 ? file : alias);
+                writes.add(pool.submit(() -> {
+                    start.await();
+                    for (int m = 0; m < models; m++) {
+                        store.recordModel(agent, "model-" + m, FailureKind.RATE_LIMITED, 60, "rate limit");
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> write : writes) {
+                write.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(new CooldownStore(file).listActive(Instant.now().getEpochSecond()))
+                .extracting(entry -> CooldownStore.cooldownKey(entry.agentId(), entry.model()))
+                .hasSize(workers * models).doesNotHaveDuplicates();
     }
 
     @Test

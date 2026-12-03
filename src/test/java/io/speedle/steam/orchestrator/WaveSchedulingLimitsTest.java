@@ -89,6 +89,21 @@ class WaveSchedulingLimitsTest {
         assertThat(opts.workerLimits()).containsEntry("kiro", 1);
     }
 
+    @Test
+    void nonPositiveWorkerLimitIsUnlimitedForOptionsAndDirectWaveSelection() {
+        Map<String, Integer> limits = Map.of("kiro", 0, "codex", -1, "cursor", 2);
+        OrchestratorEngine.OrchestrationOptions opts = new OrchestratorEngine.OrchestrationOptions(
+                java.util.Set.of(), null, true, true, false, 3, 2, 2, true, java.time.Duration.ofSeconds(5),
+                null, java.util.Set.of(), List.of(), Map.of(), Map.of(), limits);
+        assertThat(opts.workerLimits()).containsExactly(Map.entry("cursor", 2));
+
+        List<TaskNode> ready = tasks(3);
+        for (Map<String, Integer> waveLimits : List.of(limits, opts.workerLimits())) {
+            assertThat(OrchestratorEngine.selectWaveBatch(ready, 3, waveLimits, (task, slot) -> "kiro"))
+                    .extracting(OrchestratorEngine.WaveSlot::node).containsExactlyElementsOf(ready);
+        }
+    }
+
     private static long count(List<OrchestratorEngine.WaveSlot> slots, String worker) {
         return slots.stream().filter(s -> worker.equals(s.worker())).count();
     }

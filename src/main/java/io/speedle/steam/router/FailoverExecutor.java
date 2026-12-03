@@ -188,13 +188,13 @@ public final class FailoverExecutor {
                     ui.warn(badge, "执行已取消（线程被中断）");
                     return res.withFailoverTrail(trail);
                 }
-                if (res.isSuccess()) {
-                    break;
-                }
                 if (Thread.currentThread().isInterrupted()) {
                     trail.add(spec.id() + ":cancelled");
                     ui.warn(badge, "执行已取消（线程被中断）");
                     return cancelledResult(spec, criteria.phase(), "execution interrupted", trail);
+                }
+                if (res.isSuccess()) {
+                    break;
                 }
                 FailureKind fk = res.failureKind();
                 boolean limited = fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED;
@@ -343,11 +343,11 @@ public final class FailoverExecutor {
             if (res.failureKind() == FailureKind.CANCELLED) {
                 return res;
             }
-            if (res.isSuccess()) {
-                return res;
-            }
             if (Thread.currentThread().isInterrupted()) {
                 return cancelledResult(spec, criteria.phase(), "execution interrupted", List.of());
+            }
+            if (res.isSuccess()) {
+                return res;
             }
             if (retries >= maxTransientRetries || !isTransient(res)) {
                 return res;

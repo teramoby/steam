@@ -6,15 +6,19 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import io.speedle.steam.model.CooldownEntry;
 import io.speedle.steam.model.FailureKind;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Persistent circuit-breaker registry tracking temporary CLI cooldowns across invocations.
@@ -22,6 +26,7 @@ import java.util.Optional;
 public final class CooldownStore {
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .enable(SerializationFeature.INDENT_OUTPUT);
+    private static final ConcurrentHashMap<Path, Object> JVM_LOCKS = new ConcurrentHashMap<>();
 
     private final Path storePath;
 
@@ -82,36 +87,58 @@ public final class CooldownStore {
     ) {
         long now = Instant.now().getEpochSecond();
         long ttl = durationSeconds > 0 ? durationSeconds : Math.max(30L, kind.defaultCooldownSeconds());
-        Map<String, CooldownEntry> entries = loadActive(now);
         String label = model == null || model.isBlank() ? DEFAULT_MODEL_LABEL : model;
         CooldownEntry entry = new CooldownEntry(agentId, kind, detail, now, now + ttl, label);
-        entries.put(cooldownKey(agentId, model), entry);
-        persist(entries);
+        recordEntry(cooldownKey(agentId, model), entry);
         return entry;
     }
 
     public synchronized CooldownEntry record(String agentId, FailureKind kind, long durationSeconds, String reason) {
         long now = Instant.now().getEpochSecond();
         long ttl = durationSeconds > 0 ? durationSeconds : Math.max(30L, kind.defaultCooldownSeconds());
-        Map<String, CooldownEntry> entries = loadActive(now);
         CooldownEntry entry = new CooldownEntry(agentId, kind, reason, now, now + ttl);
-        entries.put(agentId, entry);
-        persist(entries);
+        recordEntry(agentId, entry);
         return entry;
     }
 
-    public synchronized void clear(String agentId) {
-        long now = Instant.now().getEpochSecond();
-        Map<String, CooldownEntry> entries = loadActive(now);
-        boolean changed = entries.remove(agentId) != null;
-        changed |= entries.keySet().removeIf(key -> key.startsWith(agentId + MODEL_KEY_SEPARATOR));
-        if (changed) {
+    private void recordEntry(String key, CooldownEntry entry) {
+        locked(() -> {
+            Map<String, CooldownEntry> entries = loadActive(Instant.now().getEpochSecond());
+            entries.put(key, entry);
             persist(entries);
-        }
+        });
+    }
+
+    public synchronized void clear(String agentId) {
+        locked(() -> {
+            Map<String, CooldownEntry> entries = loadActive(Instant.now().getEpochSecond());
+            boolean changed = entries.remove(agentId) != null;
+            changed |= entries.keySet().removeIf(key -> key.startsWith(agentId + MODEL_KEY_SEPARATOR));
+            if (changed) {
+                persist(entries);
+            }
+        });
     }
 
     public synchronized void clearAll() {
-        persist(Map.of());
+        locked(() -> persist(Map.of()));
+    }
+
+    /** Serializes read-modify-write cycles across threads and processes via a sibling lock file. */
+    private void locked(Runnable action) {
+        Path lockFile = storePath.toAbsolutePath().resolveSibling(storePath.getFileName() + ".lock");
+        try {
+            Files.createDirectories(lockFile.getParent());
+            Path canonicalLock = lockFile.getParent().toRealPath().resolve(lockFile.getFileName());
+            synchronized (JVM_LOCKS.computeIfAbsent(canonicalLock, ignored -> new Object())) {
+                try (var channel = FileChannel.open(canonicalLock, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                     var lock = channel.lock()) {
+                    action.run();
+                }
+            }
+        } catch (IOException | OverlappingFileLockException ignored) {
+            // Best-effort cache: skip an update rather than write without the lock.
+        }
     }
 
     private Map<String, CooldownEntry> loadActive(long nowEpochSec) {
@@ -140,12 +167,8 @@ public final class CooldownStore {
     }
 
     private void persist(Map<String, CooldownEntry> entries) {
+        Path tmp = storePath.resolveSibling(storePath.getFileName() + ".tmp." + ProcessHandle.current().pid());
         try {
-            Path parent = storePath.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-            Path tmp = storePath.resolveSibling(storePath.getFileName() + ".tmp." + ProcessHandle.current().pid());
             MAPPER.writeValue(tmp.toFile(), entries);
             try {
                 Files.move(tmp, storePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -154,6 +177,11 @@ public final class CooldownStore {
             }
         } catch (IOException ignored) {
             // Best-effort persistence; never crash a user task over cache I/O
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignoredToo) {
+                // Nothing more to do.
+            }
         }
     }
 }

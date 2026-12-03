@@ -24,8 +24,12 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class FailoverModelChainAndRetryTest {
     private static final String QUOTA = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 15m";
@@ -420,6 +424,61 @@ class FailoverModelChainAndRetryTest {
         assertThat(interruptedAfter.get()).isTrue();
         assertThat(f.calls("a")).containsExactly("m1");
         assertThat(f.calls("b")).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void interruptDuringPostExitOutputDrainCancels(boolean routeThroughFailover) throws Exception {
+        Path descendantPid = tempDir.resolve("sleep.pid");
+        Fixture f = fixture("""
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$2" >> "%1$s/a.calls"
+                sleep 20 &
+                echo "$!" > "%2$s"
+                # Give the reader time to enter the pipe read before this process exits.
+                sleep 0.2
+                exit 0
+                """.formatted(tempDir, descendantPid), okScript("b-ok"));
+        ModelOptions model = new ModelOptions("m1", null, List.of("m2"));
+        var result = new AtomicReference<ExecutionResult>();
+        var interruptedAfter = new AtomicBoolean();
+        Thread worker = new Thread(() -> {
+            ExecutionResult res = routeThroughFailover
+                    ? f.run(true, Map.of("a", model))
+                    : new CliRunner(f.registry).executeConfigured(f.registry.findSpec("a").orElseThrow(),
+                            TaskPhase.CODE, "implement", tempDir, true, model, Duration.ofSeconds(10), null);
+            result.set(res);
+            interruptedAfter.set(Thread.currentThread().isInterrupted());
+        });
+        worker.start();
+        try {
+            awaitCondition(() -> worker.getState() == Thread.State.TIMED_WAITING
+                    && java.util.Arrays.stream(worker.getStackTrace()).anyMatch(frame ->
+                            frame.getClassName().equals(CliRunner.class.getName())
+                                    && frame.getMethodName().equals("awaitReader")), Duration.ofSeconds(5));
+            worker.interrupt();
+            worker.join(3_000L);
+
+            assertThat(worker.isAlive()).isFalse();
+            assertThat(result.get().failureKind()).isEqualTo(FailureKind.CANCELLED);
+            assertThat(result.get().isSuccess()).isFalse();
+            assertThat(interruptedAfter.get()).isTrue();
+            if (routeThroughFailover) {
+                assertThat(result.get().failoverTrail()).containsExactly("a:cancelled");
+                assertThat(Files.exists(tempDir.resolve("worker-failures.json"))).isFalse();
+            }
+            assertThat(f.cooldowns.listActive(Instant.now().getEpochSecond())).isEmpty();
+            assertThat(f.calls("a")).containsExactly("m1");
+            assertThat(f.calls("b")).isEmpty();
+        } finally {
+            worker.interrupt();
+            if (Files.isRegularFile(descendantPid)) {
+                long pid = Long.parseLong(Files.readString(descendantPid).trim());
+                ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+            }
+            worker.join(3_000L);
+        }
     }
 
     @Test

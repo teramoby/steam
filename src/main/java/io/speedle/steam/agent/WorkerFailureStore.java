@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
@@ -43,7 +44,7 @@ public final class WorkerFailureStore {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record AgentState(List<Boolean> recent, long demotedUntilEpochSec, int demotionFailures) {
         public AgentState {
-            recent = recent == null ? List.of() : List.copyOf(recent);
+            recent = recent == null ? List.of() : recent.stream().filter(Objects::nonNull).toList();
         }
     }
 

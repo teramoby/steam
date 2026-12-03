@@ -142,7 +142,15 @@ public final class OrchestratorEngine {
             backupCoordinators = backupCoordinators == null ? List.of() : List.copyOf(backupCoordinators);
             coordinatorOptions = copyOptionsMap(coordinatorOptions);
             workerOptions = copyOptionsMap(workerOptions);
-            workerLimits = workerLimits == null || workerLimits.isEmpty() ? Map.of() : Map.copyOf(workerLimits);
+            Map<String, Integer> positiveLimits = new HashMap<>();
+            if (workerLimits != null) {
+                workerLimits.forEach((worker, limit) -> {
+                    if (limit != null && limit > 0) {
+                        positiveLimits.put(worker, limit);
+                    }
+                });
+            }
+            workerLimits = Map.copyOf(positiveLimits);
         }
 
         public OrchestrationOptions(
@@ -778,6 +786,9 @@ public final class OrchestratorEngine {
             List<WaveSlot> waveSlots = selectWaveBatch(
                     ready, maxBatch, opts.workerLimits(),
                     (task, slot) -> preferredCoder(task, opts, healthyCoders, slot));
+            if (waveSlots.isEmpty()) {
+                throw new IllegalStateException("No tasks selected for a wave with " + ready.size() + " ready tasks");
+            }
 
             record WaveItemOutcome(TaskNode node, TaskExecutionRecord record, WorktreeManager.WorktreeHandle handle) {}
             List<WaveItemOutcome> waveOutcomes = new ArrayList<>();
@@ -977,7 +988,7 @@ public final class OrchestratorEngine {
 
     /**
      * Selects a conflict-free batch for one wave. The batch never exceeds {@code maxParallel} tasks
-     * and never routes more than {@code workerLimits.get(worker)} tasks to the same worker. Tasks
+     * and respects positive per-worker limits. Tasks
      * that do not fit stay ready and are scheduled in a later wave.
      */
     static List<WaveSlot> selectWaveBatch(
@@ -1003,7 +1014,7 @@ public final class OrchestratorEngine {
             }
             String worker = assign.apply(candidate, selected.size());
             Integer limit = worker == null ? null : limits.get(worker.toLowerCase(Locale.ROOT));
-            if (limit != null && perWorker.getOrDefault(worker.toLowerCase(Locale.ROOT), 0) >= limit) {
+            if (limit != null && limit > 0 && perWorker.getOrDefault(worker.toLowerCase(Locale.ROOT), 0) >= limit) {
                 continue;
             }
             if (worker != null) {

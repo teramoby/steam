@@ -34,7 +34,7 @@ import java.util.stream.Collectors;
  * Executes LLM CLI subprocesses using Java 21 Virtual Threads for non-blocking concurrent
  * stdin/stdout/stderr streaming, strict timeout enforcement, and descendant cleanup.
  */
-public final class CliRunner {
+public class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final String PROMPT_TOKEN = "{prompt}";
 
@@ -184,7 +184,11 @@ public final class CliRunner {
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
             String rawOut = stripAnsi(awaitReader(stdoutReader, 15));
             String rawErr = stripAnsi(awaitReader(stderrReader, 15));
-            if (Thread.currentThread().isInterrupted()) {
+            // Preserve an already-completed exit-0 result if interrupt only arrived during pipe drain
+            // (e.g. a grandchild still holds stdout). Keep the interrupt flag so the caller stops
+            // before starting any subsequent step; still CANCELLED when wait/execution was interrupted
+            // before normal exit-0 completion.
+            if ((!finished || process.exitValue() != 0) && Thread.currentThread().isInterrupted()) {
                 return cancelled(spec, phase, startNanos, "Interrupted");
             }
             if (outcome == WaitOutcome.STALLED) {

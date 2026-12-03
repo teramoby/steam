@@ -105,9 +105,8 @@ public final class FailoverExecutor {
             trail.add(spec.id() + ":" + fk.name().toLowerCase());
             lastFailure = res.withFailoverTrail(trail);
 
-            if (fk == FailureKind.CANCELLED || Thread.currentThread().isInterrupted()) {
-                // The caller is shutting down. Trying another candidate would abort immediately,
-                // log a fake failover and cool down an agent that never actually ran.
+            if (fk == FailureKind.CANCELLED) {
+                // Cancellation is never cooldown-eligible; do not try another candidate.
                 ui.warn(badge, "执行已取消，停止后续自动切换");
                 break;
             }
@@ -116,6 +115,8 @@ public final class FailoverExecutor {
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
             if (fk.isCooldownEligible()) {
+                // Record a genuine provider outage before honouring a late interrupt, so the
+                // circuit breaker still trips even when cancellation arrives during teardown.
                 CooldownEntry cd = cooldownStore.record(
                         spec.id(),
                         fk,
@@ -137,6 +138,12 @@ public final class FailoverExecutor {
             } else {
                 String summary = modelDetail != null ? modelDetail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
                 ui.error(badge, summary);
+            }
+
+            if (Thread.currentThread().isInterrupted()) {
+                // Stop the chain after any cooldown above; do not start the next candidate.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
             }
         }
 

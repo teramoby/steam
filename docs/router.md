@@ -23,7 +23,7 @@ Two classes choose which agent CLI runs a phase and what happens when it fails. 
 
 1. The agent runs with its configured model and effort. Each agent uses its own options, so a failover target applies its own settings.
 2. On success, the result is returned with a trail such as `[agy:rate_limited, claude:ok]`.
-3. On failure, the output is classified. A cooldown-eligible kind (`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `AUTH_REQUIRED`, `UNAVAILABLE`) is written to `CooldownStore`, and a warning names the next agent. A failover-eligible kind without a cooldown (`TIMEOUT`, `EXECUTION_ERROR`, `MODEL_UNAVAILABLE`) moves on to the next agent without a cooldown. A `CANCELLED` result (the calling thread was interrupted) ends the chain immediately: no cooldown is recorded and no further candidate is tried.
+3. On failure, the output is classified. A cooldown-eligible kind (`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `AUTH_REQUIRED`, `UNAVAILABLE`) is written to `CooldownStore`, and a warning names the next agent. A failover-eligible kind without a cooldown (`TIMEOUT`, `EXECUTION_ERROR`, `MODEL_UNAVAILABLE`) moves on to the next agent without a cooldown. A `CANCELLED` result or an interrupted calling thread stops the failover chain without attempting further candidates (after recording any genuine provider cooldown already returned).
 4. When the candidates are exhausted, the last failure is returned.
 
 ## Role routing in `OrchestratorEngine`

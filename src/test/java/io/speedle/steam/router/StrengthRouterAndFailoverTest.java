@@ -27,7 +27,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -252,6 +254,67 @@ class StrengthRouterAndFailoverTest {
         assertThat(retryLow.exitCode()).isZero();
         assertThat(retryLow.agentId()).isEqualTo("first");
         assertThat(retryLow.stdout()).contains("first-ok");
+    }
+
+    @Test
+    void rateLimitedResultRecordsCooldownThenStopsWhenThreadInterrupted() throws Exception {
+        Path bin = writeExecutable(tempDir.resolve("noop-rate-cli"), "#!/bin/sh\nexit 0\n");
+        AgentSpec first = agent("first", "vendor-a", bin, Map.of(TaskPhase.CODE, 100), List.of("java"));
+        AgentSpec second = agent("second", "vendor-b", bin, Map.of(TaskPhase.CODE, 40), List.of("docs"));
+        CooldownStore store = new CooldownStore(tempDir.resolve("rate-interrupt-cooldowns.json"));
+        AgentRegistry registry = new AgentRegistry(store, List.of(first, second), List.of(tempDir));
+        var calls = new AtomicInteger();
+        CliRunner runner = new CliRunner(registry) {
+            @Override
+            public ExecutionResult executeConfigured(
+                    AgentSpec spec, TaskPhase phase, String prompt, Path workingDir, boolean allowWrite,
+                    ModelOptions options, Duration timeout, Duration stallTimeout,
+                    Consumer<String> liveLineListener
+            ) {
+                if (calls.incrementAndGet() > 1) {
+                    throw new AssertionError("second candidate must not run after interrupt");
+                }
+                Thread.currentThread().interrupt();
+                return new ExecutionResult(
+                        spec.id(),
+                        spec.vendor(),
+                        phase,
+                        1,
+                        "",
+                        "rate limit exceeded, too many requests",
+                        5L,
+                        FailureKind.RATE_LIMITED,
+                        FailureKind.RATE_LIMITED.defaultCooldownSeconds(),
+                        List.of()
+                );
+            }
+        };
+        FailoverExecutor failover = new FailoverExecutor(
+                new StrengthRouter(registry),
+                runner,
+                store,
+                new ConsoleUi(new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8),
+                        false, false, false)
+        );
+
+        ExecutionResult failed = failover.executeWithFailover(
+                StrengthRouter.RoutingCriteria.simple(TaskPhase.CODE, "java rate interrupt"),
+                "implement the change",
+                tempDir,
+                false,
+                Duration.ofSeconds(30)
+        );
+
+        assertThat(Thread.interrupted()).isTrue();
+        assertThat(failed.failureKind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(failed.agentId()).isEqualTo("first");
+        assertThat(failed.failoverTrail()).containsExactly("first:rate_limited");
+        assertThat(calls.get()).isEqualTo(1);
+
+        long now = Instant.now().getEpochSecond();
+        CooldownEntry cooled = store.activeFor("first", now).orElseThrow();
+        assertThat(cooled.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(store.activeFor("second", now)).isEmpty();
     }
 
     @Test

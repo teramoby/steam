@@ -56,7 +56,7 @@ class CliRunnerStallTest {
     }
 
     @Test
-    void interruptCancelsTheRunRestoresTheFlagAndKillsTheProcessTree() throws Exception {
+    void interruptWhileStillRunningReturnsCancelledAndPreservesInterruptFlag() throws Exception {
         var agent = new AgentSpec("shell", "Shell", "local", "/bin/sh",
                 List.of("-c", "echo $$ > \"$PWD/interrupt.pid\"; while :; do sleep 0.05; done"),
                 List.of(), List.of(), null, null, Map.of(), List.of(), true);
@@ -84,6 +84,61 @@ class CliRunnerStallTest {
         assertThat(cancelled.exitCode()).isEqualTo(130);
         assertThat(interruptedAfterReturn).isTrue();
         awaitProcessGone(pid);
+    }
+
+    @Test
+    void exitZeroResultIsPreservedWhenInterruptedDuringPipeDrain() throws Exception {
+        // Shell exits 0 after writing output, but a background child keeps stdout open so
+        // awaitReader blocks in the teardown window where a late interrupt can arrive.
+        var agent = new AgentSpec("shell", "Shell", "local", "/bin/sh",
+                List.of("-c", """
+                        echo done
+                        echo $$ > "$PWD/exit0.pid"
+                        touch "$PWD/exit0.marker"
+                        sleep 30 &
+                        echo $! > "$PWD/exit0.child.pid"
+                        exit 0
+                        """),
+                List.of(), List.of(), null, null, Map.of(), List.of(), true);
+        var registry = new AgentRegistry(new CooldownStore(workspace.resolve("cooldowns-exit0.json")),
+                List.of(agent), List.of());
+        var result = new AtomicReference<ExecutionResult>();
+        var interruptedAfterReturn = new AtomicBoolean();
+        Thread thread = Thread.ofVirtual().start(() -> {
+            result.set(new CliRunner(registry).execute(agent, TaskPhase.EXPLORE, null, workspace,
+                    false, null, Duration.ofSeconds(30), null, null));
+            interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
+        });
+
+        awaitMarker(workspace.resolve("exit0.marker"));
+        long pid = awaitPid(workspace.resolve("exit0.pid"));
+        awaitProcessGone(pid);
+        // Shell has exited 0; interrupt during the bounded pipe-drain join (child holds stdout).
+        thread.interrupt();
+        thread.join(Duration.ofSeconds(10));
+
+        assertThat(thread.isAlive()).isFalse();
+        ExecutionResult completed = result.get();
+        // Pipe drain may return empty buffers when interrupted mid-join; the important contract is
+        // that an already-completed exit-0 process is not rewritten as CANCELLED.
+        assertThat(completed.exitCode()).isZero();
+        assertThat(completed.failureKind()).isNotEqualTo(FailureKind.CANCELLED);
+        assertThat(completed.isSuccess()).isTrue();
+        assertThat(interruptedAfterReturn).isTrue();
+        long childPid = awaitPid(workspace.resolve("exit0.child.pid"));
+        ProcessHandle.of(childPid).ifPresent(ProcessHandle::destroyForcibly);
+        awaitProcessGone(childPid);
+    }
+
+    private static void awaitMarker(Path marker) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            if (Files.exists(marker)) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("marker was not created: " + marker);
     }
 
     private static long awaitPid(Path pidFile) throws Exception {

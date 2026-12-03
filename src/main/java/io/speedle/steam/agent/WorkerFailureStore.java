@@ -191,19 +191,27 @@ public final class WorkerFailureStore {
     /** Serializes read-modify-write cycles across processes via an advisory lock file. */
     private void locked(Runnable action) {
         Path lockFile = storePath.resolveSibling(storePath.getFileName() + ".lock");
+        FileChannel channel = null;
+        FileLock lock = null;
         try {
             Path parent = lockFile.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            try (FileChannel channel = FileChannel.open(lockFile,
-                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 FileLock ignored = channel.lock()) {
-                action.run();
-            }
+            channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            lock = channel.lock();
         } catch (IOException e) {
             // Best-effort: never fail a user task over cache I/O.
+            closeQuietly(lock);
+            closeQuietly(channel);
             action.run();
+            return;
+        }
+        try {
+            action.run();
+        } finally {
+            closeQuietly(lock);
+            closeQuietly(channel);
         }
     }
 
@@ -242,6 +250,16 @@ public final class WorkerFailureStore {
             return value > 0 ? value : fallback;
         } catch (NumberFormatException e) {
             return fallback;
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable c) {
+        if (c != null) {
+            try {
+                c.close();
+            } catch (Exception ignored) {
+                // ignore
+            }
         }
     }
 }

@@ -17,6 +17,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Pattern;
 
 /**
@@ -44,6 +46,7 @@ public final class FailoverExecutor {
     private final WorkerFailureStore failureStore;
     private final int maxTransientRetries;
     private final long retryBackoffMillis;
+    private final Map<String, Semaphore> workerPermits = new ConcurrentHashMap<>();
 
     public FailoverExecutor(
             StrengthRouter router,
@@ -102,6 +105,23 @@ public final class FailoverExecutor {
             Duration timeout,
             Map<String, ModelOptions> modelOptionsByAgent
     ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, modelOptionsByAgent, Map.of());
+    }
+
+    /**
+     * Same as above, additionally capping concurrent write executions per worker at run time so a
+     * task that fails over onto a capped worker still respects that worker's limit.
+     */
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria,
+            String prompt,
+            Path workingDir,
+            boolean allowWrite,
+            Duration timeout,
+            Map<String, ModelOptions> modelOptionsByAgent,
+            Map<String, Integer> workerLimits
+    ) {
+        Map<String, Integer> limits = workerLimits == null ? Map.of() : workerLimits;
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
             throw new IllegalStateException(
@@ -130,9 +150,10 @@ public final class FailoverExecutor {
             for (int m = 0; m < chain.size(); m++) {
                 String model = chain.get(m);
                 long now = Instant.now().getEpochSecond();
-                if (model != null && cooldownStore.isModelCoolingDown(spec.id(), model, now)) {
-                    trail.add(spec.id() + "/" + model + ":model_cooldown");
-                    ui.step(badge, "模型 " + model + " 仍在冷却中，已跳过");
+                if (cooldownStore.isModelCoolingDown(spec.id(), model, now)) {
+                    String label = model == null ? "(default)" : model;
+                    trail.add(spec.id() + "/" + (model == null ? "default" : model) + ":model_cooldown");
+                    ui.step(badge, "模型 " + label + " 仍在冷却中，已跳过");
                     modelsExhausted = true;
                     continue;
                 }
@@ -140,7 +161,7 @@ public final class FailoverExecutor {
                 String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
                 res = runWithRetries(spec, criteria, prompt, workingDir, allowWrite,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
-                        timeout, badge, attempt, trail);
+                        timeout, badge, attempt, trail, limits);
                 if (res.isSuccess()) {
                     break;
                 }
@@ -239,13 +260,24 @@ public final class FailoverExecutor {
             Duration timeout,
             String badge,
             String attemptLabel,
-            List<String> trail
+            List<String> trail,
+            Map<String, Integer> limits
     ) {
         int retries = 0;
         String effectivePrompt = prompt;
         while (true) {
             ExecutionResult res;
             // The handle exists only while the CLI process runs, so queued or finished work never animates.
+            Semaphore permit = permitFor(limits, spec.id(), criteria.phase(), allowWrite);
+            if (permit != null) {
+                try {
+                    permit.acquire();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return new ExecutionResult(spec.id(), spec.vendor(), criteria.phase(), -1, "",
+                            "interrupted while waiting for worker slot", 0L, FailureKind.EXECUTION_ERROR, 0L, List.of());
+                }
+            }
             try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
                 res = runner.executeConfigured(
                         spec,
@@ -257,6 +289,10 @@ public final class FailoverExecutor {
                         timeout,
                         ui.liveLineListener(spec.id(), progress)
                 );
+            } finally {
+                if (permit != null) {
+                    permit.release();
+                }
             }
             if (res.isSuccess() || retries >= maxTransientRetries || !isTransient(res)) {
                 return res;
@@ -271,6 +307,17 @@ public final class FailoverExecutor {
                 return res;
             }
         }
+    }
+
+    private Semaphore permitFor(Map<String, Integer> limits, String agentId, TaskPhase phase, boolean allowWrite) {
+        if (!allowWrite || phase != TaskPhase.CODE) {
+            return null;
+        }
+        Integer limit = limits.get(agentId);
+        if (limit == null || limit < 1) {
+            return null;
+        }
+        return workerPermits.computeIfAbsent(agentId + "#" + limit, k -> new Semaphore(limit, true));
     }
 
     private boolean sleepBackoff(int retry) {

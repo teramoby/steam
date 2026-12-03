@@ -878,7 +878,8 @@ public final class OrchestratorEngine {
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
-                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions());
+                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions(),
+                    opts.workerLimits());
             combinedTrail.addAll(codeRes.failoverTrail());
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();

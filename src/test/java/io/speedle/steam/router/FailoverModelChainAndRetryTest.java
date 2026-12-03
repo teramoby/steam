@@ -236,7 +236,71 @@ class FailoverModelChainAndRetryTest {
         assertThat(f.failures.isDemoted("a")).isFalse();
     }
 
-    // --- fixtures -------------------------------------------------------------------------
+    @Test
+    void defaultModelCooldownIsHonoredWhenOnlyFallbacksAreConfigured() throws Exception {
+        String script = """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$*" >> "%s/a.calls"
+                case "$*" in
+                    *--model*) echo "a-fallback-ok";;
+                    *) echo '%s' >&2; exit 3;;
+                esac
+                """.formatted(tempDir, QUOTA);
+        Fixture f = fixture(script, okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions(null, null, List.of("m2")));
+
+        ExecutionResult first = f.run(false, options);
+        ExecutionResult second = f.run(false, options);
+
+        assertThat(first.agentId()).isEqualTo("a");
+        assertThat(first.failoverTrail()).containsExactly("a/default:quota_exhausted", "a:ok");
+        assertThat(f.cooldowns.isModelCoolingDown("a", null, Instant.now().getEpochSecond())).isTrue();
+        assertThat(second.isSuccess()).isTrue();
+        assertThat(second.failoverTrail()).containsExactly("a/default:model_cooldown", "a:ok");
+        List<String> calls = f.calls("a");
+        assertThat(calls).hasSize(3);
+        assertThat(calls.get(2)).contains("m2");
+    }
+
+    @Test
+    void failoverOntoCappedWorkerRespectsItsRuntimeLimit() throws Exception {
+        Path active = Files.createDirectories(tempDir.resolve("active"));
+        String failA = "#!/bin/sh\n/bin/cat >/dev/null\necho 'boom: build failed' >&2\nexit 3\n";
+        String slowB = """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                touch "%1$s/$$"
+                ls "%1$s" | wc -l >> "%2$s/b.concurrency"
+                sleep 0.4
+                rm -f "%1$s/$$"
+                echo b-ok
+                """.formatted(active, tempDir);
+        Fixture f = fixture(failA, slowB);
+        Map<String, Integer> limits = Map.of("b", 1);
+        int tasks = 4;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(tasks);
+        try {
+            List<java.util.concurrent.Future<ExecutionResult>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < tasks; i++) {
+                futures.add(pool.submit(() -> f.failover.executeWithFailover(
+                        new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", Set.of(), null, null, null),
+                        "implement", tempDir, true, Duration.ofSeconds(20), Map.of(), limits)));
+            }
+            for (var fut : futures) {
+                ExecutionResult r = fut.get();
+                assertThat(r.isSuccess()).isTrue();
+                assertThat(r.agentId()).isEqualTo("b");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        List<String> seen = Files.readAllLines(tempDir.resolve("b.concurrency"));
+        assertThat(seen).hasSize(tasks);
+        assertThat(seen.stream().map(String::trim).mapToInt(Integer::parseInt).max().orElse(0)).isEqualTo(1);
+    }
+
+    // --- fixtures --------------------------------------------------------------------------
 
     private Fixture fixture(String scriptA, String scriptB) throws Exception {
         return fixture(scriptA, scriptB, 2, Duration.ofSeconds(20));

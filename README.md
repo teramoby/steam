@@ -246,6 +246,43 @@ source <(steam completion)
 
 可在 `~/.config/steam/agents.json` 注册本地 CLI，或覆盖内置参数；项目 `.steam/agents.json` 只能为已有 Agent 追加禁用规则，未知 id 会被跳过并给出警告。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。
 
+### 多账号 / 多 Profile 轮换
+
+同一个 `executable` 可以在用户级 `~/.config/steam/agents.json` 中注册多个条目，每个条目拥有独立的 `id`、独立的配额冷却，并在 `steam agents` 与 `steam team` 中分别显示。可选字段 `env`（该 Agent 进程的环境变量，`~/` 开头的值会展开为用户主目录，不允许 `DEEPSEEK_API_KEY`）与 `extraArgs`（插入在子命令之后、模型与模板参数之前，例如 `["--settings", "~/.claude/settings.json.alt"]`）用于选择 Profile。`env` 设置 `CLAUDE_CONFIG_DIR` 时，会先移除继承的 Claude 登录令牌变量。Steam 不会读取这些设置文件，也不会在输出中打印 `env` 的值；项目级 `.steam/agents.json` 中的 `env` 与 `extraArgs` 会被忽略。
+
+```json
+[
+  {
+    "id": "claude-a",
+    "enabled": true,
+    "displayName": "Claude Code (account A)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}
+  },
+  {
+    "id": "claude-b",
+    "enabled": true,
+    "displayName": "Claude Code (account B)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}
+  }
+]
+```
+
+`claude-a` 触发 429 / `usage_limit_reached` 时只有 `claude-a` 进入冷却，故障转移会带着原提示切换到 `claude-b`：
+
+```bash
+steam team --set-coordinator claude-a --set-backups claude-b
+```
+
 ## Pull request 审查
 
 ReviewBot 已配置为审查来自本仓库的非草稿 PR；Codex 已配置为在每次推送时自动审查所有 PR。支持的触发方式和审查边界见[自动审查配置与命令](.github/REVIEWBOT.md)。

@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
@@ -255,6 +256,12 @@ public final class WorktreeManager {
                                     + "; the base worktree has unexpected tracked modifications and was not reset;"
                                     + " inspect " + baseWorktree + " manually");
                         }
+                        // reset --hard would overwrite untracked files at paths the base commit tracks.
+                        if (!hasNoUntrackedFiles(baseWorktree)) {
+                            return new MergeResult(false, held
+                                    + "; the base worktree has untracked files and was not reset;"
+                                    + " inspect " + baseWorktree + " manually");
+                        }
                         if (!restoreBaseWorktree(baseWorktree, baseRef, baseSha)) {
                             return new MergeResult(false, held
                                     + "; automatic restoration of the base worktree failed; inspect "
@@ -310,6 +317,16 @@ public final class WorktreeManager {
             return runGit(worktree, List.of("diff", "--quiet", "--no-ext-diff", sha, "--")).exitCode == 0
                     && runGit(worktree, List.of("diff", "--cached", "--quiet", "--no-ext-diff", sha, "--"))
                     .exitCode == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** True only if git status succeeds and reports no untracked files; any error counts as untracked. */
+    private boolean hasNoUntrackedFiles(Path worktree) {
+        try {
+            CmdOut status = runGit(worktree, List.of("status", "--porcelain", "--untracked-files=all"));
+            return status.exitCode == 0 && status.stdout.lines().noneMatch(line -> line.startsWith("?? "));
         } catch (RuntimeException e) {
             return false;
         }
@@ -521,7 +538,7 @@ public final class WorktreeManager {
                 TREE_LOOKUP_MAX_BYTES);
         if (tree.exitCode != 0 || tree.stdout == null) return Optional.empty();
         String treeSha = tree.stdout.trim();
-        var pending = new ArrayDeque<>(List.of(relativePath.split("/", -1)));
+        var pending = new ArrayDeque<>(Arrays.asList(relativePath.split("/", -1)));
         var directory = new ArrayList<String>();
         int hops = 0;
         while (!pending.isEmpty()) {
@@ -561,7 +578,7 @@ public final class WorktreeManager {
                             || target.getBytes(StandardCharsets.UTF_8).length > maxTargetBytes) {
                         return Optional.empty();
                     }
-                    for (String component : List.of(target.split("/", -1)).reversed()) {
+                    for (String component : Arrays.asList(target.split("/", -1)).reversed()) {
                         pending.addFirst(component);
                     }
                 }

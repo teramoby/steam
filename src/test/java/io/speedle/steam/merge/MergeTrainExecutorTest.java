@@ -29,6 +29,8 @@ class MergeTrainExecutorTest {
         command("config", "user.name", "Merge Train Test");
         command("config", "user.email", "queue@example.test");
         commit("shared.txt", "original\n");
+        // Test scaffolding must not count as untracked content in the base worktree.
+        Files.writeString(repo.resolve(".git/info/exclude"), "test-hooks/\n.steam/\n");
         store = new MergeQueueStore(repo);
         train = new MergeTrainExecutor(git.detectContext(repo).orElseThrow(), git, store);
     }
@@ -205,8 +207,33 @@ class MergeTrainExecutorTest {
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 
+    @Test
+    void untrackedFileAtBaseTrackedPathIsPreservedOnRollback() throws Exception {
+        String base = commit("old.txt", "tracked\n");
+        command("switch", "-c", "feature");
+        command("rm", "-q", "--", "old.txt");
+        command("commit", "--no-gpg-sign", "-m", "delete old.txt");
+        command("switch", "main");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Detach HEAD and recreate the deleted path as an untracked file that reset --hard would overwrite.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach\n"
+                + "echo untracked > old.txt\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("untracked files and was not reset"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("untracked\n", Files.readString(repo.resolve("old.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
     private void assertBaseWorktreeRestored(String base) throws Exception {
-        Files.writeString(repo.resolve(".git/info/exclude"), "test-hooks/\n.steam/\n");
         assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
         assertEquals(base, command("rev-parse", "refs/heads/main"));
         assertEquals("", command("status", "--porcelain"));

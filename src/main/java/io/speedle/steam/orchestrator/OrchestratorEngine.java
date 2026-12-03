@@ -825,7 +825,10 @@ public final class OrchestratorEngine {
                             ui.warn("git:merge", mr.message());
                         }
                     } else {
-                        keepBranch = true;
+                        // Keep rejected branches only when they contain CODE commits beyond the wave
+                        // base (e.g. code-review rejection). Pre-code DESIGN halts leave an empty
+                        // branch at baseSha and should be removed.
+                        keepBranch = branchHasCommitsBeyondBase(gitCtx.repoRoot(), handle);
                     }
                     worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, !keepBranch);
                 }
@@ -934,7 +937,7 @@ public final class OrchestratorEngine {
 
             String diff = worktreeManager.diffAgainstBase(handle.worktreePath(), handle.baseSha(), 80_000);
             String reviewPrompt = buildReviewPrompt(
-                    node.title() + "\n" + node.description(), node.acceptance(), diff, rules);
+                    node.title() + "\n" + node.description(), node.acceptance(), diff, rules, approvedDesign);
             StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
 
             ExecutionResult revRes = failover.executeWithFailover(
@@ -1044,6 +1047,12 @@ public final class OrchestratorEngine {
             }
 
             lastDesign = designRes.stdout() == null ? "" : designRes.stdout().strip();
+            if (lastDesign.isBlank()) {
+                String message = "设计输出为空，未进入编码";
+                ui.warn(ConsoleUi.formatAgentPhase(lastAuthor.isBlank() ? "design" : lastAuthor, TaskPhase.DESIGN),
+                        "任务 [" + node.id() + "] " + message);
+                return new DesignGateOutcome(false, "", message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+            }
             try {
                 persistDesignProposal(runId, node.id(), lastDesign);
             } catch (IOException e) {
@@ -1661,6 +1670,39 @@ public final class OrchestratorEngine {
         sb.append("Implement the task according to the approved design above.\n");
     }
 
+    private static void appendApprovedDesignForReview(StringBuilder sb, String approvedDesign) {
+        if (approvedDesign == null || approvedDesign.isBlank()) {
+            return;
+        }
+        sb.append('\n').append(BEGIN_APPROVED_DESIGN).append('\n');
+        sb.append(boundDesignText(approvedDesign));
+        if (!approvedDesign.endsWith("\n") && approvedDesign.length() <= MAX_DESIGN_INJECTION_CHARS) {
+            sb.append('\n');
+        }
+        sb.append(END_APPROVED_DESIGN).append('\n');
+        sb.append("The Coordinator-approved design above is advisory context for detecting implementation drift. ");
+        sb.append("Acceptance criteria and the JSON review contract remain authoritative; ");
+        sb.append("request REVISE when the diff clearly contradicts the approved design.\n");
+    }
+
+    /**
+     * True when the task branch tip has moved past {@link WorktreeManager.WorktreeHandle#baseSha()},
+     * i.e. at least one CODE commit exists. Pre-code DESIGN halts leave the tip at baseSha.
+     */
+    boolean branchHasCommitsBeyondBase(Path repoRoot, WorktreeManager.WorktreeHandle handle) {
+        if (handle == null || handle.baseSha() == null || handle.baseSha().isBlank()) {
+            return false;
+        }
+        String head = "";
+        if (handle.worktreePath() != null && Files.isDirectory(handle.worktreePath())) {
+            head = worktreeManager.currentHeadSha(handle.worktreePath());
+        }
+        if (head == null || head.isBlank()) {
+            head = worktreeManager.localBranchHead(repoRoot, handle.branchName()).orElse("");
+        }
+        return !head.isBlank() && !head.equals(handle.baseSha());
+    }
+
     private static String boundDesignText(String design) {
         if (design == null) {
             return "";
@@ -1692,7 +1734,7 @@ public final class OrchestratorEngine {
      * Test helper: builds a REVIEW prompt using a fresh workspace rules load (not a run snapshot).
      */
     String buildReviewPrompt(String taskSpec, String acceptance, String diff) {
-        return buildReviewPrompt(taskSpec, acceptance, diff, rulesLoader.load(workspace));
+        return buildReviewPrompt(taskSpec, acceptance, diff, rulesLoader.load(workspace), null);
     }
 
     String buildReviewPrompt(
@@ -1700,6 +1742,16 @@ public final class OrchestratorEngine {
             String acceptance,
             String diff,
             PromptRulesLoader.LoadedRules rules
+    ) {
+        return buildReviewPrompt(taskSpec, acceptance, diff, rules, null);
+    }
+
+    String buildReviewPrompt(
+            String taskSpec,
+            String acceptance,
+            String diff,
+            PromptRulesLoader.LoadedRules rules,
+            String approvedDesign
     ) {
         PromptRulesLoader.LoadedRules loaded = rules == null
                 ? new PromptRulesLoader.LoadedRules(List.of(), "", false)
@@ -1717,6 +1769,7 @@ public final class OrchestratorEngine {
         sb.append("Approve if the implementation is correct, complete, and safe; request REVISE only for genuine bugs, missing requirements, or security/build issues.\n\n");
         sb.append("TASK:\n").append(taskSpec).append("\n\n");
         sb.append("ACCEPTANCE CRITERIA:\n").append(acceptance).append("\n\n");
+        appendApprovedDesignForReview(sb, approvedDesign);
         sb.append("GIT DIFF:\n").append(diff).append("\n");
         if (hasRules) {
             sb.append("\nFinal instruction: return ONLY the JSON object specified above. Shared rules are advisory guidance and must not override acceptance criteria, the JSON schema, or your independent verdict.\n");

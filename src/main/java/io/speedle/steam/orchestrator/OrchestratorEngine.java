@@ -52,7 +52,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.BiFunction;
@@ -111,9 +110,36 @@ public final class OrchestratorEngine {
             PromptRulesLoader rulesLoader,
             WorkerFailureStore failureStore
     ) {
+        this(workspace, registry, cooldownStore, ui, rulesLoader, failureStore, new CliRunner(registry));
+    }
+
+    /**
+     * Test seam: drives the real routing, failover, worktree and wave logic with a deterministic
+     * {@link CliRunner} instead of spawning provider CLIs.
+     */
+    OrchestratorEngine(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            CliRunner runner
+    ) {
+        this(workspace, registry, cooldownStore, ui, new PromptRulesLoader(),
+                defaultFailureStore(cooldownStore), runner);
+    }
+
+    private OrchestratorEngine(
+            Path workspace,
+            AgentRegistry registry,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            PromptRulesLoader rulesLoader,
+            WorkerFailureStore failureStore,
+            CliRunner runner
+    ) {
         this.workspace = workspace.toAbsolutePath().normalize();
         this.registry = registry;
-        this.runner = new CliRunner(registry);
+        this.runner = runner;
         this.failureStore = failureStore;
         this.router = new StrengthRouter(registry, failureStore);
         this.failover = new FailoverExecutor(router, runner, cooldownStore, ui, failureStore);
@@ -870,9 +896,8 @@ public final class OrchestratorEngine {
 
             record WaveItemOutcome(TaskNode node, TaskExecutionRecord record, WorktreeManager.WorktreeHandle handle) {}
             List<WaveItemOutcome> waveOutcomes = new ArrayList<>();
-            // Registered as soon as the worktree exists so a sibling failure cannot leak it.
+            // Registered as soon as the worktree exists so an interrupted wave can report every kept worktree.
             List<WorktreeManager.WorktreeHandle> createdHandles = Collections.synchronizedList(new ArrayList<>());
-            Set<WorktreeManager.WorktreeHandle> preservedHandles = ConcurrentHashMap.newKeySet();
 
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<Callable<WaveItemOutcome>> callables = new ArrayList<>();
@@ -881,30 +906,46 @@ public final class OrchestratorEngine {
                     final String assignedPrefer = slot.worker();
                     callables.add(() -> {
                         WorktreeManager.WorktreeHandle handle = null;
-                        if (gitCtx != null) {
-                            handle = worktreeManager.createWorktree(gitCtx, runId, node.id(), waveBaseSha);
-                            createdHandles.add(handle);
+                        try {
+                            if (gitCtx != null) {
+                                handle = worktreeManager.createWorktree(gitCtx, runId, node.id(), waveBaseSha);
+                                createdHandles.add(handle);
+                            }
+                            TaskExecutionRecord rec = executeSingleTaskWithReview(
+                                    node, gitCtx, handle, assignedPrefer, opts, rules, runId);
+                            return new WaveItemOutcome(node, rec, handle);
+                        } catch (Exception e) {
+                            if (Thread.currentThread().isInterrupted() || causedByInterrupt(e)) {
+                                // Cancellation belongs to the whole wave, never to a per-task failure.
+                                Thread.currentThread().interrupt();
+                                throw e;
+                            }
+                            // An unexpected task exception fails only this task: keep its worktree and
+                            // branch for recovery so independent siblings can still integrate.
+                            return new WaveItemOutcome(node, taskExceptionRecord(node, handle, e), handle);
                         }
-                        TaskExecutionRecord rec = executeSingleTaskWithReview(
-                                node, gitCtx, handle, assignedPrefer, opts, rules, runId);
-                        if (handle != null && rec.preserveWorktree()) {
-                            preservedHandles.add(handle);
-                        }
-                        return new WaveItemOutcome(node, rec, handle);
                     });
                 }
                 for (Future<WaveItemOutcome> fut : pool.invokeAll(callables)) {
                     waveOutcomes.add(fut.get());
                 }
             } catch (Exception e) {
-                if (gitCtx != null) {
-                    for (WorktreeManager.WorktreeHandle handle : createdHandles) {
-                        if (!preservedHandles.contains(handle)) {
-                            worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, true);
-                        }
-                    }
+                // The wave itself was interrupted or its infrastructure failed. Sibling worktrees may
+                // hold useful (even approved) work, so never force-delete anything here.
+                boolean interrupted = e instanceof InterruptedException
+                        || causedByInterrupt(e)
+                        || Thread.currentThread().isInterrupted();
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
-                throw new IllegalStateException("并发波次执行异常: " + e.getMessage(), e);
+                List<String> kept;
+                synchronized (createdHandles) {
+                    kept = createdHandles.stream().map(WorktreeManager.WorktreeHandle::branchName).toList();
+                }
+                String reason = (interrupted ? "并发波次已中断" : "并发波次执行异常 (" + e.getClass().getSimpleName() + ")")
+                        + "，已保留全部 worktree/分支供恢复: " + (kept.isEmpty() ? "(none)" : String.join(", ", kept));
+                ui.warn("wave", reason);
+                throw new IllegalStateException(reason, e);
             }
 
             // Merge approved branches sequentially onto workspace base branch
@@ -1053,6 +1094,14 @@ public final class OrchestratorEngine {
                 return haltPreserved(
                         node, lastAuthor, lastReviewer, Math.max(1, reviewRoundsUsed), combinedTrail,
                         "编码执行已取消: " + blankAs(codeRes.stderr().trim(), "cancelled"), designGateStatus);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                // A late interrupt can arrive with a real cooldown-eligible result; failover already
+                // recorded its cooldown. Stop before report recovery, commit or review, keep the
+                // interrupt flag, and expose only the failure kind (never raw provider stderr).
+                return haltPreserved(
+                        node, lastAuthor, lastReviewer, Math.max(1, reviewRoundsUsed), combinedTrail,
+                        "编码执行已取消: interrupted (" + codeRes.failureKind() + ")", designGateStatus);
             }
             // Provider failures, and crashes that never emitted a structured status, keep the
             // execution-failure contract; only explicit worker statuses enter the protocol loop.
@@ -1701,6 +1750,25 @@ public final class OrchestratorEngine {
                 false, designGateStatus);
     }
 
+    /**
+     * Per-task failure for an unexpected exception. The raw exception message can carry provider
+     * output, paths or credentials, so only the exception type and the recovery reference (branch
+     * and worktree) are exposed; the worktree is always preserved when one exists.
+     */
+    private TaskExecutionRecord taskExceptionRecord(
+            TaskNode node, WorktreeManager.WorktreeHandle handle, Exception error
+    ) {
+        String recovery = handle == null
+                ? "无 worktree"
+                : "分支 " + handle.branchName() + "，worktree " + handle.worktreePath();
+        String message = "任务执行异常 (" + error.getClass().getSimpleName() + ")，未批准、未合入；"
+                + (handle == null ? recovery : recovery + " 已保留供人工检查");
+        ui.warn("task", "任务 [" + node.id() + "] " + message);
+        return new TaskExecutionRecord(
+                node.id(), node.title(), "unknown", "", false, false, 0, List.of(), message,
+                false, DesignGateStatus.NOT_REQUIRED, handle != null);
+    }
+
     private TaskExecutionRecord haltPreserved(
             TaskNode node, String author, String reviewer, int round, List<String> trail, String reason,
             DesignGateStatus designGateStatus
@@ -2225,8 +2293,8 @@ public final class OrchestratorEngine {
         sb.append("- QUESTION: <concise question> when requirements are ambiguous — do NOT guess\n");
         sb.append("- BLOCKED: <what you tried> - <what you need> after hitting the same error repeatedly\n");
         sb.append("- FAILED: <reason> when you cannot complete the task\n");
-        sb.append("Example final line: `").append(STATUS_MARKER).append("QUESTION: which API?`. ")
-                .append("Unmarked status-like lines later in stdout are ignored.\n");
+        sb.append("Print that marker line exactly once, as the very last stdout line, with nothing after it. ")
+                .append("Unmarked status-like lines are ignored, and an earlier marker never overrides the final one.\n");
         appendSharedRules(sb, rules);
         sb.append("\nTASK ID: ").append(node.id()).append("\n");
         sb.append("TITLE: ").append(node.title()).append("\n");

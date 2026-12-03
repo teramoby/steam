@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.model.AgentSpec;
@@ -11,7 +12,9 @@ import io.speedle.steam.model.TaskNode;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
 import io.speedle.steam.orchestrator.OrchestratorEngine.DesignGateMode;
+import io.speedle.steam.orchestrator.OrchestratorEngine.DesignGateStatus;
 import io.speedle.steam.util.ConsoleUi;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
@@ -30,6 +33,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DesignPhaseGateTest {
 
@@ -124,6 +129,12 @@ class DesignPhaseGateTest {
         assertThat(ab).isNotEqualTo(xb);
         assertThat(ab).matches("b-[a-f0-9]{8}");
         assertThat(xb).matches("b-[a-f0-9]{8}");
+
+        String plain = OrchestratorEngine.sanitizePathSegment("a", "task");
+        assertThat(OrchestratorEngine.sanitizePathSegment(".a", "task"))
+                .isNotEqualTo(plain).matches("a-[a-f0-9]{8}");
+        assertThat(OrchestratorEngine.sanitizePathSegment(" a ", "task"))
+                .isNotEqualTo(plain).matches("a-[a-f0-9]{8}");
 
         String longA = "a".repeat(80) + "-one";
         String longB = "a".repeat(80) + "-two";
@@ -252,6 +263,7 @@ class DesignPhaseGateTest {
         OrchestratorEngine.RunOutcome outcome = engine.run("Add gateway", List.of(), options(DesignGateMode.AUTO, 3));
 
         assertThat(outcome.allSucceeded()).isTrue();
+        assertDesignGateStatus(outcome, DesignGateStatus.APPROVED);
         OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
         assertThat(rec.approved()).isTrue();
         assertThat(rec.merged()).isTrue();
@@ -383,6 +395,7 @@ class DesignPhaseGateTest {
         OrchestratorEngine.RunOutcome outcome = engine.run("Never code", List.of(), options(DesignGateMode.AUTO, 2));
 
         assertThat(outcome.allSucceeded()).isFalse();
+        assertDesignGateStatus(outcome, DesignGateStatus.HALTED);
         OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
         assertThat(rec.approved()).isFalse();
         assertThat(rec.merged()).isFalse();
@@ -439,6 +452,7 @@ class DesignPhaseGateTest {
         OrchestratorEngine.RunOutcome outcome = engine.run("Write hello", List.of(), options(DesignGateMode.AUTO, 3));
 
         assertThat(outcome.allSucceeded()).isTrue();
+        assertDesignGateStatus(outcome, DesignGateStatus.NOT_REQUIRED);
         assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
         assertThat(repo.resolve("hello.txt")).content(StandardCharsets.UTF_8).isEqualTo("hello\n");
         assertThat(Files.exists(repo.resolve(".steam/runs"))).isFalse();
@@ -543,6 +557,7 @@ class DesignPhaseGateTest {
         OrchestratorEngine.RunOutcome outcome = engine.run("Skip design", List.of(), options(DesignGateMode.SKIP, 3));
 
         assertThat(outcome.allSucceeded()).isTrue();
+        assertDesignGateStatus(outcome, DesignGateStatus.BYPASSED_BY_FLAG);
         assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
         assertThat(repo.resolve("skipped.txt")).content(StandardCharsets.UTF_8).isEqualTo("skipped\n");
     }
@@ -586,11 +601,19 @@ class DesignPhaseGateTest {
                 .isLessThan(review.indexOf("GIT DIFF:"));
     }
 
-    @Test
-    void designGatedTaskPassesApprovedDesignIntoCodeReviewPrompt() throws Exception {
+    @ParameterizedTest(name = "symlinked runs directory: {0}")
+    @ValueSource(booleans = {false, true})
+    void designGatedTaskPassesApprovedDesignIntoCodeReviewPrompt(boolean symlinkedRuns) throws Exception {
         Path repo = tempDir.resolve("design-in-review-repo");
         Files.createDirectories(repo);
         initRepo(repo);
+
+        Path outside = tempDir.resolve("outside-runs");
+        if (symlinkedRuns) {
+            Files.createDirectory(outside);
+            Files.createDirectory(repo.resolve(".steam"));
+            Files.createSymbolicLink(repo.resolve(".steam/runs"), outside);
+        }
 
         Path reviewCapture = tempDir.resolve("review-prompt.txt");
 
@@ -606,6 +629,7 @@ class DesignPhaseGateTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '%s' "$prompt" | /usr/bin/grep -q "APPROACH: write gateway.txt with BODY" || exit 1
                   printf '%s\\n' '{"decision":"APPROVE","summary":"Design ok","issues":[]}'
                   exit 0
                 fi
@@ -615,6 +639,7 @@ class DesignPhaseGateTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s' "$prompt" | /usr/bin/grep -q "BEGIN APPROVED DESIGN" || exit 1
                   printf '%s\\n' 'BODY' > gateway.txt
                   printf '%s\\n' 'implemented'
                   exit 0
@@ -631,16 +656,29 @@ class DesignPhaseGateTest {
         AgentSpec beta = agent("beta", "vendor-b", betaBin, Map.of(
                 TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
 
-        OrchestratorEngine engine = engine(repo, tempDir.resolve("design-in-review-cd.json"), alpha, beta);
-        OrchestratorEngine.RunOutcome outcome = engine.run("Add gateway", List.of(), options(DesignGateMode.AUTO, 3));
+        ByteArrayOutputStream warnings = new ByteArrayOutputStream();
+        try (PrintStream err = new PrintStream(warnings, true, StandardCharsets.UTF_8)) {
+            ConsoleUi ui = new ConsoleUi(err, false, false, false);
+            OrchestratorEngine engine = engine(repo, tempDir.resolve("design-in-review-cd.json"), ui, alpha, beta);
+            OrchestratorEngine.RunOutcome outcome =
+                    engine.run("Add gateway", List.of(), options(DesignGateMode.AUTO, 3));
 
-        assertThat(outcome.allSucceeded()).isTrue();
+            assertThat(outcome.allSucceeded()).isTrue();
+            assertDesignGateStatus(outcome, DesignGateStatus.APPROVED);
+        }
+        assertThat(repo.resolve("gateway.txt")).content(StandardCharsets.UTF_8).isEqualTo("BODY\n");
         String reviewPrompt = Files.readString(reviewCapture, StandardCharsets.UTF_8);
         assertThat(reviewPrompt)
                 .contains("===== BEGIN APPROVED DESIGN =====")
                 .contains("APPROACH: write gateway.txt with BODY")
                 .contains("===== END APPROVED DESIGN =====")
                 .contains("advisory context for detecting implementation drift");
+        if (symlinkedRuns) {
+            assertThat(warnings.toString(StandardCharsets.UTF_8))
+                    .contains("设计文档落盘失败", "将使用内存中的设计继续审查", "符号链接");
+            assertThat(Files.isSymbolicLink(repo.resolve(".steam/runs"))).isTrue();
+            assertThat(outside).isEmptyDirectory();
+        }
     }
 
     @Test
@@ -837,6 +875,7 @@ class DesignPhaseGateTest {
                 engine.run("Solo complex", List.of(), options(DesignGateMode.AUTO, 3, false));
 
         assertThat(outcome.allSucceeded()).isTrue();
+        assertDesignGateStatus(outcome, DesignGateStatus.SKIPPED_NO_REVIEWER);
         assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
         assertThat(Files.readString(codeLog, StandardCharsets.UTF_8).trim()).isEqualTo("CODE");
         assertThat(repo.resolve("solo.txt")).content(StandardCharsets.UTF_8).isEqualTo("solo\n");
@@ -881,6 +920,7 @@ class DesignPhaseGateTest {
                 engine.run("Solo require", List.of(), options(DesignGateMode.REQUIRE, 3));
 
         assertThat(outcome.allSucceeded()).isFalse();
+        assertDesignGateStatus(outcome, DesignGateStatus.HALTED);
         OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
         assertThat(rec.approved()).isFalse();
         assertThat(rec.haltedBeforeCode()).isTrue();
@@ -980,6 +1020,30 @@ class DesignPhaseGateTest {
         assertThat(codeRepo.resolve("crash.txt")).doesNotExist();
     }
 
+    @Test
+    void taskExecutionRecordDefaultsDesignStatusForLegacyConstructorsAndJson() throws Exception {
+        var legacy = new OrchestratorEngine.TaskExecutionRecord(
+                "t", "Title", "alpha", "beta", false, false, 0, List.of(), "Summary");
+        var legacyWithHalt = new OrchestratorEngine.TaskExecutionRecord(
+                "t", "Title", "alpha", "beta", false, false, 0, List.of(), "Summary", true);
+        assertThat(legacy.designGateStatus()).isEqualTo(DesignGateStatus.NOT_REQUIRED);
+        assertThat(legacyWithHalt.designGateStatus()).isEqualTo(DesignGateStatus.NOT_REQUIRED);
+        assertThat(legacy.haltedBeforeCode()).isFalse();
+        assertThat(legacyWithHalt.haltedBeforeCode()).isTrue();
+
+        ObjectNode legacyJson = JSON.valueToTree(legacyWithHalt);
+        legacyJson.remove("designGateStatus");
+        assertThat(JSON.treeToValue(legacyJson, OrchestratorEngine.TaskExecutionRecord.class))
+                .isEqualTo(legacyWithHalt);
+    }
+
+    private static void assertDesignGateStatus(OrchestratorEngine.RunOutcome outcome, DesignGateStatus expected)
+            throws IOException {
+        assertThat(outcome.taskRecords().getFirst().designGateStatus()).isEqualTo(expected);
+        var json = JSON.readTree(JSON.writeValueAsString(outcome));
+        assertThat(json.at("/taskRecords/0/designGateStatus").textValue()).isEqualTo(expected.name());
+    }
+
     private static Path findDesignFile(Path repo, String taskId) throws Exception {
         Path runs = repo.resolve(".steam/runs");
         assertThat(runs).exists();
@@ -1004,9 +1068,13 @@ class DesignPhaseGateTest {
     }
 
     private static OrchestratorEngine engine(Path repo, Path cooldownFile, AgentSpec... specs) {
+        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
+        return engine(repo, cooldownFile, ui, specs);
+    }
+
+    private static OrchestratorEngine engine(Path repo, Path cooldownFile, ConsoleUi ui, AgentSpec... specs) {
         CooldownStore store = new CooldownStore(cooldownFile);
         AgentRegistry registry = new AgentRegistry(store, List.of(specs), List.of(repo.getParent()));
-        ConsoleUi ui = new ConsoleUi(new PrintStream(OutputStream.nullOutputStream()), false, true, false);
         return new OrchestratorEngine(repo, registry, store, ui);
     }
 

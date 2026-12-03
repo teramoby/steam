@@ -224,6 +224,10 @@ public final class OrchestratorEngine {
         }
     }
 
+    public enum DesignGateStatus {
+        NOT_REQUIRED, APPROVED, SKIPPED_NO_REVIEWER, BYPASSED_BY_FLAG, HALTED
+    }
+
     public record TaskExecutionRecord(
             String taskId,
             String title,
@@ -234,8 +238,31 @@ public final class OrchestratorEngine {
             int reviewRounds,
             List<String> failoverTrail,
             String summary,
-            boolean haltedBeforeCode
+            boolean haltedBeforeCode,
+            DesignGateStatus designGateStatus
     ) {
+        public TaskExecutionRecord {
+            if (designGateStatus == null) {
+                designGateStatus = DesignGateStatus.NOT_REQUIRED;
+            }
+        }
+
+        public TaskExecutionRecord(
+                String taskId,
+                String title,
+                String authorAgentId,
+                String reviewerAgentId,
+                boolean approved,
+                boolean merged,
+                int reviewRounds,
+                List<String> failoverTrail,
+                String summary,
+                boolean haltedBeforeCode
+        ) {
+            this(taskId, title, authorAgentId, reviewerAgentId, approved, merged, reviewRounds,
+                    failoverTrail, summary, haltedBeforeCode, DesignGateStatus.NOT_REQUIRED);
+        }
+
         /**
          * Backward-compatible constructor; {@code haltedBeforeCode} defaults to {@code false}.
          */
@@ -855,7 +882,7 @@ public final class OrchestratorEngine {
                 TaskExecutionRecord finalized = new TaskExecutionRecord(
                         rec.taskId(), rec.title(), rec.authorAgentId(), rec.reviewerAgentId(),
                         rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary,
-                        rec.haltedBeforeCode()
+                        rec.haltedBeforeCode(), rec.designGateStatus()
                 );
                 allRecords.add(finalized);
                 if (finalized.approved() && finalized.merged()) {
@@ -884,6 +911,8 @@ public final class OrchestratorEngine {
         String lastAuthorVendor = "";
         String lastReviewer = "";
         String approvedDesign = null;
+        DesignGateStatus designGateStatus = opts.designGateMode() == DesignGateMode.SKIP && node.requiresDesign()
+                ? DesignGateStatus.BYPASSED_BY_FLAG : DesignGateStatus.NOT_REQUIRED;
 
         if (needsDesignGate(node, opts)) {
             String designHint = node.title() + " " + node.description() + " "
@@ -899,12 +928,13 @@ public final class OrchestratorEngine {
                     return new TaskExecutionRecord(
                             node.id(), node.title(),
                             predictedDesigner.get().id(), "",
-                            false, false, 0, combinedTrail, message, true
+                            false, false, 0, combinedTrail, message, true, DesignGateStatus.HALTED
                     );
                 }
                 ui.warn("design", "任务 [" + node.id() + "] 单 Agent 环境下无独立设计审查者，"
                         + "已跳过设计门控并继续 CODE（可用 --skip-design 显式跳过，"
                         + "或 --require-design 在缺少独立审查者时失败）");
+                designGateStatus = DesignGateStatus.SKIPPED_NO_REVIEWER;
             } else {
                 DesignGateOutcome designOutcome = runDesignApprovalLoop(
                         node, execDir, assignedPrefer, opts, rules, runId);
@@ -915,10 +945,11 @@ public final class OrchestratorEngine {
                             designOutcome.authorAgentId(),
                             designOutcome.reviewerAgentId(),
                             false, false, designOutcome.rounds(), combinedTrail,
-                            designOutcome.summary(), true
+                            designOutcome.summary(), true, DesignGateStatus.HALTED
                     );
                 }
                 approvedDesign = designOutcome.designDocument();
+                designGateStatus = DesignGateStatus.APPROVED;
                 lastAuthor = designOutcome.authorAgentId();
                 lastAuthorVendor = designOutcome.authorVendor();
             }
@@ -944,7 +975,7 @@ public final class OrchestratorEngine {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, lastReviewer,
                         false, false, round, combinedTrail,
-                        "编码执行失败: " + codeRes.failureKind()
+                        "编码执行失败: " + codeRes.failureKind(), false, designGateStatus
                 );
             }
 
@@ -952,7 +983,7 @@ public final class OrchestratorEngine {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
                         true, true, round, combinedTrail,
-                        summarizeOutput(codeRes.stdout(), "执行完成")
+                        summarizeOutput(codeRes.stdout(), "执行完成"), false, designGateStatus
                 );
             }
 
@@ -964,7 +995,7 @@ public final class OrchestratorEngine {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
                         true, true, round, combinedTrail,
-                        summarizeOutput(codeRes.stdout(), "无需额外文件变更")
+                        summarizeOutput(codeRes.stdout(), "无需额外文件变更"), false, designGateStatus
                 );
             }
 
@@ -972,7 +1003,7 @@ public final class OrchestratorEngine {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
                         true, false, round, combinedTrail,
-                        "编码完成（已跳过交叉审查）"
+                        "编码完成（已跳过交叉审查）", false, designGateStatus
                 );
             }
 
@@ -988,18 +1019,19 @@ public final class OrchestratorEngine {
 
             if (!revRes.isSuccess()) {
                 return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
-                        "审查进程失败 (" + revRes.failureKind() + ")");
+                        "审查进程失败 (" + revRes.failureKind() + ")", designGateStatus);
             }
             if (lastReviewer.isBlank() || lastReviewer.equalsIgnoreCase(String.valueOf(lastAuthor))) {
                 return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
-                        "审查者与作者相同，不属于独立审查");
+                        "审查者与作者相同，不属于独立审查", designGateStatus);
             }
 
             ReviewVerdict verdict;
             try {
                 verdict = ReviewVerdict.parseStrict(revRes.stdout());
             } catch (IllegalArgumentException e) {
-                return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, e.getMessage());
+                return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
+                        e.getMessage(), designGateStatus);
             }
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
             if (verdict.isApproved()) {
@@ -1008,7 +1040,7 @@ public final class OrchestratorEngine {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, lastReviewer,
                         true, false, round, combinedTrail,
-                        verdict.summary().isBlank() ? "交叉审查通过" : verdict.summary()
+                        verdict.summary().isBlank() ? "交叉审查通过" : verdict.summary(), false, designGateStatus
                 );
             }
 
@@ -1024,7 +1056,7 @@ public final class OrchestratorEngine {
         return new TaskExecutionRecord(
                 node.id(), node.title(), lastAuthor, lastReviewer,
                 false, false, maxRounds, combinedTrail,
-                "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查"
+                "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查", false, designGateStatus
         );
     }
 
@@ -1130,9 +1162,8 @@ public final class OrchestratorEngine {
             try {
                 persistDesignProposal(runId, node.id(), lastDesign);
             } catch (IOException e) {
-                String message = "设计文档落盘失败: " + e.getMessage();
-                ui.warn("design", "任务 [" + node.id() + "] " + message);
-                return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round);
+                ui.warn("design", "任务 [" + node.id() + "] 设计文档落盘失败，将使用内存中的设计继续审查: "
+                        + e.getMessage());
             }
 
             String designReviewPrompt = buildDesignReviewPrompt(
@@ -1243,25 +1274,19 @@ public final class OrchestratorEngine {
 
     /**
      * Sanitizes a path segment against traversal / separator injection for {@code .steam/runs} artifacts.
-     * When the raw id contains sanitized characters, path separators, or exceeds the max prefix length,
-     * appends a deterministic short SHA-256 suffix so distinct ids never collide on disk.
+     * When normalization changes the id, appends a deterministic short SHA-256 suffix to reduce collisions.
      */
     static String sanitizePathSegment(String raw, String fallback) {
         String base = fallback == null || fallback.isBlank() ? "item" : fallback.trim();
-        if (raw == null || raw.isBlank()) {
+        if (raw == null || raw.isEmpty()) {
             return base;
         }
-        String stripped = raw.strip();
-        boolean needsHash = stripped.indexOf('/') >= 0
-                || stripped.indexOf('\\') >= 0
-                || stripped.length() > 64
-                || !stripped.matches("[A-Za-z0-9._-]+");
-
-        String cleaned = stripped
+        String cleaned = raw.strip()
                 .replace('\\', '/')
                 .replaceAll(".*/", "");
         cleaned = cleaned.replaceAll("[^A-Za-z0-9._-]", "_");
         cleaned = cleaned.replaceAll("^\\.+", "");
+        boolean needsHash = !cleaned.equals(raw);
         if (cleaned.isBlank() || ".".equals(cleaned) || "..".equals(cleaned) || cleaned.contains("..")) {
             cleaned = base;
             needsHash = true;
@@ -1271,7 +1296,7 @@ public final class OrchestratorEngine {
             needsHash = true;
         }
         if (needsHash) {
-            return cleaned + "-" + shortSha256Hex(stripped);
+            return cleaned + "-" + shortSha256Hex(raw);
         }
         return cleaned;
     }
@@ -1383,12 +1408,14 @@ public final class OrchestratorEngine {
     }
 
     private TaskExecutionRecord reviewBlocked(
-            TaskNode node, String author, String reviewer, int round, List<String> trail, String reason
+            TaskNode node, String author, String reviewer, int round, List<String> trail, String reason,
+            DesignGateStatus designGateStatus
     ) {
         String message = "交叉审查未通过，任务未批准、未合入，分支已保留供人工检查: " + reason;
         ui.warn("review", "任务 [" + node.id() + "] " + message);
         return new TaskExecutionRecord(
-                node.id(), node.title(), author, reviewer, false, false, round, trail, message);
+                node.id(), node.title(), author, reviewer, false, false, round, trail, message,
+                false, designGateStatus);
     }
 
     private String buildExplorePrompt(String question, List<String> history) {
@@ -1758,24 +1785,6 @@ public final class OrchestratorEngine {
         sb.append("The Coordinator-approved design above is advisory context for detecting implementation drift. ");
         sb.append("Acceptance criteria and the JSON review contract remain authoritative; ");
         sb.append("request REVISE when the diff clearly contradicts the approved design.\n");
-    }
-
-    /**
-     * True when the task branch tip has moved past {@link WorktreeManager.WorktreeHandle#baseSha()}.
-     * Retained for diagnostics; branch retention on failure uses {@link TaskExecutionRecord#haltedBeforeCode()}.
-     */
-    boolean branchHasCommitsBeyondBase(Path repoRoot, WorktreeManager.WorktreeHandle handle) {
-        if (handle == null || handle.baseSha() == null || handle.baseSha().isBlank()) {
-            return false;
-        }
-        String head = "";
-        if (handle.worktreePath() != null && Files.isDirectory(handle.worktreePath())) {
-            head = worktreeManager.currentHeadSha(handle.worktreePath());
-        }
-        if (head == null || head.isBlank()) {
-            head = worktreeManager.localBranchHead(repoRoot, handle.branchName()).orElse("");
-        }
-        return !head.isBlank() && !head.equals(handle.baseSha());
     }
 
     private static String boundDesignText(String design) {

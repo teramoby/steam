@@ -257,6 +257,69 @@ class WorkerReportTest {
     }
 
     @Test
+    void stdoutFallbackTreatsMalformedSteamStatusMarkerAsExplicitFailure() {
+        WorkerReport template = WorkerReport.parseStdoutFallback(
+                "did the work\nSTEAM_STATUS: <STATUS>: summary\n", 0);
+        assertThat(template.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(template.explicitHeader()).isTrue();
+        assertThat(template.headline())
+                .startsWith("Malformed STEAM_STATUS marker")
+                .contains("STEAM_STATUS: <STATUS>: summary");
+
+        WorkerReport missingColon = WorkerReport.parseStdoutFallback(
+                "did the work\n  steam_status: ready all green  \n", 0);
+        assertThat(missingColon.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(missingColon.explicitHeader()).isTrue();
+        assertThat(missingColon.headline()).endsWith("steam_status: ready all green");
+
+        WorkerReport huge = WorkerReport.parseStdoutFallback(
+                "STEAM_STATUS: DONE " + "x".repeat(10_000) + "\n", 0);
+        assertThat(huge.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(huge.headline().length()).isLessThan(300);
+        assertThat(huge.headline()).endsWith("...");
+    }
+
+    @Test
+    void stdoutFallbackMalformedMarkerFollowsLastMarkerOrdering() {
+        WorkerReport superseded = WorkerReport.parseStdoutFallback("""
+                STEAM_STATUS: <STATUS>: summary
+                fixed my report
+                STEAM_STATUS: Ready: all green
+                """, 0);
+        assertThat(superseded.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(superseded.headline()).isEqualTo("all green");
+
+        WorkerReport malformedLast = WorkerReport.parseStdoutFallback("""
+                READY: drafted
+                STEAM_STATUS: READY: early
+                STEAM_STATUS: READY done
+                trailing log
+                """, 0);
+        assertThat(malformedLast.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(malformedLast.explicitHeader()).isTrue();
+        assertThat(malformedLast.headline()).contains("STEAM_STATUS: READY done");
+    }
+
+    @Test
+    void stdoutFallbackKeepsIncidentalSteamStatusMentionsLegacy() {
+        WorkerReport mention = WorkerReport.parseStdoutFallback(
+                "implemented\nremember to print STEAM_STATUS: <STATUS>: summary\n", 0);
+        assertThat(mention.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(mention.headline()).isEqualTo("implemented");
+        assertThat(mention.explicitHeader()).isFalse();
+
+        WorkerReport longer = WorkerReport.parseStdoutFallback(
+                "implemented\nSTEAM_STATUS_CODE: 42\nSTEAM_STATUSES: none\n", 0);
+        assertThat(longer.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(longer.explicitHeader()).isFalse();
+
+        WorkerReport reportFile = WorkerReport.parseReportFile(
+                "notes\nSTEAM_STATUS: <STATUS>: summary\n", 0);
+        assertThat(reportFile.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(reportFile.explicitHeader()).isFalse();
+    }
+
+    @Test
     void capsOversizedHeadlineFromSingleLineStatus() {
         String huge = "x".repeat(10_000);
         WorkerReport question = WorkerReport.parse("QUESTION: " + huge + "\n", 0);

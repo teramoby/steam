@@ -53,6 +53,16 @@ public record WorkerReport(
             "^STEAM_STATUS\\s*:\\s*(READY|QUESTION|BLOCKED|FAILED)\\s*:\\s*(.*)$",
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
+    /**
+     * Recognized marker token at the start of a stripped stdout line. Longer identifiers such as
+     * {@code STEAM_STATUS_CODE} or {@code STEAM_STATUSES} do not match.
+     */
+    private static final Pattern PROTOCOL_MARKER_TOKEN = Pattern.compile(
+            "^STEAM_STATUS(?![A-Za-z0-9_])",
+            Pattern.CASE_INSENSITIVE
+    );
+    /** Max chars of a malformed marker line echoed into the FAILED diagnostic headline. */
+    private static final int MAX_MALFORMED_MARKER_EXCERPT_CHARS = 160;
     private static final Pattern LINE_BREAK = Pattern.compile("\\R");
 
     public WorkerReport {
@@ -310,7 +320,10 @@ public record WorkerReport(
      * trailing cleanup logs cannot mask an explicit question/block and an early bare header cannot
      * override the final marker. Without any marker, a bare header is only trusted as the first
      * non-blank line (legacy workers); incidental plain {@code FAILED:}/{@code QUESTION:} prose
-     * later in stdout is ignored.
+     * later in stdout is ignored. A line starting with the {@code STEAM_STATUS} token whose
+     * grammar or status is invalid (for example the literal {@code <STATUS>} template or a missing
+     * second colon) counts as an explicit marker resolving to {@link Status#FAILED} with a
+     * bounded diagnostic, subject to the same last-marker-wins ordering.
      */
     private static StatusLine findStdoutStatusLine(String trimmed) {
         if (trimmed.isEmpty()) {
@@ -321,7 +334,13 @@ public record WorkerReport(
             if (line == null || line.isBlank()) {
                 continue;
             }
-            StatusLine protocol = parseProtocolStatusLine(line.strip());
+            String stripped = line.strip();
+            StatusLine protocol = parseProtocolStatusLine(stripped);
+            if (protocol == null && PROTOCOL_MARKER_TOKEN.matcher(stripped).find()) {
+                // A recognized marker with invalid grammar or status must not silently fall back
+                // to legacy exit-code READY; it is an explicit (malformed) final report.
+                protocol = malformedMarker(stripped);
+            }
             if (protocol != null) {
                 lastProtocol = protocol;
             }
@@ -330,6 +349,15 @@ public record WorkerReport(
             return lastProtocol;
         }
         return parseStatusLine(firstNonBlankLine(trimmed));
+    }
+
+    private static StatusLine malformedMarker(String line) {
+        String excerpt = line.length() <= MAX_MALFORMED_MARKER_EXCERPT_CHARS
+                ? line
+                : line.substring(0, MAX_MALFORMED_MARKER_EXCERPT_CHARS - 3) + "...";
+        return new StatusLine(Status.FAILED,
+                "Malformed STEAM_STATUS marker (expected "
+                        + "STEAM_STATUS: READY|QUESTION|BLOCKED|FAILED: <summary>): " + excerpt);
     }
 
     private static StatusLine parseStatusLine(String line) {

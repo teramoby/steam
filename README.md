@@ -6,7 +6,7 @@
 
 产品网站：[Steam Beta](https://steam.speedle.io/) · [中文介绍](https://steam.speedle.io/zh/)
 
-**Coordinator**（`claude`、`agy`、`kiro`、`codex`、`cursor`，或 `auto`）负责 `PLAN` / `EXPLORE` / `REVIEW` / `JUDGE`：拆解目标、把每个子任务的 `assignedWorker` 指派给最合适的 Worker，并审查 Worker 的 Diff。**Workers** 只在隔离 Git Worktree 里执行 `CODE`。主 Coordinator 遇到 **HTTP 429 / `RESOURCE_EXHAUSTED` / 配额耗尽 / 超时 / 鉴权失败** 时，按故障转移链自动切换到备用 Coordinator，无需人工接手。
+**Coordinator**（`claude`、`agy`、`kiro`、`codex`、`cursor`，或 `auto`）负责 `PLAN` / `EXPLORE` / `REVIEW` / `JUDGE`：拆解目标、按需标记 `requiresDesign`、把每个子任务的 `assignedWorker` 指派给最合适的 Worker，并审查设计提案与 Worker Diff。**Workers** 在隔离 Git Worktree 里执行只读 `DESIGN`（复杂任务）与 `CODE`。主 Coordinator 遇到 **HTTP 429 / `RESOURCE_EXHAUSTED` / 配额耗尽 / 超时 / 鉴权失败** 时，按故障转移链自动切换到备用 Coordinator，无需人工接手。
 
 本机自动发现并驱动 `claude`、`codex`、`cursor`（官方独立二进制 `cursor-agent`）、`kiro-cli`、`agy`、`gemini`、`dsh` 以及 `~/.config/steam/agents.json` 里注册的自定义 CLI。
 
@@ -14,8 +14,8 @@
 
 | 角色 | 阶段 | 行为 |
 | --- | --- | --- |
-| Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | 按特长拆任务、指定 `assignedWorker`、审查 Worker Diff。429 时备用 Coordinator 接管。 |
-| Worker | `CODE` | 在独立 Git Worktree 中改代码。指定 Worker 限流时，在 Worker 池内自动故障转移。 |
+| Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | 按特长拆任务、指定 `assignedWorker` / `requiresDesign`、审查设计与 Worker Diff。429 时备用 Coordinator 接管。 |
+| Worker | `DESIGN` `CODE` | 复杂任务先只读出设计提案，批准后再在独立 Git Worktree 中改代码。指定 Worker 限流时，在 Worker 池内自动故障转移。 |
 
 配置优先级：`CLI flags` (`--coordinator` / `--workers` / `--coordinator-model` / `--coordinator-effort` / `--worker-model` / `--worker-effort`) > `<repo>/.steam/team.json` > `$XDG_CONFIG_HOME/steam/team.json`（默认 `~/.config/steam/team.json`）> `auto`。
 
@@ -94,24 +94,26 @@ steam
 
 ## Worker 隔离
 
-Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量（`claude` 在 `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` 为真时额外保留 `AWS_*` / `GOOGLE_APPLICATION_CREDENTIALS`；`gemini` 与 `agy` 仅在 `GOOGLE_GENAI_USE_VERTEXAI` 为真时保留 `GOOGLE_APPLICATION_CREDENTIALS` 与 `GOOGLE_CLOUD_QUOTA_PROJECT`）；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。项目级 `.steam/agents.json` 只能追加禁用规则，其中的 `envScrub`、`passEnv` 与空禁用清单会被忽略。对内置 Agent ID，项目文件也不能修改可执行文件、参数模板或特长分。读取自身已存凭据的 Shell 程序（如 `gh`）只受已匹配的命令前缀约束。对凭据目录的 Shell 读取（如 `cat ~/.ssh*`）按尽力而为方式拒绝，引号或 `$HOME` 写法可能绕过。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
+Worker（`CODE` 与只读 `DESIGN` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量（`claude` 在 `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` 为真时额外保留 `AWS_*` / `GOOGLE_APPLICATION_CREDENTIALS`；`gemini` 与 `agy` 仅在 `GOOGLE_GENAI_USE_VERTEXAI` 为真时保留 `GOOGLE_APPLICATION_CREDENTIALS` 与 `GOOGLE_CLOUD_QUOTA_PROJECT`）；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。项目级 `.steam/agents.json` 只能追加禁用规则，其中的 `envScrub`、`passEnv` 与空禁用清单会被忽略。对内置 Agent ID，项目文件也不能修改可执行文件、参数模板或特长分。读取自身已存凭据的 Shell 程序（如 `gh`）只受已匹配的命令前缀约束。对凭据目录的 Shell 读取（如 `cat ~/.ssh*`）按尽力而为方式拒绝，引号或 `$HOME` 写法可能绕过。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
 
 ## 核心特性
 
 1. **零配置自动发现 (`steam agents` / `steam doctor`)**
-   - 扫描本机 CLI、版本与 `PLAN` / `CODE` / `REVIEW` / `EXPLORE` / `JUDGE` 能力矩阵，支持 `--probe` 并发实测。内置 `cursor` 直接调用官方独立 CLI `cursor-agent`（不走 IDE shim `cursor agent`，也不使用 `~/.local/bin/agent`），并额外搜索 `/Applications/Cursor.app/Contents/Resources/app/bin`。
+   - 扫描本机 CLI、版本与 `PLAN` / `DESIGN` / `CODE` / `REVIEW` / `EXPLORE` / `JUDGE` 能力矩阵，支持 `--probe` 并发实测。内置 `cursor` 直接调用官方独立 CLI `cursor-agent`（不走 IDE shim `cursor agent`，也不使用 `~/.local/bin/agent`），并额外搜索 `/Applications/Cursor.app/Contents/Resources/app/bin`。
 2. **Coordinator-Worker 团队 (`steam team`)**
    - 固定 Coordinator 做规划与审查，Worker 池按 `assignedWorker` 接编码任务。`steam team` 展示当前 Coordinator、故障转移链，以及每个 Worker 的健康状态和特长分。
 3. **共享项目 / 全局规则 (`steam rules`)**
-   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进 Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md`（含符号链接目标）已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef` 版本；在干净工作区回退审查 `HEAD` 时改用 `HEAD^`（绝不用正在审查的 `HEAD` 本身）。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
-4. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
+   - 可选的 `~/.config/steam/rules.md`（或 `$XDG_CONFIG_HOME/steam/rules.md`）与 `<repo>/.steam/rules.md` 会自动组装进设计（`DESIGN`）、Worker（`CODE`）与审查（`REVIEW`）提示词。全局在前、项目在后；`steam review` 若发现工作区 `.steam/rules.md`（含符号链接目标）已被审查 diff 修改，则忽略工作区副本并改用可信的 `baseRef` 版本；在干净工作区回退审查 `HEAD` 时改用 `HEAD^`（绝不用正在审查的 `HEAD` 本身）。`steam rules` / `/rules` 可查看生效来源与文本。超长内容会截断并标注 `...[truncated]`。
+4. **DESIGN 阶段门控**
+   - 复杂任务可先只读产出设计提案，写入 `.steam/runs/<runId>/<taskId>.design.md`，经 Coordinator `APPROVE`/`REVISE` 后再编码。含大写字母、非 ASCII 字符、特殊字符或前导点的运行和任务 ID 会追加短哈希后缀，以减少文件名冲突。每次运行的设计产物可在 `.steam/runs/` 中查阅，目录内容由 `.steam/runs/.gitignore` 忽略。`--require-design` / `--skip-design` 可强制或跳过；`--max-design-rounds` 默认 3。简单任务零开销直达 `CODE`。单 Agent 安装（设计者与审查者只能是同一 CLI）在 AUTO 模式下会告警并跳过设计门控以免卡死；`--require-design` 则失败并提示使用 `--skip-design`。
+5. **429 / 配额耗尽自动熔断 (`FailoverExecutor` + `CooldownStore`)**
    - 识别 HTTP 429、`RESOURCE_EXHAUSTED`、配额窗口（如 `Resets in 1h36m25s`）、鉴权失效（含 Cursor 的 `Authentication required` / `cursor_api_key`）与超时，持久化冷却并切到下一顺位健康 CLI。
-5. **Git Worktree 隔离 + Coordinator 审查**
+6. **Git Worktree 隔离 + Coordinator 审查**
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
-6. **DAG 并发与多 CLI 竞速 (`steam race`)**
+7. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
-7. **统一的 stderr 徽章（`agent:phase`）**
-   - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
+8. **统一的 stderr 徽章（`agent:phase`）**
+   - 启动、重试、失败、规划完成、审查修订/通过以及竞速参赛完成等真实 agent+phase 成对输出共用同一 `agent:phase` 格式（如 `cursor:code`、`claude:review`、`cursor:design`）。`task:t1`、`git:merge`、`race`、`race:winner` 等任务 ID / 工作流标签保持独立。
 
 ## 安装
 

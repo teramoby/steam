@@ -39,9 +39,20 @@ public class CliRunner {
     private static final String PROMPT_TOKEN = "{prompt}";
 
     private final AgentRegistry registry;
+    private final Map<String, String> extraBaseEnv;
 
     public CliRunner(AgentRegistry registry) {
+        this(registry, Map.of());
+    }
+
+    /**
+     * Seeds synthetic base environment variables before {@link #prepareEnvironment} scrubbing, so
+     * isolation behavior can be exercised without mutating the JVM process environment.
+     */
+    CliRunner(AgentRegistry registry, Map<String, String> extraBaseEnv) {
         this.registry = registry;
+        this.extraBaseEnv = extraBaseEnv == null || extraBaseEnv.isEmpty()
+                ? Map.of() : Map.copyOf(extraBaseEnv);
     }
 
     public ExecutionResult execute(
@@ -144,6 +155,9 @@ public class CliRunner {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
+            }
+            if (!extraBaseEnv.isEmpty()) {
+                pb.environment().putAll(extraBaseEnv);
             }
             prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
 

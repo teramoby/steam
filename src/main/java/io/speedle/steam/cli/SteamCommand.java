@@ -222,6 +222,10 @@ public final class SteamCommand implements Callable<Integer> {
     }
 
     public static final class CommonOptions extends RoleOptions {
+        static final int DEFAULT_MAX_DESIGN_ROUNDS = 3;
+        static final String DESIGN_FLAGS = "--require-design, --skip-design and --max-design-rounds";
+        static final String DESIGN_FLAGS_EXCLUSIVE_MESSAGE =
+                "--require-design and --skip-design are mutually exclusive";
         @Option(names = {"-C", "--cwd"}, description = "目标工作目录（默认当前目录）")
         Path cwd = Path.of("").toAbsolutePath().normalize();
 
@@ -254,6 +258,18 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Option(names = {"--max-rounds"}, defaultValue = "2", description = "交叉审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
         int maxRounds = 2;
+
+        @Option(names = {"--require-design"},
+                description = "强制每个任务先走只读 DESIGN 并经 Coordinator 批准后再编码（覆盖计划中的 requiresDesign）")
+        boolean requireDesign;
+
+        @Option(names = {"--skip-design"},
+                description = "跳过 DESIGN 阶段，即使计划将 requiresDesign 设为 true")
+        boolean skipDesign;
+
+        @Option(names = {"--max-design-rounds"}, defaultValue = "3",
+                description = "设计审查最大返工轮次（默认 ${DEFAULT-VALUE}）")
+        int maxDesignRounds = DEFAULT_MAX_DESIGN_ROUNDS;
 
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
@@ -329,7 +345,110 @@ public final class SteamCommand implements Callable<Integer> {
             );
         }
 
+        /** Effective design-gate settings after merging root-level and subcommand-level flags. */
+        record DesignSettings(OrchestratorEngine.DesignGateMode mode, int maxDesignRounds) {}
+
+        /**
+         * Resolves the effective design-gate settings for this command, merging flags given on the
+         * root command before a subcommand (e.g. {@code steam --require-design run ...}) with flags
+         * given after it. {@code --require-design} / {@code --skip-design} are mutually exclusive
+         * even when split across levels. An explicit subcommand {@code --max-design-rounds} wins,
+         * then an explicit root value, then the default.
+         *
+         * @throws IllegalArgumentException when require and skip are both requested
+         */
+        DesignSettings resolvedDesignSettings() {
+            CommonOptions root = rootCommonOptions();
+            boolean require = requireDesign || (root != null && root.requireDesign);
+            boolean skip = skipDesign || (root != null && root.skipDesign);
+            if (require && skip) {
+                throw new IllegalArgumentException(DESIGN_FLAGS_EXCLUSIVE_MESSAGE);
+            }
+            OrchestratorEngine.DesignGateMode mode = require
+                    ? OrchestratorEngine.DesignGateMode.REQUIRE
+                    : skip ? OrchestratorEngine.DesignGateMode.SKIP : OrchestratorEngine.DesignGateMode.AUTO;
+            int rounds;
+            if (maxDesignRoundsExplicit()) {
+                rounds = maxDesignRounds;
+            } else if (root != null && root.maxDesignRoundsExplicit()) {
+                rounds = root.maxDesignRounds;
+            } else {
+                rounds = DEFAULT_MAX_DESIGN_ROUNDS;
+            }
+            return new DesignSettings(mode, Math.max(1, rounds));
+        }
+
+        /**
+         * Resolves the design-gate override. Validates mutual exclusion of
+         * {@code --require-design} / {@code --skip-design} before REPL or engine entry.
+         */
+        OrchestratorEngine.DesignGateMode resolvedDesignGateMode() {
+            return resolvedDesignSettings().mode();
+        }
+
+        int resolvedMaxDesignRounds() {
+            return resolvedDesignSettings().maxDesignRounds();
+        }
+
+        /**
+         * Validates design-gate flags on an entrypoint that executes tasks (root goal, {@code run},
+         * {@code repl}), including root flags given before the subcommand. Reports conflicts as a
+         * Picocli usage error (exit code 2) instead of an uncaught exception.
+         */
+        DesignSettings validateDesignGateFlags() {
+            try {
+                return resolvedDesignSettings();
+            } catch (IllegalArgumentException e) {
+                throw usageError(e.getMessage());
+            }
+        }
+
+        /**
+         * Rejects design-gate flags on entrypoints that never run the DESIGN phase, including flags
+         * given on the root command before such a subcommand. Call before loading the team or
+         * invoking any agent.
+         */
+        void rejectDesignGateFlags(String entrypoint) {
+            CommonOptions root = rootCommonOptions();
+            if (designGateFlagsUsed() || (root != null && root.designGateFlagsUsed())) {
+                throw usageError(DESIGN_FLAGS + " apply only to task execution (steam <goal>, steam run, "
+                        + "steam repl); '" + entrypoint + "' does not run a DESIGN phase");
+            }
+        }
+
+        private boolean designGateFlagsUsed() {
+            return requireDesign || skipDesign || maxDesignRoundsExplicit();
+        }
+
+        /**
+         * True when {@code --max-design-rounds} was given on this command level (including an
+         * explicit value equal to the default) or set programmatically to a non-default value.
+         */
+        private boolean maxDesignRoundsExplicit() {
+            if (maxDesignRounds != DEFAULT_MAX_DESIGN_ROUNDS) {
+                return true;
+            }
+            if (mixeeSpec == null || mixeeSpec.commandLine() == null) {
+                return false;
+            }
+            CommandLine.ParseResult parsed = mixeeSpec.commandLine().getParseResult();
+            return parsed != null && parsed.hasMatchedOption("--max-design-rounds");
+        }
+
+        private CommonOptions rootCommonOptions() {
+            RoleOptions root = ((RoleOptions) this).rootRoleOptions();
+            return root instanceof CommonOptions common ? common : null;
+        }
+
+        private RuntimeException usageError(String message) {
+            if (mixeeSpec != null && mixeeSpec.commandLine() != null) {
+                return new CommandLine.ParameterException(mixeeSpec.commandLine(), message);
+            }
+            return new IllegalArgumentException(message);
+        }
+
         OrchestratorEngine.OrchestrationOptions toEngineOptions(EffectiveTeam effective, int raceTop, boolean applyWinner) {
+            DesignSettings design = resolvedDesignSettings();
             TeamConfig team = effective.config();
             return new OrchestratorEngine.OrchestrationOptions(
                     normalizedAllowedAgents(effective.registry()),
@@ -347,6 +466,8 @@ public final class SteamCommand implements Callable<Integer> {
                     team.backupCoordinators(),
                     team.coordinatorOptions(),
                     team.workerOptions(),
+                    design.mode(),
+                    design.maxDesignRounds(),
                     stallTimeout()
             );
         }
@@ -381,6 +502,11 @@ public final class SteamCommand implements Callable<Integer> {
 
     @Override
     public Integer call() throws Exception {
+        // Validate design-flag mutual exclusion before loading the team, entering REPL or a one-shot run.
+        CommonOptions.DesignSettings design = common.validateDesignGateFlags();
+        OrchestratorEngine.DesignGateMode designGateMode = design.mode();
+        int maxDesignRounds = design.maxDesignRounds();
+
         Path ws = common.resolvedWorkspace();
         CooldownStore cooldowns = new CooldownStore();
         EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -395,7 +521,9 @@ public final class SteamCommand implements Callable<Integer> {
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
                     common.stallTimeout(),
-                    team.config()
+                    team.config(),
+                    designGateMode,
+                    maxDesignRounds
             );
             return repl.runLoop();
         }
@@ -492,9 +620,9 @@ public final class SteamCommand implements Callable<Integer> {
                 return 0;
             }
 
-            System.out.printf("%-9s %-18s %-10s %-20s %-26s %s%n",
-                    "ID", "TOOL", "STATUS", "STRENGTH(P/C/R/E)", "VERSION", "BINARY");
-            System.out.println("-".repeat(108));
+            System.out.printf("%-9s %-18s %-10s %-24s %-26s %s%n",
+                    "ID", "TOOL", "STATUS", "STRENGTH(P/D/C/R/E)", "VERSION", "BINARY");
+            System.out.println("-".repeat(112));
             for (AgentHealth h : healthList) {
                 String status;
                 if (!h.installed()) {
@@ -507,8 +635,9 @@ public final class SteamCommand implements Callable<Integer> {
                 if (liveProbe.containsKey(h.spec().id())) {
                     status = liveProbe.get(h.spec().id());
                 }
-                String scores = String.format("%d/%d/%d/%d",
+                String scores = String.format("%d/%d/%d/%d/%d",
                         h.spec().strengthFor(TaskPhase.PLAN),
+                        h.spec().strengthFor(TaskPhase.DESIGN),
                         h.spec().strengthFor(TaskPhase.CODE),
                         h.spec().strengthFor(TaskPhase.REVIEW),
                         h.spec().strengthFor(TaskPhase.EXPLORE));
@@ -538,6 +667,7 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.validateDesignGateFlags();
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -566,6 +696,7 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("ask");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -596,6 +727,7 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("plan");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -633,6 +765,7 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("review");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -670,6 +803,7 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() throws Exception {
+            common.rejectDesignGateFlags("race");
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -812,6 +946,11 @@ public final class SteamCommand implements Callable<Integer> {
 
         @Override
         public Integer call() {
+            // Validate mutual exclusion (including root flags before `repl`) before loading the team
+            // or entering interactive REPL.
+            CommonOptions.DesignSettings design = common.validateDesignGateFlags();
+            OrchestratorEngine.DesignGateMode designGateMode = design.mode();
+            int maxDesignRounds = design.maxDesignRounds();
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -824,7 +963,9 @@ public final class SteamCommand implements Callable<Integer> {
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
                     common.stallTimeout(),
-                    team.config()
+                    team.config(),
+                    designGateMode,
+                    maxDesignRounds
             );
             return repl.runLoop();
         }

@@ -14,7 +14,7 @@ Steam treats each local coding CLI as an `AgentSpec`. The built-in specs are in 
 
 ## AgentSpec
 
-An `AgentSpec` has `id`, `displayName`, `vendor`, `executable`, `readOnlyArgs` (used outside `CODE`), `writeArgs` (used for `CODE`), `versionArgs` (default `--version`), `modelFlag`, `defaultModel`, `strengths` (0-100 per phase, 70 when omitted), `specialties` (keywords), `enabled`, an optional `effort` declaration and the optional isolation fields `deniedTools`, `denyCommands`, `passEnv` and `envScrub` (see Isolation).
+An `AgentSpec` has `id`, `displayName`, `vendor`, `executable`, `readOnlyArgs` (used outside `CODE`), `writeArgs` (used for `CODE`), `versionArgs` (default `--version`), `modelFlag`, `defaultModel`, `strengths` (0-100 per phase, 70 when omitted), `specialties` (keywords), `enabled`, an optional `effort` declaration and the optional isolation fields `deniedTools`, `denyCommands`, `passEnv` and `envScrub` (see Isolation), and the optional profile fields `env` and `extraArgs` (see Multiple accounts and profiles).
 
 If an argument list contains `{prompt}`, the prompt replaces that token. Otherwise the prompt is written to the process's standard input. When a model is configured, `modelFlag` and the model are added to the command line.
 
@@ -62,6 +62,42 @@ The `dsh` agent is the DeepSeek Harness command-line tool. It is unrelated to th
 `AgentRegistry` looks for each executable in `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, the directories in `PATH`, `/usr/bin`, `/bin` and, for Cursor, `/Applications/Cursor.app/Contents/Resources/app/bin`. Hot routing uses a fast check that only resolves paths and cooldowns. `steam agents` (alias `steam doctor`) runs `--version` for every installed agent in parallel on virtual threads. `steam agents --probe` additionally sends a real connectivity probe to each installed agent that is not in a cooldown.
 
 An agent is healthy when it is enabled, installed and not in a cooldown.
+
+## Multiple accounts and profiles
+
+Several user-level entries can share one `executable`. Each entry is its own agent with its own `id`, so it appears separately in `steam agents` and `steam team`, and it has its own cooldown. When `claude-a` hits a quota or rate limit, only `claude-a` cools down and the failover chain moves to the next healthy entry (for example `claude-b` from `backupCoordinators` or `workers`) with the same prompt.
+
+Two optional fields select the profile:
+
+- `env`: environment variables set for that agent's process. A value starting with `~/` expands to the user's home directory. Names must not be blank or contain `=` or control characters, and `DEEPSEEK_API_KEY` is rejected. `env` is applied after worker credential scrubbing, and `DEEPSEEK_API_KEY` is still removed afterwards. When `env` sets `CLAUDE_CONFIG_DIR`, the inherited `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` are removed first, so the target profile uses its own login.
+- `extraArgs`: arguments inserted after a leading subcommand and before the model, deny and template arguments (for example `["--settings", "~/.claude/settings.json.alt"]`). Tokens starting with `~/` expand to the home directory. Steam never opens the referenced settings file.
+
+```json
+[
+  {
+    "id": "claude-a",
+    "displayName": "Claude Code (account A)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}
+  },
+  {
+    "id": "claude-b",
+    "displayName": "Claude Code (account B)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}
+  }
+]
+```
+
+Then `steam team --set-coordinator claude-a --set-backups claude-b` (or list both under `--set-workers`) rotates between the accounts. A profile whose executable is `claude`, `agy` or `gemini` keeps that CLI's native deny enforcement. `env` and `extraArgs` are ignored in `<repo>/.steam/agents.json`, and `steam agents` never prints their values.
 
 ## Running a CLI
 

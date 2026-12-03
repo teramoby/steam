@@ -23,7 +23,7 @@ public final class FailureClassifier {
     private static final Pattern QUOTA_PATTERN = Pattern.compile(
             "(?i)(?:individual\\s+quota\\s+reached|quota\\s+exceeded|quota\\s+exhausted"
                     + "|insufficient[\\s_]+(?:balance|credits?|quota)|out\\s+of\\s+credits"
-                    + "|payment\\s+required|\\bstatus\\s*[:=]?\\s*402\\b|usage\\s+limit\\s+reached"
+                    + "|payment\\s+required|\\bstatus\\s*[:=]?\\s*402\\b|usage[\\s_]+limit[\\s_]+reached"
                     + "|credit\\s+balance\\s+is\\s+too\\s+low)"
     );
     private static final Pattern AUTH_PATTERN = Pattern.compile(

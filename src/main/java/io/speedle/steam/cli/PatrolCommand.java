@@ -88,7 +88,8 @@ public final class PatrolCommand implements Callable<Integer> {
                     } else {
                         // The degraded scope applies to the whole snapshot, so it gets its own footer line
                         // within the cap instead of riding on whichever finding happens to sort first.
-                        boolean footer = maxLines > 1 && Boolean.FALSE.equals(report.summary().get("gitResolved"));
+                        // It is always reserved; at --max-lines 1 it is the only line.
+                        boolean footer = Boolean.FALSE.equals(report.summary().get("gitResolved"));
                         var top = report.findings().stream().limit(footer ? maxLines - 1 : maxLines).toList();
                         for (int i = 0; i < top.size(); i++) {
                             var f = top.get(i);
@@ -96,7 +97,9 @@ public final class PatrolCommand implements Callable<Integer> {
                                     + f.category() + "] " + f.subject() + ": " + f.message()
                                     + " — " + f.suggestedAction()));
                         }
-                        if (footer) out.println(GIT_SCOPE_FOOTER);
+                        if (footer) {
+                            out.println(TerminalText.sanitize((top.isEmpty() ? prefix : "") + GIT_SCOPE_FOOTER));
+                        }
                     }
                 }
                 out.flush();

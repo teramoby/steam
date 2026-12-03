@@ -64,18 +64,27 @@ class PatrolCommandTest {
     void degradedGitFooterStaysWithinLineCap() throws Exception {
         Path runs = Files.createDirectories(workspace.resolve(".steam/runs"));
         for (int i = 0; i < 3; i++) Files.writeString(runs.resolve("old-" + i + ".log"), "");
+        var store = store();
+        store.record("worker", FailureKind.RATE_LIMITED, 120, "private reason");
         var clock = Clock.offset(Clock.systemUTC(), Duration.ofSeconds(2));
-        assertThat(execute(new PatrolCommand(store(), clock), "--stale-minutes", "0", "--max-lines", "2")).isZero();
+        assertThat(execute(new PatrolCommand(store, clock), "--stale-minutes", "0", "--max-lines", "2")).isZero();
         List<String> lines = out.toString().lines().toList();
         assertThat(lines).hasSize(2).last().isEqualTo(PatrolCommand.GIT_SCOPE_FOOTER);
-        assertThat(lines.getFirst()).startsWith("WARN [repo]");
+        assertThat(lines.getFirst()).startsWith("WARN [cooldown]");
+
+        // At cap 1 the degraded scope notice still wins the only line over the first sorted finding.
+        out.getBuffer().setLength(0);
+        assertThat(execute(new PatrolCommand(store, clock), "--stale-minutes", "0", "--max-lines", "1")).isZero();
+        assertThat(out.toString().lines().toList()).containsExactly(PatrolCommand.GIT_SCOPE_FOOTER);
 
         out.getBuffer().setLength(0);
-        assertThat(execute(new PatrolCommand(store(), clock), "--stale-minutes", "0", "--max-lines", "1")).isZero();
-        assertThat(out.toString().lines().toList()).hasSize(1).first().asString().startsWith("WARN [repo]");
+        assertThat(execute(new PatrolCommand(store, clock), "--stale-minutes", "0", "--max-lines", "1",
+                "--watch", "1", "--max-iterations", "1")).isZero();
+        assertThat(out.toString().lines().toList()).singleElement().asString()
+                .startsWith("[").endsWith("] " + PatrolCommand.GIT_SCOPE_FOOTER);
 
         out.getBuffer().setLength(0);
-        assertThat(execute(new PatrolCommand(store(), clock), "--stale-minutes", "0", "--json")).isZero();
+        assertThat(execute(new PatrolCommand(store, clock), "--stale-minutes", "0", "--json")).isZero();
         assertThat(out.toString()).doesNotContain(PatrolCommand.GIT_SCOPE_FOOTER);
         assertThat(new ObjectMapper().readTree(out.toString()).at("/summary/gitResolved").asBoolean(true)).isFalse();
     }

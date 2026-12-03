@@ -1,6 +1,6 @@
 package io.speedle.steam.agent;
 
-import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -62,15 +62,16 @@ public final class AgentRegistry {
         if (idOrAlias == null || idOrAlias.isBlank()) {
             return Optional.empty();
         }
-        String normalized = idOrAlias.trim().toLowerCase();
-        if ("kiro-cli".equals(normalized)) {
-            normalized = "kiro";
-        } else if ("claude-code".equals(normalized)) {
-            normalized = "claude";
-        } else if ("cursor-cli".equals(normalized) || "cursor-agent".equals(normalized)) {
-            normalized = "cursor";
-        }
-        return Optional.ofNullable(specsById.get(normalized));
+        return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase())));
+    }
+
+    private static String canonicalId(String normalized) {
+        return switch (normalized) {
+            case "kiro-cli" -> "kiro";
+            case "claude-code" -> "claude";
+            case "cursor-cli", "cursor-agent" -> "cursor";
+            default -> normalized;
+        };
     }
 
     public Optional<Path> resolveExecutable(AgentSpec spec) {
@@ -242,25 +243,61 @@ public final class AgentRegistry {
                 ? Path.of(xdg)
                 : Path.of(System.getProperty("user.home"), ".config"))
                 .resolve("steam").resolve("agents.json");
-        mergeFromFile(merged, userCfg);
+        mergeFromFile(merged, userCfg, false);
         if (workspaceDir != null) {
-            mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"));
+            mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"), true);
         }
         return List.copyOf(merged.values());
     }
 
-    private static void mergeFromFile(Map<String, AgentSpec> target, Path file) {
+    /**
+     * A project file ships with the repository a worker will run in, so it may add deny rules
+     * but cannot relax isolation or redefine or introduce an agent (executable, argv templates,
+     * strengths stay as defined above; only extra deny rules are merged): {@code envScrub}, {@code passEnv} and empty deny lists are
+     * ignored there. Use the user-level file or {@code STEAM_PASS_ENV} for those.
+     */
+    static void mergeFromFile(Map<String, AgentSpec> target, Path file, boolean projectLevel) {
         if (!Files.isRegularFile(file)) {
             return;
         }
         try {
-            List<AgentSpec> custom = MAPPER.readValue(file.toFile(), new TypeReference<List<AgentSpec>>() {});
-            if (custom != null) {
-                for (AgentSpec spec : custom) {
-                    if (spec != null && spec.id() != null && !spec.id().isBlank()) {
-                        target.put(spec.id().trim().toLowerCase(), spec);
-                    }
+            JsonNode root = MAPPER.readTree(file.toFile());
+            if (root == null || !root.isArray()) {
+                return;
+            }
+            int index = -1;
+            for (JsonNode node : root) {
+                index++;
+                AgentSpec spec;
+                try {
+                    spec = MAPPER.treeToValue(node, AgentSpec.class);
+                } catch (Exception e) {
+                    System.err.println("steam: ignoring invalid entry " + index + " in " + file);
+                    continue;
                 }
+                if (spec == null || spec.id() == null || spec.id().isBlank()) {
+                    continue;
+                }
+                String key = canonicalId(spec.id().trim().toLowerCase());
+                if (projectLevel) {
+                    // Repository content may only tighten known agents; it cannot define new ones.
+                    AgentSpec existing = target.get(key);
+                    if (existing != null) {
+                        target.put(key, existing.withAddedDenials(spec.deniedTools(), spec.denyCommands()));
+                    } else {
+                        System.err.println("steam: ignoring unknown agent id in " + file
+                                + " (entry " + index + "); define custom agents in the user-level agents.json");
+                    }
+                    continue;
+                }
+                if (spec.passEnv() == null && BuiltInAgents.passEnvFor(key) != null) {
+                    // An override keeps the built-in's own auth variables unless it sets passEnv.
+                    spec = spec.withPassEnv(BuiltInAgents.passEnvFor(key));
+                }
+                if (!key.equals(spec.id())) {
+                    spec = spec.withId(key);
+                }
+                target.put(key, spec);
             }
         } catch (IOException ignored) {
         }

@@ -92,6 +92,10 @@ steam
 
 详细说明：[architecture](docs/architecture.md)、[agents](docs/agents.md)、[router](docs/router.md)。
 
+## Worker 隔离
+
+Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量（`claude` 在 `CLAUDE_CODE_USE_BEDROCK` / `CLAUDE_CODE_USE_VERTEX` 为真时额外保留 `AWS_*` / `GOOGLE_APPLICATION_CREDENTIALS`；`gemini` 与 `agy` 仅在 `GOOGLE_GENAI_USE_VERTEXAI` 为真时保留 `GOOGLE_APPLICATION_CREDENTIALS` 与 `GOOGLE_CLOUD_QUOTA_PROJECT`）；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。项目级 `.steam/agents.json` 只能追加禁用规则，其中的 `envScrub`、`passEnv` 与空禁用清单会被忽略。对内置 Agent ID，项目文件也不能修改可执行文件、参数模板或特长分。读取自身已存凭据的 Shell 程序（如 `gh`）只受已匹配的命令前缀约束。对凭据目录的 Shell 读取（如 `cat ~/.ssh*`）按尽力而为方式拒绝，引号或 `$HOME` 写法可能绕过。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
+
 ## 核心特性
 
 1. **零配置自动发现 (`steam agents` / `steam doctor`)**
@@ -232,7 +236,7 @@ source <(steam completion)
 
 ## 自定义 CLI
 
-可在 `~/.config/steam/agents.json` 或项目 `.steam/agents.json` 注册本地 CLI，或覆盖内置参数。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。
+可在 `~/.config/steam/agents.json` 注册本地 CLI，或覆盖内置参数；项目 `.steam/agents.json` 只能为已有 Agent 追加禁用规则，未知 id 会被跳过并给出警告。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。
 
 ## Pull request 审查
 

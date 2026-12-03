@@ -69,6 +69,18 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void trustedTreeResolutionFailsClosedOnNullRootOrPath() {
+        WorktreeManager.BoundedGitRunner noGit = (cwd, args, limit) -> {
+            throw new AssertionError("Git must not run: " + args);
+        };
+
+        assertThat(WorktreeManager.showResolvedFileAtRef(null, "HEAD", "rules.md", noGit)).isEmpty();
+        assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", null, noGit)).isEmpty();
+        assertThat(new WorktreeManager().showResolvedFileAtRef(null, "HEAD", "rules.md")).isEmpty();
+        assertThat(new WorktreeManager().showResolvedFileAtRef(tempDir, "HEAD", null)).isEmpty();
+    }
+
+    @Test
     void trustedTreeResolutionFailsClosedWhenGitReturnsNoStdout() {
         for (int exitCode : List.of(128, 0)) {
             var missingOutput = new WorktreeManager.CmdOut(exitCode, null, "");

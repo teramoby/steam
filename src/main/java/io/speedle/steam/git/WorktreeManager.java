@@ -388,12 +388,18 @@ public final class WorktreeManager {
      * Absolute targets, repository escapes, and more than 16 symlink hops are rejected.
      */
     public Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath) {
+        if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
+            return Optional.empty();
+        }
         return showResolvedFileAtRef(repoRoot, ref, relativePath, WorktreeManager::runGitBounded);
     }
 
     static Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath,
                                                  BoundedGitRunner git) {
-        if (relativePath.isBlank() || relativePath.startsWith("/")) return Optional.empty();
+        if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
+            return Optional.empty();
+        }
+        if (relativePath.startsWith("/")) return Optional.empty();
         CmdOut tree = git.run(repoRoot, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{tree}"),
                 Integer.MAX_VALUE);
         if (tree.exitCode != 0 || tree.stdout == null) return Optional.empty();

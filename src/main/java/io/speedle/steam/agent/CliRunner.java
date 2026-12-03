@@ -380,7 +380,11 @@ public final class CliRunner {
             }
             for (Map.Entry<String, String> e : profileSpec.env().entrySet()) {
                 env.keySet().removeIf(k -> k.equalsIgnoreCase(e.getKey()));
-                env.put(e.getKey(), expandHome(e.getValue(), home));
+                String value = expandHome(e.getValue(), home);
+                if ("PATH".equalsIgnoreCase(e.getKey()) && value != null && !value.isBlank()) {
+                    value = extraPath.isEmpty() ? value : value + File.pathSeparator + extraPath;
+                }
+                env.put(e.getKey(), value);
             }
         }
         env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));

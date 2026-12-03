@@ -194,7 +194,12 @@ class MultiProfileRotationTest {
 
         CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
 
-        assertThat(env).containsEntry("PATH", "/home/u/profile/bin");
+        String defaults = AgentRegistry.defaultSearchDirs().stream().map(Path::toString)
+                .collect(java.util.stream.Collectors.joining(java.io.File.pathSeparator));
+        String expected = defaults.isEmpty() ? "/home/u/profile/bin"
+                : "/home/u/profile/bin" + java.io.File.pathSeparator + defaults;
+        assertThat(env).containsEntry("PATH", expected);
+        assertThat(env.get("PATH")).startsWith("/home/u/profile/bin").endsWith(defaults);
     }
 
     @Test

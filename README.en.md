@@ -118,9 +118,11 @@ Workers (the `CODE` and read-only `DESIGN` phases) do not inherit host credentia
    - Recognize HTTP 429, `RESOURCE_EXHAUSTED`, quota-reset windows such as `Resets in 1h36m25s`, authentication failures including Cursor's `Authentication required` / `cursor_api_key`, and timeouts. Persist cooldown state and select the next healthy CLI.
 6. **Isolated Git worktrees and coordinator review**
    - Workers commit in temporary worktrees. The coordinator reviews each diff, using a different agent for cross-review when the reviewer would otherwise be the author. `REVISE` returns the work for changes; `APPROVE` allows integration into the current branch.
-7. **Dependency-aware parallelism and CLI races (`steam race`)**
+7. **Structured worker exit protocol and stuck-loop escalation**
+   - Workers end stdout with a mandatory final `STEAM_STATUS: READY: …`, `STEAM_STATUS: QUESTION: …`, `STEAM_STATUS: BLOCKED: …` or `STEAM_STATUS: FAILED: …` line (the last marker wins). Because `CODE` writes are confined to the task worktree, Steam never asks a worker to write a status file elsewhere. `QUESTION` gets a read-only Coordinator answer in a per-task scratch directory and resumes in the same worktree (max 2 turns per task). The multi-line answer reaches the worker in full up to 8,000 characters, and blank answers halt the task. `BLOCKED` / `FAILED` or repeated identical review feedback get one Coordinator diagnostic-guided retry only when guidance is non-blank; if the same issue persists or guidance is missing, Steam halts early, preserves the branch/worktree, and never silently approves or merges. In `steam race`, only `READY` contestants are committed, judged or adopted. A malformed explicit `STEAM_STATUS` marker counts as `FAILED` even with exit code `0`. Legacy zero-exit output without a `STEAM_STATUS` marker and without a bare first-line status counts as `READY`.
+8. **Dependency-aware parallelism and CLI races (`steam race`)**
    - Run independent tasks concurrently with virtual threads, accounting for dependencies and file conflicts. `steam race` lets multiple CLIs implement the same task in separate worktrees, then uses an independent judge to select the result to integrate.
-8. **Consistent stderr badges (`agent:phase`)**
+9. **Consistent stderr badges (`agent:phase`)**
    - Start, retry, failure, plan completion, review revise/approve and race contestant lines that name a real agent+phase pair share one `agent:phase` formatter (for example `cursor:code`, `claude:review`, `cursor:design`). Task ids and workflow labels such as `task:t1`, `git:merge`, `race` and `race:winner` stay distinct.
 
 ## Installation

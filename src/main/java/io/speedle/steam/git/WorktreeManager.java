@@ -4,15 +4,26 @@ import io.speedle.steam.util.ChildEnvironment;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystem;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -29,6 +40,12 @@ public final class WorktreeManager {
      * Parallel {@code git worktree add} / {@code commit} calls otherwise race on index and ref locks.
      */
     private final Object gitMutationLock = new Object();
+
+    /** Untracked-file context is bounded so a raw `git status --untracked-files=all` cannot flood prompts. */
+    private static final int MAX_UNTRACKED_CONTEXT_FILES = 20;
+    private static final int MAX_UNTRACKED_FILE_BYTES = 8 * 1024;
+    private static final int MAX_UNTRACKED_CONTEXT_CHARS = 24_000;
+    private static final int MAX_STATUS_BYTES = 256 * 1024;
 
     public record GitContext(
             Path repoRoot,
@@ -455,12 +472,16 @@ public final class WorktreeManager {
             if (addOut.exitCode != 0) {
                 throw new IOException("Failed to create git worktree: " + addOut.stderr.trim());
             }
+            ensureSteamExcluded(wtPath);
             return new WorktreeHandle(wtPath, branchName, effectiveBase);
         }
     }
 
     /**
      * Stages and commits any uncommitted edits left by a CLI worker, then checks if branch moved ahead of baseSha.
+     * Run-state under {@code .steam/runs/} and {@code .steam/worktrees/} is never staged (worktree
+     * {@code info/exclude} + {@code git reset}); tracked project config such as {@code .steam/rules.md}
+     * and {@code .steam/agents.json} remains reviewable and mergeable.
      */
     public boolean commitPendingAndCheckChanges(Path worktree, String baseSha, String commitMessage) {
         synchronized (gitMutationLock) {
@@ -469,15 +490,40 @@ public final class WorktreeManager {
                 throw new IllegalStateException("git status failed: " + status.stderr.trim());
             }
             if (!status.stdout.isBlank()) {
-                CmdOut add = runGit(worktree, List.of("add", "-A"));
-                CmdOut commit = runGit(worktree, List.of(
-                        "-c", "user.name=steam",
-                        "-c", "user.email=steam@localhost",
-                        "commit", "--no-gpg-sign", "-q", "-m", commitMessage
-                ));
-                if (add.exitCode != 0 || commit.exitCode != 0) {
-                    throw new IllegalStateException(
-                            "git commit failed: " + (commit.stderr.isBlank() ? add.stderr : commit.stderr).trim());
+                // info/exclude covers run-state for untracked files; reset drops any that slipped through.
+                CmdOut add = runGit(worktree, List.of("add", "-A", "--", "."));
+                if (add.exitCode != 0) {
+                    throw new IllegalStateException("git add failed: " + add.stderr.trim());
+                }
+                // Fail closed: never leave Steam run-state staged if reset cannot confirm exclusion.
+                // Skip the reset when nothing is staged under these paths (fresh worktrees cannot
+                // have created them), so behavior does not depend on unmatched-pathspec handling.
+                CmdOut excluded = runGit(worktree, List.of(
+                        "ls-files", "--cached", "--", ".steam/runs", ".steam/worktrees"));
+                if (excluded.exitCode != 0) {
+                    throw new IllegalStateException("git ls-files failed: " + excluded.stderr.trim());
+                }
+                if (!excluded.stdout.isBlank()) {
+                    CmdOut reset = runGit(worktree,
+                            List.of("reset", "-q", "--", ".steam/runs", ".steam/worktrees"));
+                    if (reset.exitCode != 0) {
+                        throw new IllegalStateException(
+                                "git reset of Steam run-state failed: " + reset.stderr.trim());
+                    }
+                }
+                CmdOut staged = runGit(worktree, List.of("diff", "--cached", "--name-only"));
+                if (staged.exitCode != 0) {
+                    throw new IllegalStateException("git diff --cached failed: " + staged.stderr.trim());
+                }
+                if (!staged.stdout.isBlank()) {
+                    CmdOut commit = runGit(worktree, List.of(
+                            "-c", "user.name=steam",
+                            "-c", "user.email=steam@localhost",
+                            "commit", "--no-gpg-sign", "-q", "-m", commitMessage
+                    ));
+                    if (commit.exitCode != 0) {
+                        throw new IllegalStateException("git commit failed: " + commit.stderr.trim());
+                    }
                 }
             }
             CmdOut changed = runGit(worktree, List.of("diff", "--name-only", baseSha + "..HEAD"));
@@ -496,6 +542,271 @@ public final class WorktreeManager {
             return combined.substring(0, maxChars) + "\n...[diff truncated at " + maxChars + " chars]";
         }
         return combined;
+    }
+
+    /**
+     * Working-tree (+ index) diff against {@code baseSha}, including uncommitted tracked edits and
+     * untracked files. Used for Coordinator clarification/recovery context before a READY commit:
+     * a worker that stops with {@code QUESTION:}/{@code BLOCKED:} may have created new files that
+     * plain {@code git diff} cannot show.
+     */
+    public String diffWorkingTreeAgainstBase(Path worktree, String baseSha, int maxChars) {
+        if (worktree == null || baseSha == null || baseSha.isBlank()) {
+            return "";
+        }
+        int untrackedBudget = Math.min(Math.max(0, maxChars) / 2, MAX_UNTRACKED_CONTEXT_CHARS);
+        String untracked = untrackedContext(worktree, untrackedBudget);
+        int reserve = untracked.isEmpty() ? 0 : untracked.length() + 2;
+        int diffBudget = Math.max(0, maxChars - reserve);
+        // A UTF-8 prefix this large is enough to enforce the character budget after decoding.
+        int byteBudget = (int) Math.min(Integer.MAX_VALUE, 3L * diffBudget + 1);
+        CmdOut stat = runGitBounded(worktree, List.of("diff", "--stat", baseSha), byteBudget);
+        CmdOut patch = runGitBounded(worktree, List.of("diff", baseSha), byteBudget);
+        String tracked = (stat.stdout.trim() + "\n\n" + patch.stdout.trim()).trim();
+        if (tracked.length() > diffBudget) {
+            tracked = truncateWithNotice(tracked, diffBudget, "...[diff truncated]");
+        }
+        String combined = untracked.isEmpty() || tracked.isEmpty()
+                ? tracked + untracked
+                : tracked + "\n\n" + untracked;
+        if (combined.length() > maxChars) {
+            return combined.substring(0, Math.max(0, maxChars))
+                    + "\n...[diff truncated at " + maxChars + " chars]";
+        }
+        return combined;
+    }
+
+    private static String truncateWithNotice(String text, int budget, String notice) {
+        if (budget <= 0) {
+            return "";
+        }
+        if (budget <= notice.length()) {
+            return notice.substring(0, budget);
+        }
+        int cut = Math.min(text.length(), budget - notice.length());
+        return text.substring(0, cut) + notice;
+    }
+
+    /**
+     * Lists untracked files (excluding Steam run-state) plus bounded text snippets. Uses
+     * {@code -z} so Git never quotes or mangles paths with spaces or non-ASCII characters.
+     */
+    private String untrackedContext(Path worktree, int maxChars) {
+        maxChars = Math.min(maxChars, MAX_UNTRACKED_CONTEXT_CHARS);
+        if (maxChars <= 0) {
+            return "";
+        }
+        CmdOut status = runGitBounded(worktree,
+                List.of("status", "--porcelain", "-z", "--untracked-files=all"), MAX_STATUS_BYTES);
+        if (status.exitCode != 0 || status.stdout.isBlank()) {
+            return "";
+        }
+        // Every -z record ends in NUL; anything after the last NUL was cut by the byte limit.
+        int complete = status.stdout.lastIndexOf('\0');
+        if (complete < 0) {
+            return "";
+        }
+        String[] records = status.stdout.substring(0, complete).split("\0", -1);
+        List<String> paths = new ArrayList<>();
+        for (int i = 0; i < records.length; i++) {
+            String entry = records[i];
+            if (entry.length() >= 2
+                    && ("RC".indexOf(entry.charAt(0)) >= 0 || "RC".indexOf(entry.charAt(1)) >= 0)) {
+                i++; // Rename/copy records are followed by their original path in a separate field.
+                continue;
+            }
+            if (!entry.startsWith("?? ")) {
+                continue;
+            }
+            String relative = entry.substring(3);
+            if (!relative.isBlank() && !isSteamStatePath(relative)) {
+                paths.add(relative);
+            }
+        }
+        if (paths.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("UNTRACKED FILES (not part of `git diff`):");
+        int listed = 0;
+        for (String relative : paths) {
+            if (listed >= MAX_UNTRACKED_CONTEXT_FILES || sb.length() >= maxChars) {
+                int remaining = paths.size() - listed;
+                if (remaining > 0) {
+                    sb.append("\n...[").append(remaining).append(" more untracked files omitted]");
+                }
+                break;
+            }
+            sb.append("\n?? ").append(relative);
+            listed++;
+        }
+        int included = 0;
+        for (String relative : paths) {
+            if (included >= MAX_UNTRACKED_CONTEXT_FILES || sb.length() >= maxChars) {
+                break;
+            }
+            String snippet = untrackedSnippet(worktree, relative);
+            if (snippet.isEmpty()) {
+                continue;
+            }
+            if (sb.length() + snippet.length() > maxChars) {
+                sb.append(snippet, 0, Math.max(0, maxChars - sb.length()));
+                break;
+            }
+            sb.append(snippet);
+            included++;
+        }
+        return sb.length() > maxChars ? sb.substring(0, maxChars) : sb.toString();
+    }
+
+    private static String untrackedSnippet(Path worktree, String relative) {
+        List<String> segments = confinedSegments(relative);
+        if (segments.isEmpty()) {
+            return "";
+        }
+        byte[] bytes = readConfinedRegularFile(worktree, segments);
+        if (bytes == null) {
+            return ""; // Listed only: the file could not be opened safely inside the worktree.
+        }
+        if (bytes.length == 0) {
+            return "\n--- untracked: " + relative + " (empty)";
+        }
+        int sample = Math.min(bytes.length, 4_096);
+        for (int i = 0; i < sample; i++) {
+            if (bytes[i] == 0) {
+                return "\n--- untracked: " + relative + " (binary content omitted)";
+            }
+        }
+        String content = new String(bytes, StandardCharsets.UTF_8);
+        StringBuilder block = new StringBuilder()
+                .append("\n--- untracked: ").append(relative).append("\n").append(content);
+        if (!content.endsWith("\n")) {
+            block.append("\n");
+        }
+        if (bytes.length == MAX_UNTRACKED_FILE_BYTES) {
+            block.append("...[untracked snippet truncated at ")
+                    .append(MAX_UNTRACKED_FILE_BYTES)
+                    .append(" bytes]\n");
+        }
+        return block.toString();
+    }
+
+    /**
+     * Splits a Git worktree-relative path into plain components. Returns an empty list for anything
+     * that is absolute, empty, has {@code .}/{@code ..} or empty components, or contains NUL or a
+     * backslash, so callers never resolve it outside the worktree.
+     */
+    static List<String> confinedSegments(String relative) {
+        if (relative == null || relative.isEmpty()
+                || relative.indexOf('\0') >= 0 || relative.indexOf('\\') >= 0) {
+            return List.of();
+        }
+        List<String> segments = new ArrayList<>();
+        for (String part : relative.split("/", -1)) {
+            if (part.isEmpty() || part.equals(".") || part.equals("..")) {
+                return List.of();
+            }
+            segments.add(part);
+        }
+        return List.copyOf(segments);
+    }
+
+    /**
+     * Reads at most {@link #MAX_UNTRACKED_FILE_BYTES} of a regular file, walking each parent with
+     * {@link SecureDirectoryStream} and {@code NOFOLLOW_LINKS} from the worktree's real root, so a
+     * symlinked or swapped parent cannot redirect the read. Returns null when the file is missing, not a
+     * regular file, any component is a symlink, or the platform has no secure directory stream.
+     */
+    private static byte[] readConfinedRegularFile(Path worktree, List<String> segments) {
+        Deque<DirectoryStream<Path>> opened = new ArrayDeque<>();
+        try {
+            Path root = worktree.toRealPath();
+            FileSystem fs = root.getFileSystem();
+            List<Path> names = new ArrayList<>(segments.size());
+            for (String segment : segments) {
+                Path name = fs.getPath(segment);
+                if (name.isAbsolute() || name.getRoot() != null || name.getNameCount() != 1
+                        || !name.toString().equals(segment)) {
+                    return null;
+                }
+                names.add(name);
+            }
+            DirectoryStream<Path> rootStream = Files.newDirectoryStream(root);
+            opened.push(rootStream);
+            if (!(rootStream instanceof SecureDirectoryStream<Path> current)) {
+                return null; // No anchored traversal available: list the path without reading it.
+            }
+            for (Path parent : names.subList(0, names.size() - 1)) {
+                SecureDirectoryStream<Path> child = current.newDirectoryStream(parent, LinkOption.NOFOLLOW_LINKS);
+                opened.push(child);
+                current = child;
+            }
+            Path leaf = names.getLast();
+            BasicFileAttributeView view = current.getFileAttributeView(
+                    leaf, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+            BasicFileAttributes attributes = view == null ? null : view.readAttributes();
+            if (attributes == null || !attributes.isRegularFile()) {
+                return null;
+            }
+            try (SeekableByteChannel channel = current.newByteChannel(
+                    leaf, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));
+                 InputStream in = Channels.newInputStream(channel)) {
+                return in.readNBytes(MAX_UNTRACKED_FILE_BYTES);
+            }
+        } catch (IOException | RuntimeException e) {
+            return null;
+        } finally {
+            while (!opened.isEmpty()) {
+                try {
+                    opened.pop().close();
+                } catch (IOException ignored) {
+                    // Best-effort close of read-only directory handles.
+                }
+            }
+        }
+    }
+
+    private static boolean isSteamStatePath(String relative) {
+        String normalized = relative.replace('\\', '/');
+        return normalized.equals(".steam/runs")
+                || normalized.startsWith(".steam/runs/")
+                || normalized.equals(".steam/worktrees")
+                || normalized.startsWith(".steam/worktrees/");
+    }
+
+    /**
+     * Appends run-state excludes to the worktree-local {@code info/exclude}.
+     * Tracked project config under {@code .steam/} (rules, agents) stays visible to status/commit.
+     */
+    void ensureSteamExcluded(Path worktree) {
+        if (worktree == null) {
+            return;
+        }
+        try {
+            CmdOut pathOut = runGit(worktree, List.of("rev-parse", "--git-path", "info/exclude"));
+            if (pathOut.exitCode != 0 || pathOut.stdout.isBlank()) {
+                return;
+            }
+            Path exclude = Path.of(pathOut.stdout.trim());
+            if (!exclude.isAbsolute()) {
+                exclude = worktree.resolve(exclude).normalize();
+            }
+            Files.createDirectories(exclude.getParent());
+            String existing = Files.exists(exclude) ? Files.readString(exclude) : "";
+            StringBuilder extra = new StringBuilder();
+            if (!existing.contains(".steam/runs/")) {
+                extra.append(".steam/runs/\n");
+            }
+            if (!existing.contains(".steam/worktrees/")) {
+                extra.append(".steam/worktrees/\n");
+            }
+            if (extra.isEmpty()) {
+                return;
+            }
+            String prefix = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
+            Files.writeString(exclude, existing + prefix + extra);
+        } catch (IOException ignored) {
+            // best-effort defence; commit reset still excludes run-state
+        }
     }
 
     public String workspaceDiff(Path repoRoot, String baseRef, int maxChars) {

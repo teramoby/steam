@@ -31,6 +31,8 @@ public record WorkerReport(
     }
 
     public static final int MAX_REPORT_BYTES = 64 * 1024;
+    /** Max chars of {@link #body()} embedded into Coordinator recovery/clarification prompts. */
+    public static final int MAX_PROMPT_BODY_CHARS = 8_000;
 
     private static final Pattern STATUS_PREFIX = Pattern.compile(
             "^(READY|QUESTION|BLOCKED|FAILED)\\s*:\\s*(.*)$",
@@ -41,6 +43,25 @@ public record WorkerReport(
         status = status == null ? Status.FAILED : status;
         headline = TerminalText.sanitize(headline == null ? "" : headline);
         body = TerminalText.sanitize(body == null ? "" : body);
+    }
+
+    /**
+     * Bounds report body text for Coordinator prompts so huge build logs cannot overflow context.
+     */
+    public static String boundForPrompt(String text) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        if (text.length() <= MAX_PROMPT_BODY_CHARS) {
+            return text;
+        }
+        return text.substring(0, MAX_PROMPT_BODY_CHARS)
+                + "\n...[truncated, " + text.length() + " chars total]";
+    }
+
+    /** Bounded {@link #body()} for Coordinator recovery / clarification prompts. */
+    public String boundedBody() {
+        return boundForPrompt(body);
     }
 
     /**
@@ -60,8 +81,13 @@ public record WorkerReport(
         String trimmed = raw.trim();
         StatusLine matched = findStatusLine(trimmed);
         if (matched != null) {
+            Status status = matched.status;
+            // Non-zero exit must never pass as READY even if the worker printed READY:
+            if (exitCode != 0 && status == Status.READY) {
+                status = Status.FAILED;
+            }
             String headline = matched.rest == null ? "" : matched.rest.trim();
-            return new WorkerReport(matched.status, headline, trimmed, true);
+            return new WorkerReport(status, headline, trimmed, true);
         }
         String firstLine = firstNonBlankLine(trimmed);
         if (exitCode == 0) {
@@ -101,6 +127,10 @@ public record WorkerReport(
         }
     }
 
+    /**
+     * Inspects only the first non-blank line, and if that is not a status header, the final
+     * non-blank line. Interior log lines containing {@code READY:}/{@code FAILED:} etc. are ignored.
+     */
     private static StatusLine findStatusLine(String trimmed) {
         if (trimmed.isEmpty()) {
             return null;
@@ -110,16 +140,11 @@ public record WorkerReport(
         if (fromFirst != null) {
             return fromFirst;
         }
-        String lastStatus = null;
-        for (String line : trimmed.split("\\R")) {
-            if (line == null || line.isBlank()) {
-                continue;
-            }
-            if (parseStatusLine(line.strip()) != null) {
-                lastStatus = line.strip();
-            }
+        String last = lastNonBlankLine(trimmed);
+        if (last.isEmpty() || last.equals(first)) {
+            return null;
         }
-        return lastStatus == null ? null : parseStatusLine(lastStatus);
+        return parseStatusLine(last);
     }
 
     private static StatusLine parseStatusLine(String line) {
@@ -144,6 +169,19 @@ public record WorkerReport(
             }
         }
         return "";
+    }
+
+    private static String lastNonBlankLine(String text) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        String last = "";
+        for (String line : text.split("\\R")) {
+            if (line != null && !line.isBlank()) {
+                last = line.strip();
+            }
+        }
+        return last;
     }
 
     private record StatusLine(Status status, String rest) {}

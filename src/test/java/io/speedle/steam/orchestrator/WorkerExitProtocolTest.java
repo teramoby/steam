@@ -201,6 +201,41 @@ class WorkerExitProtocolTest {
     }
 
     @Test
+    void nonZeroExitWithReadyHeaderNeverApprovesOrMerges() throws Exception {
+        Path repo = tempDir.resolve("ready-nonzero-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Claim ready","description":"Create claim.txt","acceptance":"claim.txt exists","dependsOn":[],"targetFiles":["claim.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "READ-ONLY recovery"; then
+                  printf '%s\\n' 'Non-zero READY is a failure; do not approve.'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'READY: claimed success with no changes'
+                  exit 1
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "rn", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertThat(t1.approved()).isFalse();
+        assertThat(t1.merged()).isFalse();
+        assertThat(t1.summary()).contains("FAILED").contains("已保留");
+        assertThat(repo.resolve("claim.txt")).doesNotExist();
+        assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
+    }
+
+    @Test
     void failedNeverApprovesOrMerges() throws Exception {
         Path repo = tempDir.resolve("failed-repo");
         Files.createDirectories(repo);
@@ -232,6 +267,52 @@ class WorkerExitProtocolTest {
         assertThat(t1.summary()).contains("FAILED").contains("已保留");
         assertThat(repo.resolve("fail.txt")).doesNotExist();
         assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
+    }
+
+    @Test
+    void repeatedReviewGuidanceRespectsMaxRoundsBudget() throws Exception {
+        Path repo = tempDir.resolve("max-rounds-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write capped","description":"Create capped.txt","acceptance":"capped.txt exists","dependsOn":[],"targetFiles":["capped.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "READ-ONLY recovery"; then
+                  printf '%s\\n' 'Fix the repeated issue.'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"REVISE","summary":"Missing null check","issues":["Add null check"]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'capped' > capped.txt
+                  printf '%s\\n' 'READY: attempted fix'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("mr-cd.json"),
+                agent("alpha", "vendor-a", writeExecutable(tempDir.resolve("mr-alpha"), script), strengths()),
+                agent("beta", "vendor-b", writeExecutable(tempDir.resolve("mr-beta"), script), strengths()));
+        OrchestratorEngine.OrchestrationOptions opts = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(), null, true, true, false, 3, 2, 2, true, Duration.ofSeconds(30));
+        OrchestratorEngine.RunOutcome outcome = engine.run("Implement", List.of(), opts);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertThat(t1.approved()).isFalse();
+        assertThat(t1.merged()).isFalse();
+        assertThat(t1.reviewRounds()).isLessThanOrEqualTo(2);
+        assertThat(t1.summary()).contains("最大审查修订轮次").contains("2");
+        assertThat(git(repo, "branch", "--list", "steam/*")).isNotBlank();
     }
 
     @Test

@@ -45,6 +45,18 @@ class StuckLoopDetectorTest {
     }
 
     @Test
+    void normalizesFullUuidAsSingleTokenBeforeGenericHex() {
+        String withUuid = StuckLoopDetector.normalize(
+                "failed job 550e8400-e29b-41d4-a716-446655440000 again");
+        assertThat(withUuid).isEqualTo("failed job <id> again");
+        assertThat(withUuid).doesNotContain("e29b").doesNotContain("a716");
+
+        String a = StuckLoopDetector.normalize("trace 550e8400-e29b-41d4-a716-446655440000");
+        String b = StuckLoopDetector.normalize("TRACE 11111111-2222-3333-4444-555555555555");
+        assertThat(a).isEqualTo(b);
+    }
+
+    @Test
     void blankFeedbackDoesNotAdvanceLoop() {
         StuckLoopDetector detector = new StuckLoopDetector();
         assertThat(detector.evaluate("   ")).isEqualTo(StuckLoopDetector.Action.CONTINUE);

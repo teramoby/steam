@@ -85,12 +85,12 @@ public final class StuckLoopDetector {
         }
         String s = raw.trim().toLowerCase(Locale.ROOT);
         s = s.replaceAll("\\s+", " ");
-        // Long hex sequences (git SHAs, uuids without dashes) → placeholder
-        s = s.replaceAll("\\b[a-f0-9]{7,}\\b", "<id>");
-        // UUID form
+        // UUID form before generic hex so dashed UUIDs normalize as a single token
         s = s.replaceAll(
                 "\\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\b",
                 "<id>");
+        // Long hex sequences (git SHAs, uuids without dashes) → placeholder
+        s = s.replaceAll("\\b[a-f0-9]{7,}\\b", "<id>");
         // Standalone integers (line numbers, ports, counts) → placeholder
         s = s.replaceAll("\\b\\d+\\b", "<n>");
         return s.trim();

@@ -851,6 +851,11 @@ public final class OrchestratorEngine {
             }
 
             WorkerReport report = WorkerReport.parse(reportFile, codeRes.stdout(), codeRes.exitCode());
+            // Non-zero / unsuccessful CODE must never proceed as READY even with a READY: header
+            if (report.status() == WorkerReport.Status.READY && !codeRes.isSuccess()) {
+                report = new WorkerReport(
+                        WorkerReport.Status.FAILED, report.headline(), report.body(), report.explicitHeader());
+            }
             int reportedRound = Math.max(1, reviewRoundsUsed);
 
             switch (report.status()) {
@@ -867,8 +872,9 @@ public final class OrchestratorEngine {
                                 "Coordinator failed to answer QUESTION: " + report.headline());
                     }
                     clarificationNotes.add("Q: " + report.headline());
-                    if (!report.body().isBlank() && !report.body().equals(report.headline())) {
-                        clarificationNotes.add("Q-details: " + summarizeOutput(report.body(), report.headline()));
+                    String qBody = report.boundedBody();
+                    if (!qBody.isBlank() && !qBody.equals(report.headline())) {
+                        clarificationNotes.add("Q-details: " + summarizeOutput(qBody, report.headline()));
                     }
                     clarificationNotes.add("A: " + answer);
                     qaTurns++;
@@ -880,7 +886,7 @@ public final class OrchestratorEngine {
                             "FAILED:" + report.headline() + "\n" + report.body());
                     if (!protocolGuidanceUsed && failAction != StuckLoopDetector.Action.ESCALATE) {
                         String guidance = askCoordinatorRecovery(
-                                node, "FAILED", report.headline(), report.body(), opts, combinedTrail);
+                                node, "FAILED", report.headline(), report.boundedBody(), opts, combinedTrail);
                         if (guidance != null && !guidance.isBlank()) {
                             recoveryGuidance.clear();
                             recoveryGuidance.add(guidance);
@@ -899,7 +905,7 @@ public final class OrchestratorEngine {
                             "BLOCKED:" + report.headline() + "\n" + report.body());
                     if (!protocolGuidanceUsed && blockedAction != StuckLoopDetector.Action.ESCALATE) {
                         String guidance = askCoordinatorRecovery(
-                                node, "BLOCKED", report.headline(), report.body(), opts, combinedTrail);
+                                node, "BLOCKED", report.headline(), report.boundedBody(), opts, combinedTrail);
                         if (guidance != null && !guidance.isBlank()) {
                             recoveryGuidance.clear();
                             recoveryGuidance.add(guidance);
@@ -1001,9 +1007,17 @@ public final class OrchestratorEngine {
                         "Stuck review loop escalated after guidance: " + summarizeOutput(feedbackSignature, "same issues"));
             }
             if (stuckAction == StuckLoopDetector.Action.OFFER_GUIDANCE) {
+                // Guided retry must never exceed the configured --max-rounds budget
+                if (reviewRoundsUsed >= maxRounds) {
+                    return new TaskExecutionRecord(
+                            node.id(), node.title(), lastAuthor, lastReviewer,
+                            false, false, maxRounds, combinedTrail,
+                            "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查"
+                    );
+                }
                 String guidance = askCoordinatorRecovery(
                         node, "REPEATED_REVIEW", summarizeOutput(feedbackSignature, "repeated review issues"),
-                        feedbackSignature, opts, combinedTrail);
+                        WorkerReport.boundForPrompt(feedbackSignature), opts, combinedTrail);
                 if (guidance != null && !guidance.isBlank()) {
                     recoveryGuidance.clear();
                     recoveryGuidance.add(guidance);
@@ -1179,8 +1193,9 @@ public final class OrchestratorEngine {
         sb.append("INSTRUCTIONS:\n").append(node.description()).append("\n\n");
         sb.append("ACCEPTANCE CRITERIA:\n").append(node.acceptance()).append("\n\n");
         sb.append("WORKER QUESTION:\n").append(report.headline()).append("\n");
-        if (!report.body().isBlank()) {
-            sb.append("\nWORKER REPORT:\n").append(report.body()).append("\n");
+        String boundedBody = report.boundedBody();
+        if (!boundedBody.isBlank()) {
+            sb.append("\nWORKER REPORT:\n").append(boundedBody).append("\n");
         }
         ExecutionResult res = failover.executeWithFailover(
                 coordinatorCriteria(TaskPhase.EXPLORE, node.title() + " " + report.headline(), opts),
@@ -1210,8 +1225,9 @@ public final class OrchestratorEngine {
         sb.append("INSTRUCTIONS:\n").append(node.description()).append("\n\n");
         sb.append("ACCEPTANCE CRITERIA:\n").append(node.acceptance()).append("\n\n");
         sb.append("SYMPTOM:\n").append(blankAs(headline, "(none)")).append("\n");
-        if (details != null && !details.isBlank()) {
-            sb.append("\nDETAILS:\n").append(details).append("\n");
+        String boundedDetails = WorkerReport.boundForPrompt(details);
+        if (!boundedDetails.isBlank()) {
+            sb.append("\nDETAILS:\n").append(boundedDetails).append("\n");
         }
         ExecutionResult res = failover.executeWithFailover(
                 coordinatorCriteria(TaskPhase.EXPLORE, node.title() + " " + kind, opts),

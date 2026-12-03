@@ -205,6 +205,69 @@ class MergeTrainExecutorTest {
         assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
     }
 
+    @Test
+    void descendantAdvanceThatChangesContentAndDetachesHeadReattachesWithoutMutation() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Commit an unchecked content change, then detach HEAD at that commit while main still points to it.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "echo unchecked > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m unchecked\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/descendant-sha\"\n"
+                + "git checkout -q --detach\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        assertAdvancedPastVerified(result.message(), descendant);
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals("", command("status", "--porcelain", "--untracked-files=no"));
+        assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+        assertTrue(store.list().getFirst().held());
+    }
+
+    @Test
+    void descendantAdvanceWithHeadDetachedElsewhereStaysDetached() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // main ends at a content-changing descendant, but the detached HEAD sits on a later commit.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "echo unchecked > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m unchecked\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/descendant-sha\"\n"
+                + "echo later > shared.txt\n"
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q -a "
+                + "--no-gpg-sign --no-verify -m later\n"
+                + "git rev-parse HEAD > \"$(git rev-parse --git-dir)/detached-sha\"\n"
+                + "git checkout -q --detach\n"
+                + "git update-ref refs/heads/main \"$(cat \"$(git rev-parse --git-dir)/descendant-sha\")\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        String detached = Files.readString(repo.resolve(".git/detached-sha")).strip();
+        assertTrue(result.message().contains("with content changes (now " + descendant.substring(0, 7) + ")"),
+                result.message());
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("HEAD", command("rev-parse", "--symbolic-full-name", "HEAD"));
+        assertEquals(detached, command("rev-parse", "HEAD"));
+        assertEquals("later\n", Files.readString(repo.resolve("shared.txt")));
+        assertTrue(store.list().getFirst().held());
+    }
+
     private void assertAdvancedPastVerified(String message, String descendant) {
         assertTrue(message.contains("advanced past verified head"), message);
         assertTrue(message.contains("with content changes (now " + descendant.substring(0, 7) + ")"), message);

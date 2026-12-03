@@ -114,15 +114,25 @@ public final class FailoverExecutor {
             boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
+            CooldownEntry cd = null;
             if (fk.isCooldownEligible()) {
                 // Record a genuine provider outage before honouring a late interrupt, so the
                 // circuit breaker still trips even when cancellation arrives during teardown.
-                CooldownEntry cd = cooldownStore.record(
+                cd = cooldownStore.record(
                         spec.id(),
                         fk,
                         res.suggestedCooldownSec(),
                         fk.name()
                 );
+            }
+
+            if (Thread.currentThread().isInterrupted()) {
+                // Stop the chain after any cooldown above, before announcing or starting a handover.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
+            }
+
+            if (cd != null) {
                 long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
                 String summary = "触发 " + fk;
                 if (i + 1 < ranked.size()) {
@@ -138,12 +148,6 @@ public final class FailoverExecutor {
             } else {
                 String summary = modelDetail != null ? modelDetail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
                 ui.error(badge, summary);
-            }
-
-            if (Thread.currentThread().isInterrupted()) {
-                // Stop the chain after any cooldown above; do not start the next candidate.
-                ui.warn(badge, "执行已取消，停止后续自动切换");
-                break;
             }
         }
 

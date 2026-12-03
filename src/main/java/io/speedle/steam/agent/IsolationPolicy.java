@@ -139,8 +139,19 @@ public final class IsolationPolicy {
         return pass;
     }
 
-    /** Whether the profile's provider mode enables passthrough beyond the parent's mode. */
+    /** Whether the profile keeps worker credentials beyond the default policy. */
     public static boolean broadensWorkerCredentials(AgentSpec spec, Map<String, String> parentEnv) {
+        if (spec == null) {
+            return false;
+        }
+        if (spec.envScrub() == EnvScrub.OFF) {
+            return true;
+        }
+        List<String> builtInPassEnv = BuiltInAgents.passEnvFor(spec.id());
+        if (spec.passEnv() != null && !spec.passEnv().isEmpty()
+                && (builtInPassEnv == null || !builtInPassEnv.containsAll(spec.passEnv()))) {
+            return true;
+        }
         Map<String, String> effectiveEnv = withProfileProviderMode(spec, parentEnv);
         if (effectiveEnv == parentEnv) {
             return false;

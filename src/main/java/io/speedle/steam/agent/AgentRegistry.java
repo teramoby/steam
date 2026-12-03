@@ -37,6 +37,7 @@ public final class AgentRegistry {
     private final Map<String, AgentSpec> specsById;
     private final CooldownStore cooldownStore;
     private final List<Path> searchDirs;
+    private final Set<String> explicitSelectionRequired;
 
     public AgentRegistry(CooldownStore cooldownStore, Path workspaceDir) {
         this(cooldownStore, workspaceDir, TeamConfigStore.defaultConfigHome());
@@ -57,15 +58,26 @@ public final class AgentRegistry {
             this.specsById.put(spec.id(), spec);
         }
         this.searchDirs = List.copyOf(searchDirs);
+        this.explicitSelectionRequired = Set.of();
+    }
+
+    private AgentRegistry(AgentRegistry registry, Set<String> explicitSelectionRequired) {
+        this.specsById = registry.specsById;
+        this.cooldownStore = registry.cooldownStore;
+        this.searchDirs = registry.searchDirs;
+        this.explicitSelectionRequired = Set.copyOf(explicitSelectionRequired);
     }
 
     public List<AgentSpec> allSpecs() {
         return List.copyOf(specsById.values());
     }
 
-    AgentRegistry excluding(Set<String> ids) {
-        return ids.isEmpty() ? this : new AgentRegistry(cooldownStore,
-                specsById.values().stream().filter(spec -> !ids.contains(spec.id())).toList(), searchDirs);
+    AgentRegistry requiringExplicitSelection(Set<String> ids) {
+        return ids.equals(explicitSelectionRequired) ? this : new AgentRegistry(this, ids);
+    }
+
+    public boolean requiresExplicitSelection(String id) {
+        return explicitSelectionRequired.contains(id);
     }
 
     public Optional<AgentSpec> findSpec(String idOrAlias) {

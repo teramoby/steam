@@ -963,7 +963,9 @@ public final class SteamCommand implements Callable<Integer> {
                 boolean cliOverride
         ) {
             long now = Instant.now().getEpochSecond();
-            List<AgentHealth> health = registry.inspectFast();
+            List<AgentHealth> health = registry.inspectFast().stream()
+                    .filter(h -> !registry.requiresExplicitSelection(h.spec().id()))
+                    .toList();
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("source", store.describeSource(ws, cliOverride));
             payload.put("coordinator", team.isAutoCoordinator() ? "auto" : team.coordinator());

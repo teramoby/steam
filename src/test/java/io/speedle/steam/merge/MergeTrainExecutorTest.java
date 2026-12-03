@@ -100,6 +100,29 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void detachedBaseHeadWithTrackedEditReattachesWithoutResettingIndexOrWorktree() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach && echo hook-edit > shared.txt\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unexpected tracked modifications"), result.message());
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals("hook-edit\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals("feature.txt", command("diff", "--cached", "--name-only"));
+        assertTrue(store.list().getFirst().held());
+    }
+
+    @Test
     void failedBaseRefRollbackReportsVerifiedHeadStillIntegrated() throws Exception {
         branch("feature", "feature.txt", "reviewed\n");
         train.enqueue("feature", "main", false, null);

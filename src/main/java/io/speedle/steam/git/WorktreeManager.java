@@ -273,6 +273,9 @@ public final class WorktreeManager {
                         }
                         // Only restore when the index and tracked working tree still match the verified tree.
                         if (!matchesTree(baseWorktree, verifiedSha)) {
+                            if (baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                                runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef));
+                            }
                             return new MergeResult(false, held
                                     + "; the base worktree has unexpected tracked modifications;"
                                     + " inspect " + baseWorktree + " manually");

@@ -117,7 +117,7 @@ public final class TeamConfigStore {
 
     public record EffectiveTeam(TeamConfig config, AgentRegistry registry) {}
 
-    /** Resolves the roster and the registry eligible for automatic routing and failover. */
+    /** Resolves the roster and marks profiles that require explicit selection to route. */
     public EffectiveTeam loadForRouting(
             Path workspace,
             String cliCoordinator,
@@ -173,36 +173,35 @@ public final class TeamConfigStore {
                 reg.findSpec(id).ifPresent(spec -> trustedIds.add(spec.id()));
             }
         }
-        // Automatic and fallback routing use the same boundary as an explicit project roster.
-        Set<String> excluded = new LinkedHashSet<>();
+        Set<String> explicitSelectionRequired = new LinkedHashSet<>();
         for (AgentSpec spec : reg.allSpecs()) {
             if (!trustedIds.contains(spec.id()) && IsolationPolicy.broadensWorkerCredentials(spec, parentEnv)) {
-                excluded.add(spec.id());
+                explicitSelectionRequired.add(spec.id());
             }
         }
 
         Set<String> rejected = new LinkedHashSet<>();
         List<String> workers = overrideWorkers ? selectedWorkers : base.workers().stream()
-                .filter(id -> !rejectProjectSelection(reg, excluded, rejected, id)).toList();
+                .filter(id -> !rejectProjectSelection(reg, explicitSelectionRequired, rejected, id)).toList();
         if (!overrideWorkers && !base.workers().isEmpty() && workers.isEmpty()) {
             workers = user.workers();
         }
         String coordinator = hasText(cliCoordinator) ? cliCoordinator : base.coordinator();
-        if (rejectProjectSelection(reg, excluded, rejected, coordinator)) {
+        if (rejectProjectSelection(reg, explicitSelectionRequired, rejected, coordinator)) {
             coordinator = user.coordinator();
         }
         List<String> backups = base.backupCoordinators().stream()
-                .filter(id -> !rejectProjectSelection(reg, excluded, rejected, id)).toList();
+                .filter(id -> !rejectProjectSelection(reg, explicitSelectionRequired, rejected, id)).toList();
         for (String id : rejected) {
             System.err.println("steam: ignoring project team selection '" + id
-                    + "' because its profile widens cloud credential passthrough. Select it in the user team config or on the command line.");
+                    + "' because its profile widens worker credential passthrough. Select it in the user team config, on the command line, or in the REPL.");
         }
         int maxParallel = (cliMaxParallel != null && cliMaxParallel > 0)
                 ? cliMaxParallel
                 : base.maxParallelWorkers();
 
         TeamConfig config = new TeamConfig(coordinator, backups, workers, maxParallel, coordOpts, workerOpts);
-        return new EffectiveTeam(config, reg.excluding(excluded));
+        return new EffectiveTeam(config, reg.requiringExplicitSelection(explicitSelectionRequired));
     }
 
     private static boolean rejectProjectSelection(AgentRegistry registry, Set<String> excluded,

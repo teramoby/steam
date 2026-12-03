@@ -325,12 +325,7 @@ public final class OrchestratorEngine {
                 "Code is correct, safe, and free of regressions.",
                 diffResult.diff(),
                 rules);
-        String coord = explicitCoordinatorId(opts);
-        StrengthRouter.RoutingCriteria criteria = coord == null
-                ? new StrengthRouter.RoutingCriteria(
-                        TaskPhase.REVIEW, prompt, opts.allowedAgents(), blankToNull(opts.preferredAgent()), null, null)
-                : new StrengthRouter.RoutingCriteria(
-                        TaskPhase.REVIEW, prompt, coordinatorAllowed(opts), coord, null, null, coordinatorChain(opts));
+        StrengthRouter.RoutingCriteria criteria = coordinatorCriteria(TaskPhase.REVIEW, prompt, opts);
         ExecutionResult res = failover.executeWithFailover(criteria, prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
         String reviewer = res.agentId() == null ? "" : res.agentId();
         if (!res.isSuccess()) {
@@ -389,7 +384,7 @@ public final class OrchestratorEngine {
             PromptRulesLoader.LoadedRules rules
     ) {
         StrengthRouter.RoutingCriteria criteria = new StrengthRouter.RoutingCriteria(
-                TaskPhase.CODE, goal, opts.allowedAgents(), null, null, null
+                TaskPhase.CODE, goal, opts.allowedAgents(), null, null, null, List.of(), explicitSelections(opts)
         );
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         int count = Math.min(Math.max(2, opts.raceCompetitors()), ranked.size());
@@ -452,9 +447,10 @@ public final class OrchestratorEngine {
                 StrengthRouter.RoutingCriteria judgeCriteria = (coord != null && !coordCompeted)
                         ? new StrengthRouter.RoutingCriteria(
                                 TaskPhase.JUDGE, goal, coordinatorAllowed(opts), coord,
-                                firstContestant, firstVendor, coordinatorChain(opts))
+                                firstContestant, firstVendor, coordinatorChain(opts), explicitSelections(opts))
                         : new StrengthRouter.RoutingCriteria(
-                                TaskPhase.JUDGE, goal, Set.of(), null, firstContestant, firstVendor);
+                                TaskPhase.JUDGE, goal, Set.of(), null, firstContestant, firstVendor,
+                                List.of(), explicitSelections(opts));
                 ExecutionResult judgeRes = failover.executeWithFailover(
                         judgeCriteria, judgePrompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
                 judgeId = judgeRes.agentId();
@@ -637,7 +633,8 @@ public final class OrchestratorEngine {
             // Distribute parallel tasks across distinct healthy Workers when the user didn't pin one.
             Set<String> codeAllowed = codeAllowedAgents(opts);
             List<StrengthRouter.ScoredAgent> healthyCoders = router.rankCandidates(
-                    new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", codeAllowed, null, null, null)
+                    new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", codeAllowed, null, null, null,
+                            List.of(), explicitSelections(opts))
             );
 
             record WaveItemOutcome(TaskNode node, TaskExecutionRecord record, WorktreeManager.WorktreeHandle handle) {}
@@ -735,7 +732,7 @@ public final class OrchestratorEngine {
             String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
-                    codePreferenceChain(opts, assignedPrefer)
+                    codePreferenceChain(opts, assignedPrefer), explicitSelections(opts)
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
@@ -984,6 +981,7 @@ public final class OrchestratorEngine {
 
     private String describeWorkerPool(OrchestrationOptions opts) {
         Set<String> workers = opts.workerAgents() == null ? Set.of() : opts.workerAgents();
+        Set<String> explicit = explicitSelections(opts);
         long now = Instant.now().getEpochSecond();
         StringBuilder sb = new StringBuilder();
         for (AgentHealth health : registry.inspectFast()) {
@@ -991,6 +989,9 @@ public final class OrchestratorEngine {
                 continue;
             }
             AgentSpec spec = health.spec();
+            if (registry.requiresExplicitSelection(spec.id()) && !explicit.contains(spec.id())) {
+                continue;
+            }
             if (!workers.isEmpty() && !containsId(workers, spec.id())) {
                 continue;
             }
@@ -1001,6 +1002,21 @@ public final class OrchestratorEngine {
                     .append('\n');
         }
         return sb.toString();
+    }
+
+    // Use the effective roster, which has already been checked against project-level selections.
+    // Planner-provided task assignments can rank eligible Workers but cannot authorize profiles.
+    private Set<String> explicitSelections(OrchestrationOptions opts) {
+        Set<String> selected = new LinkedHashSet<>(opts.allowedAgents());
+        selected.addAll(opts.workerAgents());
+        selected.addAll(opts.backupCoordinators());
+        selected.add(opts.coordinatorAgent());
+        selected.add(opts.preferredAgent());
+        Set<String> canonical = new LinkedHashSet<>();
+        for (String id : selected) {
+            registry.findSpec(id).ifPresent(spec -> canonical.add(spec.id()));
+        }
+        return canonical;
     }
 
     private StrengthRouter.RoutingCriteria coordinatorCriteria(
@@ -1015,7 +1031,8 @@ public final class OrchestratorEngine {
                 coordinatorPreferred(opts),
                 null,
                 null,
-                coordinatorChain(opts)
+                coordinatorChain(opts),
+                explicitSelections(opts)
         );
     }
 
@@ -1029,10 +1046,11 @@ public final class OrchestratorEngine {
         if (coord != null && (lastAuthor == null || !coord.equalsIgnoreCase(lastAuthor))) {
             return new StrengthRouter.RoutingCriteria(
                     TaskPhase.REVIEW, hint, coordinatorAllowed(opts), coord,
-                    lastAuthor, lastAuthorVendor, coordinatorChain(opts));
+                    lastAuthor, lastAuthorVendor, coordinatorChain(opts), explicitSelections(opts));
         }
         return new StrengthRouter.RoutingCriteria(
-                TaskPhase.REVIEW, hint, opts.allowedAgents(), null, lastAuthor, lastAuthorVendor);
+                TaskPhase.REVIEW, hint, opts.allowedAgents(), null, lastAuthor, lastAuthorVendor,
+                List.of(), explicitSelections(opts));
     }
 
     private String explicitCoordinatorId(OrchestrationOptions opts) {
@@ -1175,10 +1193,6 @@ public final class OrchestratorEngine {
             }
         }
         return false;
-    }
-
-    private static String blankToNull(String raw) {
-        return raw == null || raw.isBlank() ? null : raw.trim();
     }
 
     /**

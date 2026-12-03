@@ -12,6 +12,7 @@ public enum FailureKind {
     TIMEOUT(true, false, 0),
     UNAVAILABLE(true, true, 300),
     EXECUTION_ERROR(true, false, 0),
+    /** The calling thread was interrupted, so the run was cancelled rather than failed. */
     CANCELLED(false, false, 0);
 
     private final boolean failoverEligible;

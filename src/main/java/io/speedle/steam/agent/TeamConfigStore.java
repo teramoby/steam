@@ -11,12 +11,15 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Loads and stores Coordinator-Worker team settings.
@@ -32,13 +35,19 @@ public final class TeamConfigStore {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
     private final Path configHome;
+    private final Map<String, String> parentEnv;
 
     public TeamConfigStore() {
         this(defaultConfigHome());
     }
 
     public TeamConfigStore(Path configHome) {
+        this(configHome, System.getenv());
+    }
+
+    TeamConfigStore(Path configHome, Map<String, String> parentEnv) {
         this.configHome = configHome == null ? defaultConfigHome() : configHome;
+        this.parentEnv = parentEnv;
     }
 
     public static Path defaultConfigHome() {
@@ -103,31 +112,44 @@ public final class TeamConfigStore {
             Map<String, ModelOptions> workerOverrides,
             AgentRegistry registry
     ) {
-        AgentRegistry reg = registry != null ? registry : new AgentRegistry(null, workspace);
-        TeamConfig base = TeamConfig.autoDefaults();
+        return loadForRouting(workspace, cliCoordinator, cliWorkers, cliMaxParallel, coordinatorOverrides,
+                workerOverrides, registry, Set.of()).config();
+    }
+
+    public record EffectiveTeam(TeamConfig config, AgentRegistry registry) {}
+
+    /** Resolves the roster and marks profiles that require explicit selection to route. */
+    public EffectiveTeam loadForRouting(
+            Path workspace,
+            String cliCoordinator,
+            List<String> cliWorkers,
+            Integer cliMaxParallel,
+            Map<String, ModelOptions> coordinatorOverrides,
+            Map<String, ModelOptions> workerOverrides,
+            AgentRegistry registry,
+            Set<String> otherCliSelections
+    ) {
+        AgentRegistry reg = registry != null ? registry : new AgentRegistry(
+                new CooldownStore(configHome.resolve("steam/cooldowns.json")), workspace, configHome);
         Path globalPath = globalFile();
         TeamConfig global = readStrict(globalPath);
+        TeamConfig project = workspace == null ? null : readStrict(projectFile(workspace));
         Map<String, ModelOptions> coordOpts = Map.of();
         Map<String, ModelOptions> workerOpts = Map.of();
         Map<String, Integer> limits = Map.of();
         if (global != null) {
-            base = global;
             limits = canonicalizeLimits(reg, global.workerLimits(), globalPath + " workerLimits");
             coordOpts = canonicalizeLayer(reg, global.coordinatorOptions(), globalPath + " coordinatorOptions");
             workerOpts = canonicalizeLayer(reg, global.workerOptions(), globalPath + " workerOptions");
         }
-        if (workspace != null) {
+        if (project != null) {
             Path projectPath = projectFile(workspace);
-            TeamConfig project = readStrict(projectPath);
-            if (project != null) {
-                base = project;
-                limits = mergeLimits(limits,
-                        canonicalizeLimits(reg, project.workerLimits(), projectPath + " workerLimits"));
-                coordOpts = mergeCanonical(coordOpts,
-                        canonicalizeLayer(reg, project.coordinatorOptions(), projectPath + " coordinatorOptions"));
-                workerOpts = mergeCanonical(workerOpts,
-                        canonicalizeLayer(reg, project.workerOptions(), projectPath + " workerOptions"));
-            }
+            limits = mergeLimits(limits,
+                    canonicalizeLimits(reg, project.workerLimits(), projectPath + " workerLimits"));
+            coordOpts = mergeCanonical(coordOpts,
+                    canonicalizeLayer(reg, project.coordinatorOptions(), projectPath + " coordinatorOptions"));
+            workerOpts = mergeCanonical(workerOpts,
+                    canonicalizeLayer(reg, project.workerOptions(), projectPath + " workerOptions"));
         }
         coordOpts = mergeCanonical(coordOpts,
                 canonicalizeLayer(reg, coordinatorOverrides, "CLI coordinatorOptions"));
@@ -137,20 +159,72 @@ public final class TeamConfigStore {
         validateOptions(reg, coordOpts, "effective coordinatorOptions");
         validateOptions(reg, workerOpts, "effective workerOptions");
 
+        TeamConfig user = global == null ? TeamConfig.autoDefaults() : global;
+        TeamConfig base = project == null ? user : project;
+        boolean overrideWorkers = cliWorkers != null && !cliWorkers.isEmpty();
+        boolean autoWorkers = overrideWorkers && cliWorkers.stream()
+                .filter(TeamConfigStore::hasText)
+                .anyMatch(id -> "auto".equalsIgnoreCase(id.trim()));
+        List<String> selectedWorkers = overrideWorkers && !autoWorkers ? cliWorkers : List.of();
+        List<String> trustedSelections = new ArrayList<>(otherCliSelections);
+        trustedSelections.add(cliCoordinator);
+        trustedSelections.addAll(selectedWorkers);
+        trustedSelections.add(user.coordinator());
+        trustedSelections.addAll(user.backupCoordinators());
+        trustedSelections.addAll(user.workers());
+        Set<String> trustedIds = new LinkedHashSet<>();
+        for (String id : trustedSelections) {
+            if (hasText(id) && !"auto".equalsIgnoreCase(id.trim())) {
+                reg.findSpec(id).ifPresent(spec -> trustedIds.add(spec.id()));
+            }
+        }
+        Set<String> explicitSelectionRequired = new LinkedHashSet<>();
+        for (AgentSpec spec : reg.allSpecs()) {
+            if (!trustedIds.contains(spec.id()) && IsolationPolicy.broadensWorkerCredentials(spec, parentEnv)) {
+                explicitSelectionRequired.add(spec.id());
+            }
+        }
+
+        Set<String> rejected = new LinkedHashSet<>();
+        List<String> workers = overrideWorkers ? selectedWorkers : base.workers().stream()
+                .filter(id -> !rejectProjectSelection(reg, explicitSelectionRequired, rejected, id)).toList();
+        if (!overrideWorkers && !base.workers().isEmpty() && workers.isEmpty()) {
+            workers = user.workers();
+        }
         String coordinator = hasText(cliCoordinator) ? cliCoordinator : base.coordinator();
-        List<String> workers = base.workers();
-        if (cliWorkers != null && !cliWorkers.isEmpty()) {
-            boolean autoWorkers = cliWorkers.stream()
-                    .filter(TeamConfigStore::hasText)
-                    .anyMatch(id -> "auto".equalsIgnoreCase(id.trim()));
-            workers = autoWorkers ? List.of() : cliWorkers;
+        if (rejectProjectSelection(reg, explicitSelectionRequired, rejected, coordinator)) {
+            coordinator = user.coordinator();
+        }
+        List<String> backups = base.backupCoordinators().stream()
+                .filter(id -> !rejectProjectSelection(reg, explicitSelectionRequired, rejected, id)).toList();
+        for (String id : rejected) {
+            System.err.println("steam: ignoring project team selection '" + id
+                    + "' because its profile widens worker credential passthrough. Select it in the user team config, on the command line, or in the REPL.");
         }
         int maxParallel = (cliMaxParallel != null && cliMaxParallel > 0)
                 ? cliMaxParallel
                 : base.maxParallelWorkers();
 
-        return new TeamConfig(coordinator, base.backupCoordinators(), workers, maxParallel, coordOpts, workerOpts,
-                limits);
+        TeamConfig config = new TeamConfig(
+                canonicalizeId(reg, coordinator),
+                backups.stream().map(id -> canonicalizeId(reg, id)).toList(),
+                workers.stream().map(id -> canonicalizeId(reg, id)).toList(),
+                maxParallel, coordOpts, workerOpts, limits);
+        return new EffectiveTeam(config, reg.requiringExplicitSelection(explicitSelectionRequired));
+    }
+
+    private static String canonicalizeId(AgentRegistry reg, String id) {
+        return reg.findSpec(id).map(AgentSpec::id).orElse(id);
+    }
+
+    private static boolean rejectProjectSelection(AgentRegistry registry, Set<String> excluded,
+                                                  Set<String> rejected, String id) {
+        String canonical = registry.findSpec(id).map(AgentSpec::id).orElse(null);
+        if (!excluded.contains(canonical)) {
+            return false;
+        }
+        rejected.add(canonical);
+        return true;
     }
 
     /**
@@ -200,6 +274,30 @@ public final class TeamConfigStore {
     }
 
     /**
+     * Looks up the cap for one worker by canonical id. Limit keys are stored as lower-cased canonical
+     * agent ids, so a profile id with upper-case letters or an alias still finds its cap.
+     */
+    public static Integer workerLimitFor(AgentRegistry registry, Map<String, Integer> limits, String agentId) {
+        if (limits == null || limits.isEmpty() || !hasText(agentId)) {
+            return null;
+        }
+        String id = agentId.trim();
+        if (registry != null) {
+            id = registry.findSpec(id).map(AgentSpec::id).orElse(id);
+        }
+        Integer exact = limits.get(id.toLowerCase(Locale.ROOT));
+        if (exact != null) {
+            return exact;
+        }
+        for (Map.Entry<String, Integer> entry : limits.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().trim().equalsIgnoreCase(id)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
      * Canonicalizes and merges two per-agent {@link ModelOptions} layers field-by-field.
      *
      * <p>Each layer is canonicalized via {@link AgentRegistry#findSpec(String)}, rejecting
@@ -234,7 +332,7 @@ public final class TeamConfigStore {
         if (workspace == null) {
             throw new IOException("workspace is required to save a project team config");
         }
-        AgentRegistry reg = new AgentRegistry(null, workspace);
+        AgentRegistry reg = new AgentRegistry(null, workspace, configHome);
         TeamConfig local = canonicalizeConfig(cfg, reg, "project");
         Path globalPath = globalFile();
         TeamConfig global = readStrict(globalPath);
@@ -254,7 +352,7 @@ public final class TeamConfigStore {
     }
 
     public void saveGlobal(TeamConfig cfg) throws IOException {
-        AgentRegistry reg = new AgentRegistry(null, null);
+        AgentRegistry reg = new AgentRegistry(null, null, configHome);
         TeamConfig local = canonicalizeConfig(cfg, reg, "global");
         validateOptions(reg, local.coordinatorOptions(), "global coordinatorOptions");
         validateOptions(reg, local.workerOptions(), "global workerOptions");

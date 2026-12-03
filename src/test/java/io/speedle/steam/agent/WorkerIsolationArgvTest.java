@@ -108,6 +108,58 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
+    void designPhaseScrubsCredentialsAndUsesReadOnlyArgs() throws Exception {
+        assertThat(IsolationPolicy.isWorker(TaskPhase.DESIGN, false)).isTrue();
+        assertThat(IsolationPolicy.isWorker(TaskPhase.CODE, false)).isFalse();
+        assertThat(IsolationPolicy.isWorker(TaskPhase.PLAN, false)).isFalse();
+
+        Path binDir = Files.createDirectories(tempDir.resolve("design-env-bin"));
+        Path script = binDir.resolve("claude");
+        Files.writeString(script, """
+                #!/bin/sh
+                for arg in "$@"; do
+                  printf 'ARG:%s\\n' "$arg"
+                done
+                printf 'STDIN_BEGIN\\n'
+                cat
+                printf '\\nSTDIN_END\\n'
+                [ -n "${GH_TOKEN+x}" ] && printf 'ENV_GH_TOKEN:present\\n' || printf 'ENV_GH_TOKEN:absent\\n'
+                [ -n "${AWS_SECRET_ACCESS_KEY+x}" ] && printf 'ENV_AWS_SECRET:present\\n' || printf 'ENV_AWS_SECRET:absent\\n'
+                printf 'ENV_SEED_MARKER:%s\\n' "${STEAM_ISOLATION_SEED_MARKER:-missing}"
+                """, StandardCharsets.UTF_8);
+        assertThat(script.toFile().setExecutable(true, false)).isTrue();
+        assertThat(io.speedle.steam.util.ChildEnvironment.isCredential("STEAM_ISOLATION_SEED_MARKER")).isFalse();
+
+        AgentRegistry designRegistry = new AgentRegistry(
+                new CooldownStore(tempDir.resolve("design-env-cd.json")),
+                BuiltInAgents.defaults(),
+                List.of(binDir));
+        // The non-secret marker proves the seeded environment actually reached the child, so the
+        // "absent" credential assertions cannot pass merely because the seed map was ignored.
+        CliRunner designRunner = new CliRunner(designRegistry, java.util.Map.of(
+                "GH_TOKEN", "synthetic-not-a-secret",
+                "AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret",
+                "STEAM_ISOLATION_SEED_MARKER", "seed-marker-visible"));
+        AgentSpec claude = designRegistry.findSpec("claude").orElseThrow();
+
+        ExecutionResult r = designRunner.executeConfigured(claude, TaskPhase.DESIGN, "do the task", workDir, false,
+                ModelOptions.EMPTY, TIMEOUT, null);
+
+        assertThat(r.isSuccess()).as("stderr=%s", r.stderr()).isTrue();
+        List<String> argv = args(r.stdout());
+        // DESIGN must stay on readOnlyArgs (plan mode), never writeArgs.
+        assertThat(argv).contains("--permission-mode", "plan");
+        assertThat(argv).doesNotContain("--allowedTools");
+        assertThat(argv.stream().filter(a -> a.startsWith("--disallowedTools=")).count()).isEqualTo(1);
+        assertThat(r.stdout()).contains("STEAM WORKER GUARDRAILS");
+        assertThat(r.stdout()).contains("ENV_SEED_MARKER:seed-marker-visible")
+                .doesNotContain("ENV_SEED_MARKER:missing");
+        assertThat(r.stdout()).contains("ENV_GH_TOKEN:absent", "ENV_AWS_SECRET:absent");
+        assertThat(r.stdout()).doesNotContain("ENV_GH_TOKEN:present", "ENV_AWS_SECRET:present");
+        assertThat(r.stdout()).doesNotContain("synthetic-not-a-secret");
+    }
+
+    @Test
     void agyWorkerGetsInlineSettingsWithAbsolutePaths() throws Exception {
         List<String> args = args(run(spec("agy"), TaskPhase.CODE, true).stdout());
         int i = args.indexOf("--settings");
@@ -177,6 +229,19 @@ class WorkerIsolationArgvTest {
         assertThat(IsolationPolicy.effectiveDenyCommands(custom)).contains("terraform apply*", "gh pr merge*");
         assertThat(IsolationPolicy.guardrailPreamble(custom)).doesNotContain("terraform apply*");
         assertThat(CliRunner.nativeDenyArguments(custom, "/h", null).getFirst()).contains("Bash(terraform apply:*)");
+    }
+
+    @Test
+    void promptOnlyAgentsIgnoreCustomDenyEntriesInGuardrail() {
+        for (String id : List.of("kiro", "codex", "cursor", "dsh")) {
+            AgentSpec base = spec(id);
+            AgentSpec custom = base.withAddedDenials(List.of("WebFetch"), List.of("curl *"));
+
+            assertThat(IsolationPolicy.guardrailPreamble(custom)).as(id)
+                    .isEqualTo(IsolationPolicy.guardrailPreamble(base))
+                    .doesNotContain("curl", "WebFetch");
+            assertThat(CliRunner.nativeDenyArguments(custom, "/h", null)).as(id).isEmpty();
+        }
     }
 
     @Test

@@ -3,6 +3,7 @@ package io.speedle.steam.agent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.AgentSpec.EnvScrub;
+import io.speedle.steam.util.ChildEnvironment;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,6 +37,8 @@ public final class IsolationPolicy {
             "Read(~/.docker/**)", "Read(~/.kube/**)");
 
     private static final Set<String> NATIVE_EXECUTABLES = Set.of("claude", "agy", "gemini");
+    private static final List<String> PROVIDER_MODE_FLAGS = List.of(
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "GOOGLE_GENAI_USE_VERTEXAI");
 
     /**
      * Normalized key used to pick CLI-specific behaviour: the canonical id, or, for a custom profile
@@ -90,9 +93,14 @@ public final class IsolationPolicy {
         return List.copyOf(out);
     }
 
-    /** Whether worker-mode isolation applies to this invocation. */
+    /**
+     * Whether worker-mode isolation applies to this invocation.
+     * Covers writeable {@code CODE} and read-only {@code DESIGN} so design proposals
+     * cannot inherit host credentials into {@code .design.md}.
+     */
     public static boolean isWorker(io.speedle.steam.model.TaskPhase phase, boolean allowWrite) {
-        return allowWrite && phase == io.speedle.steam.model.TaskPhase.CODE;
+        return (allowWrite && phase == io.speedle.steam.model.TaskPhase.CODE)
+                || phase == io.speedle.steam.model.TaskPhase.DESIGN;
     }
 
     /** Baseline plus the spec's own entries; an explicit empty list disables the rules. */
@@ -116,24 +124,70 @@ public final class IsolationPolicy {
         return List.copyOf(all);
     }
 
-    /** Variable names or globs a worker of {@code spec} keeps, given the parent environment. */
-    public static List<String> workerPassEnv(AgentSpec spec, Map<String, String> parentEnv) {
+    /** Variable names or globs a worker of {@code spec} keeps, given its effective environment. */
+    public static List<String> workerPassEnv(AgentSpec spec, Map<String, String> effectiveEnv) {
         List<String> pass = new ArrayList<>(spec.passEnv() == null ? List.of() : spec.passEnv());
         if ("claude".equals(key(spec))) {
-            if (truthy(parentEnv, "CLAUDE_CODE_USE_BEDROCK")) {
+            if (truthy(effectiveEnv, "CLAUDE_CODE_USE_BEDROCK")) {
                 pass.add("AWS_*");
             }
-            if (truthy(parentEnv, "CLAUDE_CODE_USE_VERTEX")) {
+            if (truthy(effectiveEnv, "CLAUDE_CODE_USE_VERTEX")) {
                 pass.add("GOOGLE_APPLICATION_CREDENTIALS");
                 pass.add("CLOUD_ML_REGION");
             }
         } else if ("gemini".equals(key(spec)) || "agy".equals(key(spec))) {
-            if (truthy(parentEnv, "GOOGLE_GENAI_USE_VERTEXAI")) {
+            if (truthy(effectiveEnv, "GOOGLE_GENAI_USE_VERTEXAI")) {
                 pass.add("GOOGLE_APPLICATION_CREDENTIALS");
                 pass.add("GOOGLE_CLOUD_QUOTA_PROJECT");
             }
         }
         return pass;
+    }
+
+    /** Whether the profile keeps worker credentials beyond the default policy. */
+    public static boolean broadensWorkerCredentials(AgentSpec spec, Map<String, String> parentEnv) {
+        if (spec == null) {
+            return false;
+        }
+        if (spec.envScrub() == EnvScrub.OFF) {
+            return true;
+        }
+        List<String> builtInPassEnv = BuiltInAgents.passEnvFor(spec.id());
+        if (spec.passEnv() != null && !spec.passEnv().isEmpty()
+                && (builtInPassEnv == null || !builtInPassEnv.containsAll(spec.passEnv()))) {
+            return true;
+        }
+        Map<String, String> effectiveEnv = withProfileProviderMode(spec, parentEnv);
+        if (effectiveEnv == parentEnv) {
+            return false;
+        }
+        List<String> baseline = workerPassEnv(spec, parentEnv);
+        return workerPassEnv(spec, effectiveEnv).stream()
+                .anyMatch(rule -> baseline.stream().noneMatch(existing -> ChildEnvironment.matches(existing, rule)));
+    }
+
+    // Other profile variables are applied after scrubbing and cannot widen inherited credentials.
+    static Map<String, String> withProfileProviderMode(AgentSpec profile, Map<String, String> parentEnv) {
+        if (profile == null || profile.env().keySet().stream().noneMatch(IsolationPolicy::isProviderModeFlag)) {
+            return parentEnv;
+        }
+        Map<String, String> effectiveEnv = new LinkedHashMap<>();
+        for (String name : parentEnv.keySet()) {
+            if (isProviderModeFlag(name)) {
+                effectiveEnv.put(name, parentEnv.get(name));
+            }
+        }
+        profile.env().forEach((key, value) -> {
+            if (isProviderModeFlag(key)) {
+                effectiveEnv.keySet().removeIf(key::equalsIgnoreCase);
+                effectiveEnv.put(key, value);
+            }
+        });
+        return effectiveEnv;
+    }
+
+    private static boolean isProviderModeFlag(String name) {
+        return PROVIDER_MODE_FLAGS.stream().anyMatch(name::equalsIgnoreCase);
     }
 
     private static boolean truthy(Map<String, String> env, String name) {
@@ -148,11 +202,15 @@ public final class IsolationPolicy {
 
     /** Applies worker-mode scrubbing to {@code env}, honouring {@code envScrub}. */
     public static void scrubWorkerEnvironment(AgentSpec spec, Map<String, String> env) {
+        scrubWorkerEnvironment(spec, env, env);
+    }
+
+    static void scrubWorkerEnvironment(AgentSpec spec, Map<String, String> env, Map<String, String> effectiveEnv) {
         if (spec.envScrub() == EnvScrub.OFF) {
             io.speedle.steam.util.ChildEnvironment.scrub(env);
             return;
         }
-        io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, env));
+        io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, effectiveEnv));
     }
 
     // ---- Claude Code -------------------------------------------------------------------------

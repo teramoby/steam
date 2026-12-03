@@ -6,7 +6,7 @@
 
 Product website: [Steam Beta](https://steam.speedle.io/) · [中文介绍](https://steam.speedle.io/zh/)
 
-The **Coordinator** (`claude`, `agy`, `kiro`, `codex`, `cursor`, or `auto`) handles `PLAN`, `EXPLORE`, `REVIEW` and `JUDGE`: it breaks down a goal, selects an `assignedWorker` for each task and reviews worker diffs. **Workers** perform `CODE` in isolated Git worktrees. If the primary coordinator encounters **HTTP 429, `RESOURCE_EXHAUSTED`, an exhausted quota, a timeout or an authentication failure**, Steam follows the coordinator failover chain to a healthy alternative.
+The **Coordinator** (`claude`, `agy`, `kiro`, `codex`, `cursor`, or `auto`) handles `PLAN`, `EXPLORE`, `REVIEW` and `JUDGE`: it breaks down a goal, optionally marks `requiresDesign`, selects an `assignedWorker` for each task, and reviews design proposals plus worker diffs. **Workers** perform read-only `DESIGN` (when gated) and `CODE` in isolated Git worktrees. If the primary coordinator encounters **HTTP 429, `RESOURCE_EXHAUSTED`, an exhausted quota, a timeout or an authentication failure**, Steam follows the coordinator failover chain to a healthy alternative.
 
 Steam discovers and invokes local installations of `claude`, `codex`, `cursor` (the official standalone `cursor-agent` binary), `kiro-cli`, `agy`, `gemini`, `dsh`, and custom CLIs registered in `~/.config/steam/agents.json`.
 
@@ -14,8 +14,8 @@ Steam discovers and invokes local installations of `claude`, `codex`, `cursor` (
 
 | Role | Stages | Responsibilities |
 | --- | --- | --- |
-| Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | Split work by agent strengths, select an `assignedWorker` and review worker diffs. A backup coordinator can take over after a rate limit. |
-| Worker | `CODE` | Implement tasks in isolated Git worktrees. If the selected worker is rate-limited, fail over within the worker pool. |
+| Coordinator | `PLAN` `EXPLORE` `REVIEW` `JUDGE` | Split work by agent strengths, select an `assignedWorker` / `requiresDesign`, and review designs plus worker diffs. A backup coordinator can take over after a rate limit. |
+| Worker | `DESIGN` `CODE` | For complex tasks, propose a read-only design first; after approval, implement in isolated Git worktrees. If the selected worker is rate-limited, fail over within the worker pool. |
 
 Configuration precedence: **CLI flags** (`--coordinator` / `--workers` / `--coordinator-model` / `--coordinator-effort` / `--worker-model` / `--worker-effort`) > **project configuration** (`<repo>/.steam/team.json`) > **user configuration** (`$XDG_CONFIG_HOME/steam/team.json`, defaulting to `~/.config/steam/team.json`) > **`auto`**.
 
@@ -102,24 +102,26 @@ Details: [architecture](docs/architecture.md), [agents](docs/agents.md), [router
 
 ## Worker isolation
 
-Workers (the `CODE` phase) do not inherit host credentials such as `GH_TOKEN`, `AWS_*`, `NPM_TOKEN` or `SSH_AUTH_SOCK`, and run under a deny list for destructive Git/GitHub actions, nested agent CLIs and edits to host configuration files. `DEEPSEEK_API_KEY` is removed for every child process. Each built-in CLI keeps its own authentication variables (`claude` also keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy); add more with `passEnv` in `agents.json` or `STEAM_PASS_ENV=NAME,PREFIX_*`, or set `"envScrub": "OFF"` for one agent. Native deny arguments are used for `claude`, `agy` and `gemini`, the sandbox for `codex`, and prompt guardrails for the rest. The project-level `.steam/agents.json` can only add deny rules; its `envScrub`, `passEnv` and empty deny lists are ignored. For built-in agent ids, the project file also cannot change the executable, argument templates or strengths. Shell commands that read their own stored credentials (for example `gh`) are covered only as far as the listed prefixes go. Shell reads of credential directories (`cat ~/.ssh*` and similar) are denied on a best-effort basis for `claude`, `agy` and `gemini` (other agents receive only the prompt guardrail, and `codex` relies on its sandbox for writes); quoting or `$HOME` spellings can evade them. These are defence in depth, not a security boundary. `steam agents` shows each agent's isolation posture. See [docs/agents.md](docs/agents.md#isolation).
+Workers (the `CODE` and read-only `DESIGN` phases) do not inherit host credentials such as `GH_TOKEN`, `AWS_*`, `NPM_TOKEN` or `SSH_AUTH_SOCK`, and run under a deny list for destructive Git/GitHub actions, nested agent CLIs and edits to host configuration files. `DESIGN` still uses `readOnlyArgs` so the worker cannot edit files, while the same credential scrub and deny/guardrails apply. `DEEPSEEK_API_KEY` is removed for every child process. Each built-in CLI keeps its own authentication variables (`claude` also keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy); add more with `passEnv` in `agents.json` or `STEAM_PASS_ENV=NAME,PREFIX_*`, or set `"envScrub": "OFF"` for one agent. Native deny arguments are used for `claude`, `agy` and `gemini`, the sandbox for `codex`, and prompt guardrails for the rest. The project-level `.steam/agents.json` can only add deny rules; its `envScrub`, `passEnv` and empty deny lists are ignored. For built-in agent ids, the project file also cannot change the executable, argument templates or strengths. Shell commands that read their own stored credentials (for example `gh`) are covered only as far as the listed prefixes go. Shell reads of credential directories (`cat ~/.ssh*` and similar) are denied on a best-effort basis for `claude`, `agy` and `gemini` (other agents receive only the prompt guardrail, and `codex` relies on its sandbox for writes); quoting or `$HOME` spellings can evade them. These are defence in depth, not a security boundary. `steam agents` shows each agent's isolation posture. See [docs/agents.md](docs/agents.md#isolation).
 
 ## Features
 
 1. **Automatic CLI discovery (`steam agents` / `steam doctor`)**
-   - Inspect installed CLIs, versions and their `PLAN`, `CODE`, `REVIEW`, `EXPLORE` and `JUDGE` capability scores. Use `--probe` to test capabilities concurrently. The built-in `cursor` agent invokes the official standalone `cursor-agent` CLI and also searches `/Applications/Cursor.app/Contents/Resources/app/bin`.
+   - Inspect installed CLIs, versions and their `PLAN`, `DESIGN`, `CODE`, `REVIEW`, `EXPLORE` and `JUDGE` capability scores. Use `--probe` to test capabilities concurrently. The built-in `cursor` agent invokes the official standalone `cursor-agent` CLI and also searches `/Applications/Cursor.app/Contents/Resources/app/bin`.
 2. **Coordinator-Worker teams (`steam team`)**
    - A designated coordinator plans and reviews; workers receive coding tasks through `assignedWorker`. `steam team` shows the coordinator, failover chain, worker health and strength scores.
 3. **Shared project and global rules (`steam rules`)**
-   - Optional `~/.config/steam/rules.md` (or `$XDG_CONFIG_HOME/steam/rules.md`) and `<repo>/.steam/rules.md` are assembled into every worker (`CODE`) and reviewer (`REVIEW`) prompt. Global rules come first; project rules follow. `steam review` ignores a dirty workspace `.steam/rules.md` (including symlink targets) and prefers the trusted `baseRef` copy, or `HEAD^` when reviewing the clean-worktree `HEAD` fallback (never `HEAD` itself). `steam rules` / `/rules` shows the active sources and effective text. Oversized content is truncated with `...[truncated]`.
-4. **Cooldown and failover (`FailoverExecutor` + `CooldownStore`)**
+   - Optional `~/.config/steam/rules.md` (or `$XDG_CONFIG_HOME/steam/rules.md`) and `<repo>/.steam/rules.md` are assembled into design (`DESIGN`), worker (`CODE`) and reviewer (`REVIEW`) prompts. Global rules come first; project rules follow. `steam review` ignores a dirty workspace `.steam/rules.md` (including symlink targets) and prefers the trusted `baseRef` copy, or `HEAD^` when reviewing the clean-worktree `HEAD` fallback (never `HEAD` itself). `steam rules` / `/rules` shows the active sources and effective text. Oversized content is truncated with `...[truncated]`.
+4. **DESIGN phase gate**
+   - Complex tasks can produce a read-only design proposal under `.steam/runs/<runId>/<taskId>.design.md`, reviewed by the Coordinator (`APPROVE` / `REVISE`) before coding. Run and task IDs with uppercase letters, non-ASCII or special characters, or leading dots get a short hash suffix to reduce filename collisions. Per-run design artifacts remain available for inspection under `.steam/runs/`, whose contents are ignored via `.steam/runs/.gitignore`. Use `--require-design` / `--skip-design` to force or bypass; `--max-design-rounds` defaults to 3. Simple tasks skip straight to `CODE` with zero overhead. On a single-agent install (designer and reviewer would be the same CLI), AUTO mode warns and skips the design gate so complex goals do not dead-end; `--require-design` fails closed and points at `--skip-design`.
+5. **Cooldown and failover (`FailoverExecutor` + `CooldownStore`)**
    - Recognize HTTP 429, `RESOURCE_EXHAUSTED`, quota-reset windows such as `Resets in 1h36m25s`, authentication failures including Cursor's `Authentication required` / `cursor_api_key`, and timeouts. Persist cooldown state and select the next healthy CLI.
-5. **Isolated Git worktrees and coordinator review**
+6. **Isolated Git worktrees and coordinator review**
    - Workers commit in temporary worktrees. The coordinator reviews each diff, using a different agent for cross-review when the reviewer would otherwise be the author. `REVISE` returns the work for changes; `APPROVE` allows integration into the current branch.
-6. **Dependency-aware parallelism and CLI races (`steam race`)**
+7. **Dependency-aware parallelism and CLI races (`steam race`)**
    - Run independent tasks concurrently with virtual threads, accounting for dependencies and file conflicts. `steam race` lets multiple CLIs implement the same task in separate worktrees, then uses an independent judge to select the result to integrate.
-7. **Consistent stderr badges (`agent:phase`)**
-   - Start, retry, failure, plan completion, review revise/approve and race contestant lines that name a real agent+phase pair share one `agent:phase` formatter (for example `cursor:code`, `claude:review`). Task ids and workflow labels such as `task:t1`, `git:merge`, `race` and `race:winner` stay distinct.
+8. **Consistent stderr badges (`agent:phase`)**
+   - Start, retry, failure, plan completion, review revise/approve and race contestant lines that name a real agent+phase pair share one `agent:phase` formatter (for example `cursor:code`, `claude:review`, `cursor:design`). Task ids and workflow labels such as `task:t1`, `git:merge`, `race` and `race:winner` stay distinct.
 
 ## Installation
 
@@ -249,6 +251,12 @@ If Cursor CLI reports `Error: Authentication required. Please run 'cursor agent 
 From the integration checkout, use `steam queue add <branch> [--base main] [--priority] [--summary "..."]` after reviewing the local branch. Use `steam queue list [--json]`, `hold <id> [--reason "..."]`, `release <id>`, `priority <id> [--clear]`, and `remove <id>` under `steam queue`. Ready priority items run first; held items keep their place without blocking others.
 
 `steam queue run [--all] [--json]` verifies one ready item at a time and fast-forwards the local base. It refreshes in a temporary worktree without changing the source branch and holds items on head drift, refresh conflicts, changed patches, or failed checks. Review a changed branch again, then remove and re-add it. Optional `.steam/checks.json` contains argv arrays, for example `{"checks":[["mvn","-B","test"]]}`. Checks have a 10-minute timeout each and run local project code; use a trusted checkout, since worktree isolation is not a sandbox.
+
+## Patrol and stalled workers
+
+Run `steam patrol` from the integration checkout to spot old or prunable worktrees, unfinished runs, active cooldowns, and merge queue issues without changing anything. Use `--stale-minutes` to override the 60-minute threshold and `--max-lines` to change the 15-line text cap. `--github` also checks open PRs for conflicts and failing checks. `steam patrol --watch 30 --json` emits one JSON object per snapshot; `--max-iterations` bounds a watch. `--summarize` optionally sends only finding categories and fixed advice to a tool-free Claude Code Haiku session and prints recommendations on stderr. In watch mode, it runs only for a nonempty set of warnings and critical findings that differs from the last summarized set by severity, category, or subject.
+
+Use `steam run --stall-timeout 60 "your task"` to let Steam stop a worker and fail over after 60 seconds without stdout or stderr activity. The silence check is off by default and does not replace the hard `--timeout`.
 
 ## Custom CLIs
 

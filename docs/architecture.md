@@ -8,25 +8,26 @@ Steam's Maven coordinates (`io.speedle:steam-cli`), Java packages (`io.speedle.s
 
 ## Roles
 
-- **Coordinator** runs the `PLAN`, `EXPLORE`, `REVIEW` and `JUDGE` phases. It splits a goal into tasks, names an `assignedWorker` for each and reviews worker diffs. Backup coordinators take over on rate limits, quota exhaustion, timeouts or authentication failures.
-- **Workers** run the `CODE` phase inside isolated Git worktrees.
+- **Coordinator** runs the `PLAN`, `EXPLORE`, `REVIEW` and `JUDGE` phases. It splits a goal into tasks (optionally marking `requiresDesign`), names an `assignedWorker` for each, reviews design proposals, and reviews worker diffs. Backup coordinators take over on rate limits, quota exhaustion, timeouts or authentication failures.
+- **Workers** run the read-only `DESIGN` phase (when gated) and the `CODE` phase inside isolated Git worktrees.
 - **Intake** is an optional first step for natural-language turns in the REPL only. See [Conversational intake](#conversational-intake).
 
 Team configuration precedence: CLI flags, then `<repo>/.steam/team.json`, then `$XDG_CONFIG_HOME/steam/team.json` (default `~/.config/steam/team.json`), then `auto`. Options such as `model` and `effort` are kept per agent and per role (`coordinatorOptions`, `workerOptions`).
 
-Shared engineering rules are optional Markdown files loaded by `PromptRulesLoader`: `$XDG_CONFIG_HOME/steam/rules.md` (default `~/.config/steam/rules.md`) then `<repo>/.steam/rules.md`. Config-home resolution prefers the optional JVM property `steam.config.home` (tests / advanced override), then `XDG_CONFIG_HOME`, then `~/.config`. Global rules are assembled first and project rules follow. `OrchestratorEngine` snapshots rules once per `run` / `reviewCurrentChanges` / `race` and injects them into `CODE` and `REVIEW` prompts under `SHARED PROJECT & GLOBAL RULES:` with explicit advisory framing before Steam's JSON/role contract. For `steam review`, if `.steam/rules.md` (or its symlink target) is dirty in the reviewed diff, the workspace file is ignored and project rules are taken from the trusted `baseRef` blob, or from `HEAD^` when the clean-worktree path falls back to reviewing `HEAD` itself (never from the reviewed `HEAD` blob; omitted when absent) so the revision under review cannot steer its own verdict. Rules are passed as an explicit per-call snapshot through CODE/REVIEW prompt builders rather than mutable engine fields. A total character bound (default 16,000) truncates with an explicit `...[truncated]` marker; fence markers inside rule bodies are neutralized. Rule files are read literally — environment variables are not expanded; malformed UTF-8 is replaced rather than skipped. Global rules may follow symlinks; project rules always resolve `toRealPath()` and must stay inside the workspace real path (symlinked `.steam` parents that escape are ignored). `steam rules` and the REPL `/rules` command show the active sources and sanitize paths plus control sequences for terminal display.
+Shared engineering rules are optional Markdown files loaded by `PromptRulesLoader`: `$XDG_CONFIG_HOME/steam/rules.md` (default `~/.config/steam/rules.md`) then `<repo>/.steam/rules.md`. Config-home resolution prefers the optional JVM property `steam.config.home` (tests / advanced override), then `XDG_CONFIG_HOME`, then `~/.config`. Global rules are assembled first and project rules follow. `OrchestratorEngine` snapshots rules once per `run` / `reviewCurrentChanges` / `race` and injects them into `DESIGN`, `CODE` and `REVIEW` prompts under `SHARED PROJECT & GLOBAL RULES:` with explicit advisory framing before Steam's JSON/role contract. For `steam review`, if `.steam/rules.md` (or its symlink target) is dirty in the reviewed diff, the workspace file is ignored and project rules are taken from the trusted `baseRef` blob, or from `HEAD^` when the clean-worktree path falls back to reviewing `HEAD` itself (never from the reviewed `HEAD` blob; omitted when absent) so the revision under review cannot steer its own verdict. Rules are passed as an explicit per-call snapshot through CODE/REVIEW prompt builders rather than mutable engine fields. A total character bound (default 16,000) truncates with an explicit `...[truncated]` marker; fence markers inside rule bodies are neutralized. Rule files are read literally — environment variables are not expanded; malformed UTF-8 is replaced rather than skipped. Global rules may follow symlinks; project rules always resolve `toRealPath()` and must stay inside the workspace real path (symlinked `.steam` parents that escape are ignored). `steam rules` and the REPL `/rules` command show the active sources and sanitize paths plus control sequences for terminal display.
 
 ## Packages
 
 | Package | Contents |
 | --- | --- |
-| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
+| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `patrol`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
 | `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
 | `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
 | `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
 | `merge` | `MergeQueueStore`, `MergeTrainExecutor`, and `MergeChecksConfig`: persistent queue state, serial integration, and queue-head check configuration. |
+| `patrol` | A read-only inspector for worktrees, run artifacts, cooldowns, queue state, and optional GitHub PR health. |
 | `history` | `RunHistoryStore` appends run records to `<repo>/.steam/history.jsonl`. |
 | `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`. |
 
@@ -53,17 +54,24 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 
 ## Plan execution
 
-1. `OrchestratorEngine.plan` asks the Coordinator for a JSON `TaskPlan` (`mode`, `summary`, `tasks` with `id`, `dependsOn`, `targetFiles`, `assignedWorker`). The prompt includes a compact file listing of up to 150 entries.
+1. `OrchestratorEngine.plan` asks the Coordinator for a JSON `TaskPlan` (`mode`, `summary`, `tasks` with `id`, `dependsOn`, `targetFiles`, `assignedWorker`, `requiresDesign`). The prompt includes a compact file listing of up to 150 entries and instructs the Coordinator to set `requiresDesign: true` for complex/cross-module/schema/security work and `false` for simple tasks.
 2. Tasks run in dependency waves. Within a wave, only tasks with disjoint declared `targetFiles` run together, up to `--max-parallel` (default 3), on virtual threads.
-3. Each task gets a worktree under `<git-common-dir>/steam-worktrees/` on branch `steam/<run>/<task>`. A Worker codes there, its changes are committed, and a reviewer examines the diff against the task's acceptance criteria. Worker (`CODE`) and reviewer (`REVIEW`) prompts include any configured shared rules from `PromptRulesLoader`.
-4. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, the branch stays for manual inspection.
-5. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
+3. Each task gets a worktree under `<git-common-dir>/steam-worktrees/` on branch `steam/<run>/<task>`. When design is required (`requiresDesign` in AUTO mode, or `--require-design`), the assigned Worker first produces a read-only design proposal (`TaskPhase.DESIGN`, no file edits). Steam tries to save it to `<workspace>/.steam/runs/<runId>/<taskId>.design.md` for later inspection. Run and task IDs with uppercase letters, non-ASCII or special characters, or leading dots get a short hash suffix to reduce filename collisions. Steam creates `.steam/runs/.gitignore` with `*` when missing so Git ignores the per-run artifacts. If the artifact cannot be written, Steam warns and continues with the in-memory proposal. The Coordinator reviews the proposal (`APPROVE` / `REVISE`, default `--max-design-rounds` 3). Only after approval does `CODE` run, with the approved design injected into the implementation prompt. `--skip-design` bypasses the gate. Unapproved designs halt the task without coding. If no healthy REVIEW candidate differs from the predicted designer (typical single-CLI install), AUTO mode warns and skips the design gate so the task can still reach `CODE`; `--require-design` fails closed and mentions `--skip-design`. The `--json` task records report the gate outcome as `designGateStatus`.
+4. After coding, changes are committed and a reviewer examines the diff against acceptance criteria. Worker (`DESIGN` / `CODE`) and reviewer (`REVIEW`) prompts include any configured shared rules from `PromptRulesLoader`.
+5. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, the branch stays for manual inspection.
+6. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
 
 ## Serial merge queue
 
 `io.speedle.steam.merge` is a local, opt-in integration path for already-reviewed branches. `.steam/merge-queue.json` preserves arrival order; a separate file lock serializes queue operations across processes in the same checkout. A run holds that lock from selection until the item is removed or held, so checks execute only at the queue head.
 
 The train pins the reviewed source and target SHAs and merges the target into a temporary worktree. It requires the same stable patch ID before and after a refresh and then runs the integration checkout's `.steam/checks.json` as direct argv commands with bounded diagnostics and timeouts. The result records refresh equivalence and the exact verified SHA. Integration fast-forwards the checked-out target (or compare-and-swaps its ref when not checked out); a target that moves during checks is held rather than merged without verification. The reviewed source branch is not updated.
+
+## Patrol and worker timeouts
+
+`CliRunner` can enforce a worker silence limit independently of the hard step timeout. Reads on either pipe refresh a monotonic activity timestamp, including partial lines. On a stall it terminates the process tree and reports `TIMEOUT`, allowing worker failover. The default remains hard-timeout-only.
+
+Patrol uses read-only Git commands and an atomic merge queue snapshot that does not acquire or create the queue lock. Age is advisory: a stale directory may still be in use. Only `--github` queries `gh`, with a bounded timeout. Only `--summarize` invokes an agent, in `EXPLORE` with tools disabled, using fixed finding labels and suggestions rather than artifact bodies, paths, or free-form metadata.
 
 ## Safety notes
 

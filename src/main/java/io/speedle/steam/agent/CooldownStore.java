@@ -7,6 +7,7 @@ import io.speedle.steam.model.CooldownEntry;
 import io.speedle.steam.model.FailureKind;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -19,6 +20,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Persistent circuit-breaker registry tracking temporary CLI cooldowns across invocations.
@@ -29,13 +32,21 @@ public final class CooldownStore {
     private static final ConcurrentHashMap<Path, Object> JVM_LOCKS = new ConcurrentHashMap<>();
 
     private final Path storePath;
+    private final Consumer<String> warnings;
+    private final AtomicBoolean lockWarningReported = new AtomicBoolean();
 
     public CooldownStore() {
         this(defaultStorePath());
     }
 
     public CooldownStore(Path storePath) {
+        this(storePath, System.err::println);
+    }
+
+    /** {@code warnings} receives degraded-locking and persistence failure reports. */
+    CooldownStore(Path storePath, Consumer<String> warnings) {
         this.storePath = storePath;
+        this.warnings = warnings == null ? message -> { } : warnings;
     }
 
     public Path storePath() {
@@ -124,20 +135,83 @@ public final class CooldownStore {
         locked(() -> persist(Map.of()));
     }
 
-    /** Serializes read-modify-write cycles across threads and processes via a sibling lock file. */
-    private void locked(Runnable action) {
+    /**
+     * Serializes read-modify-write cycles across threads and processes via a sibling lock file.
+     *
+     * <p>The action always runs exactly once. If the advisory file lock is unavailable (unsupported
+     * file system, unwritable or non-file lock path, overlapping lock), the update still runs under
+     * the in-JVM monitor and the degraded cross-process protection is reported. A pending interrupt
+     * is cleared before the lock is acquired and restored only after the action and lock cleanup,
+     * so a cancellation that arrives during failover cannot make an interruptible channel silently
+     * drop a cooldown. An interrupt during acquisition is likewise kept for the caller.
+     */
+    void locked(Runnable action) {
         Path lockFile = storePath.toAbsolutePath().resolveSibling(storePath.getFileName() + ".lock");
+        Path monitorKey = lockFile.normalize();
         try {
             Files.createDirectories(lockFile.getParent());
-            Path canonicalLock = lockFile.getParent().toRealPath().resolve(lockFile.getFileName());
-            synchronized (JVM_LOCKS.computeIfAbsent(canonicalLock, ignored -> new Object())) {
-                try (var channel = FileChannel.open(canonicalLock, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                     var lock = channel.lock()) {
+            monitorKey = lockFile.getParent().toRealPath().resolve(lockFile.getFileName());
+        } catch (IOException | RuntimeException e) {
+            reportLockUnavailable(lockFile, e);
+        }
+        // Clear a pending interrupt for the whole lock/action/cleanup sequence and restore it only
+        // at the end, so interruptible channels cannot abort the lock or the cooldown persistence.
+        boolean interrupted = Thread.interrupted();
+        try {
+            synchronized (JVM_LOCKS.computeIfAbsent(monitorKey, ignored -> new Object())) {
+                FileChannel channel = null;
+                FileLock lock = null;
+                try {
+                    channel = FileChannel.open(monitorKey, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                    lock = channel.lock();
+                } catch (IOException | OverlappingFileLockException | UnsupportedOperationException e) {
+                    // An interrupt arriving during acquisition (ClosedByInterruptException or
+                    // FileLockInterruptionException) is remembered for the caller and cleared so the
+                    // single, degraded update below can still persist.
+                    interrupted |= Thread.interrupted();
+                    reportLockUnavailable(monitorKey, e);
+                    closeQuietly(channel);
+                    channel = null;
+                }
+                try {
                     action.run();
+                } finally {
+                    if (lock != null) {
+                        try {
+                            lock.release();
+                        } catch (IOException ignored) {
+                            // Closing the channel below releases the lock as well.
+                        }
+                    }
+                    closeQuietly(channel);
                 }
             }
-        } catch (IOException | OverlappingFileLockException ignored) {
-            // Best-effort cache: skip an update rather than write without the lock.
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void reportLockUnavailable(Path lockFile, Exception cause) {
+        if (lockWarningReported.compareAndSet(false, true)) {
+            warnings.accept("steam: cooldown lock " + lockFile + " is unavailable ("
+                    + describe(cause) + "); updating " + storePath + " without cross-process locking");
+        }
+    }
+
+    private static String describe(Exception e) {
+        return e.getMessage() == null ? e.getClass().getSimpleName()
+                : e.getClass().getSimpleName() + ": " + e.getMessage();
+    }
+
+    private static void closeQuietly(FileChannel channel) {
+        if (channel != null) {
+            try {
+                channel.close();
+            } catch (IOException ignored) {
+                // Nothing more to do.
+            }
         }
     }
 
@@ -175,8 +249,8 @@ public final class CooldownStore {
             } catch (AtomicMoveNotSupportedException ex) {
                 Files.move(tmp, storePath, StandardCopyOption.REPLACE_EXISTING);
             }
-        } catch (IOException ignored) {
-            // Best-effort persistence; never crash a user task over cache I/O
+        } catch (IOException e) {
+            warnings.accept("steam: failed to persist cooldowns to " + storePath + " (" + describe(e) + ")");
             try {
                 Files.deleteIfExists(tmp);
             } catch (IOException ignoredToo) {

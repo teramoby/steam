@@ -108,7 +108,16 @@ public final class FailoverExecutor {
             Duration timeout,
             Map<String, ModelOptions> modelOptionsByAgent
     ) {
-        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, modelOptionsByAgent, Map.of());
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, null, modelOptionsByAgent,
+                Map.of());
+    }
+
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, boolean allowWrite,
+            Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent
+    ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, stallTimeout,
+                modelOptionsByAgent, Map.of());
     }
 
     /**
@@ -122,6 +131,15 @@ public final class FailoverExecutor {
             boolean allowWrite,
             Duration timeout,
             Map<String, ModelOptions> modelOptionsByAgent,
+            Map<String, Integer> workerLimits
+    ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, null, modelOptionsByAgent,
+                workerLimits);
+    }
+
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, boolean allowWrite,
+            Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent,
             Map<String, Integer> workerLimits
     ) {
         Map<String, Integer> limits = workerLimits == null ? Map.of() : workerLimits;
@@ -182,16 +200,11 @@ public final class FailoverExecutor {
                 String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
                 res = runWithRetries(spec, criteria, prompt, workingDir, allowWrite,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
-                        timeout, badge, attempt, trail, limits);
+                        timeout, stallTimeout, badge, attempt, trail, limits);
                 if (res.failureKind() == FailureKind.CANCELLED) {
                     trail.add(spec.id() + ":cancelled");
                     ui.warn(badge, "执行已取消（线程被中断）");
                     return res.withFailoverTrail(trail);
-                }
-                if (Thread.currentThread().isInterrupted()) {
-                    trail.add(spec.id() + ":cancelled");
-                    ui.warn(badge, "执行已取消（线程被中断）");
-                    return cancelledResult(spec, criteria.phase(), "execution interrupted", trail);
                 }
                 if (res.isSuccess()) {
                     break;
@@ -199,6 +212,7 @@ public final class FailoverExecutor {
                 FailureKind fk = res.failureKind();
                 boolean limited = fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED;
                 if (!(chained && limited)) {
+                    // A late interrupt is honoured below, after any CLI-level cooldown is recorded.
                     break;
                 }
                 CooldownEntry cd = cooldownStore.recordModel(
@@ -206,6 +220,10 @@ public final class FailoverExecutor {
                 long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
                 trail.add(spec.id() + "/" + (model == null ? "default" : model) + ":" + fk.name().toLowerCase());
                 modelsExhausted = true;
+                if (Thread.currentThread().isInterrupted()) {
+                    // The model cooldown is recorded; stop before trying the next model.
+                    break;
+                }
                 if (m + 1 < chain.size()) {
                     ui.warn(badge, "模型 " + (model == null ? "(default)" : model) + " 触发 " + fk
                             + "（模型级冷却约 " + mins + "m）→ 同一 CLI 切换到下一个模型");
@@ -254,11 +272,35 @@ public final class FailoverExecutor {
                 recordWorker(trackWorker, spec.id(), false);
             }
 
+            if (fk == FailureKind.CANCELLED) {
+                // Cancellation is never cooldown-eligible; do not try another candidate.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
+            }
+
             boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
             boolean modelScopedCooldown = chained && modelsExhausted
                     && (fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED);
+            CooldownEntry cd = null;
+            if (!modelScopedCooldown && fk.isCooldownEligible()) {
+                // Record a genuine provider outage before honouring a late interrupt, so the
+                // circuit breaker still trips even when cancellation arrives during teardown.
+                cd = cooldownStore.record(
+                        spec.id(),
+                        fk,
+                        res.suggestedCooldownSec(),
+                        fk.name()
+                );
+            }
+
+            if (Thread.currentThread().isInterrupted()) {
+                // Stop the chain after any cooldown above, before announcing or starting a handover.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
+            }
+
             if (modelScopedCooldown) {
                 String summary = "触发 " + fk + "，该 CLI 的全部备选模型均已耗尽";
                 if (hasNext) {
@@ -266,13 +308,7 @@ public final class FailoverExecutor {
                 } else {
                     ui.error(badge, summary + "，已无更多备用 CLI");
                 }
-            } else if (fk.isCooldownEligible()) {
-                CooldownEntry cd = cooldownStore.record(
-                        spec.id(),
-                        fk,
-                        res.suggestedCooldownSec(),
-                        fk.name()
-                );
+            } else if (cd != null) {
                 long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
                 String summary = "触发 " + fk;
                 if (hasNext) {
@@ -302,6 +338,7 @@ public final class FailoverExecutor {
             boolean allowWrite,
             ModelOptions options,
             Duration timeout,
+            Duration stallTimeout,
             String badge,
             String attemptLabel,
             List<String> trail,
@@ -333,6 +370,7 @@ public final class FailoverExecutor {
                         allowWrite,
                         options,
                         timeout,
+                        stallTimeout,
                         ui.liveLineListener(spec.id(), progress)
                 );
             } finally {
@@ -343,13 +381,12 @@ public final class FailoverExecutor {
             if (res.failureKind() == FailureKind.CANCELLED) {
                 return res;
             }
-            if (Thread.currentThread().isInterrupted()) {
-                return cancelledResult(spec, criteria.phase(), "execution interrupted", List.of());
-            }
             if (res.isSuccess()) {
                 return res;
             }
-            if (retries >= maxTransientRetries || !isTransient(res)) {
+            // A late interrupt keeps the real failure so the caller can still record its cooldown,
+            // but never triggers another attempt.
+            if (Thread.currentThread().isInterrupted() || retries >= maxTransientRetries || !isTransient(res)) {
                 return res;
             }
             retries++;
@@ -418,6 +455,11 @@ public final class FailoverExecutor {
         }
     }
 
+    /**
+     * A retry is only justified by a strong signal: a real subprocess timeout/stall (which the
+     * classifier reports as {@link FailureKind#TIMEOUT}) or a transport error on stderr. Stdout is
+     * model-authored content and can quote error text, so it never triggers a retry.
+     */
     static boolean isTransient(ExecutionResult res) {
         FailureKind kind = res.failureKind();
         if (kind == FailureKind.TIMEOUT) {
@@ -426,8 +468,8 @@ public final class FailoverExecutor {
         if (kind != FailureKind.EXECUTION_ERROR) {
             return false;
         }
-        String text = (res.stderr() == null ? "" : res.stderr()) + "\n" + (res.stdout() == null ? "" : res.stdout());
-        return TRANSIENT_PATTERN.matcher(text).find();
+        String stderr = res.stderr() == null ? "" : res.stderr();
+        return TRANSIENT_PATTERN.matcher(stderr).find();
     }
 
     /**

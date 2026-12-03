@@ -39,13 +39,28 @@ public final class StrengthRouter {
             String preferredAgentId,
             String excludeAuthorAgentId,
             String excludeAuthorVendor,
-            List<String> preferenceChain
+            List<String> preferenceChain,
+            Set<String> explicitSelections
     ) {
         public RoutingCriteria {
             if (allowedAgentIds == null) {
                 allowedAgentIds = Set.of();
             }
             preferenceChain = preferenceChain == null ? List.of() : List.copyOf(preferenceChain);
+            explicitSelections = explicitSelections == null ? Set.of() : Set.copyOf(explicitSelections);
+        }
+
+        public RoutingCriteria(
+                TaskPhase phase,
+                String taskHint,
+                Set<String> allowedAgentIds,
+                String preferredAgentId,
+                String excludeAuthorAgentId,
+                String excludeAuthorVendor,
+                List<String> preferenceChain
+        ) {
+            this(phase, taskHint, allowedAgentIds, preferredAgentId, excludeAuthorAgentId,
+                    excludeAuthorVendor, preferenceChain, Set.of());
         }
 
         public RoutingCriteria(
@@ -83,6 +98,9 @@ public final class StrengthRouter {
                 continue;
             }
             AgentSpec spec = health.spec();
+            if (registry.requiresExplicitSelection(spec.id()) && !criteria.explicitSelections().contains(spec.id())) {
+                continue;
+            }
             if (!allowed.isEmpty() && !allowed.contains(spec.id())) {
                 continue;
             }

@@ -15,7 +15,8 @@ public record TaskNode(
         List<String> dependsOn,
         List<String> targetFiles,
         String preferredSpecialty,
-        String assignedWorker
+        String assignedWorker,
+        boolean requiresDesign
 ) {
     public TaskNode {
         dependsOn = dependsOn == null ? List.of() : List.copyOf(dependsOn);
@@ -27,7 +28,8 @@ public record TaskNode(
 
     /**
      * Backward-compatible constructor used by existing callers and tests.
-     * {@code assignedWorker} defaults to {@code null} (router chooses the coder).
+     * {@code assignedWorker} defaults to {@code null} (router chooses the coder) and
+     * {@code requiresDesign} defaults to {@code false}.
      */
     public TaskNode(
             String id,
@@ -38,6 +40,23 @@ public record TaskNode(
             List<String> targetFiles,
             String preferredSpecialty
     ) {
-        this(id, title, description, acceptance, dependsOn, targetFiles, preferredSpecialty, null);
+        this(id, title, description, acceptance, dependsOn, targetFiles, preferredSpecialty, null, false);
+    }
+
+    /**
+     * Backward-compatible constructor with explicit {@code assignedWorker}.
+     * {@code requiresDesign} defaults to {@code false}.
+     */
+    public TaskNode(
+            String id,
+            String title,
+            String description,
+            String acceptance,
+            List<String> dependsOn,
+            List<String> targetFiles,
+            String preferredSpecialty,
+            String assignedWorker
+    ) {
+        this(id, title, description, acceptance, dependsOn, targetFiles, preferredSpecialty, assignedWorker, false);
     }
 }

@@ -13,9 +13,12 @@ import java.util.regex.Pattern;
 /**
  * Structured worker exit report parsed from a {@code .last.md} file or final stdout.
  *
- * <p>Workers should emit a first-line status header ({@code READY:}, {@code QUESTION:},
- * {@code BLOCKED:}, or {@code FAILED:}). Legacy workers without a header remain compatible:
- * exit 0 maps to {@link Status#READY}, non-zero maps to {@link Status#FAILED}.
+ * <p>The explicit report file is authoritative: its first or last non-blank line may carry
+ * {@code READY:}, {@code QUESTION:}, {@code BLOCKED:}, or {@code FAILED:}. Stdout is only a
+ * fallback for legacy workers: a bare status header is trusted solely as the first non-blank
+ * line, while status headers later in stdout are honoured only with the explicit
+ * {@code STEAM_STATUS: <STATUS>: ...} protocol marker. Legacy exit-0 stdout without a trusted
+ * header maps to {@link Status#READY}, non-zero maps to {@link Status#FAILED}.
  */
 public record WorkerReport(
         Status status,
@@ -36,6 +39,12 @@ public record WorkerReport(
 
     private static final Pattern STATUS_PREFIX = Pattern.compile(
             "^(READY|QUESTION|BLOCKED|FAILED)\\s*:\\s*(.*)$",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
+
+    /** Explicit stdout marker for status headers that are not the first non-blank line. */
+    private static final Pattern PROTOCOL_STATUS_PREFIX = Pattern.compile(
+            "^STEAM_STATUS\\s*:\\s*(READY|QUESTION|BLOCKED|FAILED)\\s*:\\s*(.*)$",
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
 
@@ -71,15 +80,41 @@ public record WorkerReport(
     public static WorkerReport parse(Path reportFile, String stdout, int exitCode) {
         String fileText = readBounded(reportFile);
         if (fileText != null && !fileText.isBlank()) {
-            return parse(fileText, exitCode);
+            return parseReportFile(fileText, exitCode);
         }
-        return parse(stdout == null ? "" : stdout, exitCode);
+        return parseStdoutFallback(stdout == null ? "" : stdout, exitCode);
     }
 
+    /**
+     * Parses the explicit worker report file, where trusted status headers may be the first or
+     * final non-blank line. This is the authoritative channel, so a trailing
+     * {@code FAILED:} / {@code QUESTION:} line in a hand-written report is deterministic.
+     */
+    public static WorkerReport parseReportFile(String content, int exitCode) {
+        String trimmed = content == null ? "" : content.trim();
+        return parseWith(trimmed, exitCode, findStatusLine(trimmed));
+    }
+
+    /**
+     * Parses stdout from a worker that did not write a report file. Bare status headers are only
+     * trusted as the first non-blank line; later lines must use the explicit
+     * {@code STEAM_STATUS: <STATUS>: ...} marker. This avoids misclassifying legacy output that
+     * merely happens to end with lines such as {@code FAILED: 2 tests (fixed in a1b2c3d)}.
+     */
+    public static WorkerReport parseStdoutFallback(String stdout, int exitCode) {
+        String trimmed = stdout == null ? "" : stdout.trim();
+        return parseWith(trimmed, exitCode, findStdoutStatusLine(trimmed));
+    }
+
+    /**
+     * Backward-compatible alias for {@link #parseReportFile(String, int)}: direct text is treated
+     * as report content rather than raw CLI stdout.
+     */
     public static WorkerReport parse(String text, int exitCode) {
-        String raw = text == null ? "" : text;
-        String trimmed = raw.trim();
-        StatusLine matched = findStatusLine(trimmed);
+        return parseReportFile(text, exitCode);
+    }
+
+    private static WorkerReport parseWith(String trimmed, int exitCode, StatusLine matched) {
         if (matched != null) {
             Status status = matched.status;
             // Non-zero exit must never pass as READY even if the worker printed READY:
@@ -145,8 +180,9 @@ public record WorkerReport(
     }
 
     /**
-     * Inspects only the first non-blank line, and if that is not a status header, the final
-     * non-blank line. Interior log lines containing {@code READY:}/{@code FAILED:} etc. are ignored.
+     * Report-file rules: inspect only the first non-blank line, and if that is not a status
+     * header, the final non-blank line. Interior log lines containing {@code READY:} /
+     * {@code FAILED:} etc. are ignored.
      */
     private static StatusLine findStatusLine(String trimmed) {
         if (trimmed.isEmpty()) {
@@ -164,16 +200,54 @@ public record WorkerReport(
         return parseStatusLine(last);
     }
 
+    /**
+     * Stdout fallback rules: a bare header is only trusted as the first non-blank line; a final
+     * non-blank line must carry the explicit {@code STEAM_STATUS:} protocol marker. This keeps
+     * legacy exit-0 output ending in status-like prose classified as {@code READY}.
+     */
+    private static StatusLine findStdoutStatusLine(String trimmed) {
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        String first = firstNonBlankLine(trimmed);
+        StatusLine fromFirst = parseStatusLine(first);
+        if (fromFirst != null) {
+            return fromFirst;
+        }
+        String last = lastNonBlankLine(trimmed);
+        if (last.isEmpty() || last.equals(first)) {
+            return null;
+        }
+        return parseProtocolStatusLine(last);
+    }
+
     private static StatusLine parseStatusLine(String line) {
+        return parseStatusLine(line, false);
+    }
+
+    private static StatusLine parseProtocolStatusLine(String line) {
+        return parseStatusLine(line, true);
+    }
+
+    private static StatusLine parseStatusLine(String line, boolean requireProtocolMarker) {
         if (line == null || line.isBlank()) {
             return null;
         }
-        Matcher m = STATUS_PREFIX.matcher(line.strip());
-        if (!m.matches()) {
+        String stripped = line.strip();
+        Matcher protocol = PROTOCOL_STATUS_PREFIX.matcher(stripped);
+        if (protocol.matches()) {
+            Status status = Status.valueOf(protocol.group(1).toUpperCase(Locale.ROOT));
+            return new StatusLine(status, protocol.group(2));
+        }
+        if (requireProtocolMarker) {
             return null;
         }
-        Status status = Status.valueOf(m.group(1).toUpperCase(Locale.ROOT));
-        return new StatusLine(status, m.group(2));
+        Matcher bare = STATUS_PREFIX.matcher(stripped);
+        if (!bare.matches()) {
+            return null;
+        }
+        Status status = Status.valueOf(bare.group(1).toUpperCase(Locale.ROOT));
+        return new StatusLine(status, bare.group(2));
     }
 
     private static String firstNonBlankLine(String text) {

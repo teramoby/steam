@@ -28,6 +28,12 @@ public final class WorktreeManager {
      */
     private final Object gitMutationLock = new Object();
 
+    /** Untracked-file context is bounded so a raw `git status --untracked-files=all` cannot flood prompts. */
+    private static final int MAX_UNTRACKED_CONTEXT_FILES = 20;
+    private static final int MAX_UNTRACKED_FILE_BYTES = 8 * 1024;
+    private static final int MAX_UNTRACKED_CONTEXT_CHARS = 24_000;
+    private static final int MAX_STATUS_BYTES = 256 * 1024;
+
     public record GitContext(
             Path repoRoot,
             Path gitCommonDir,
@@ -261,10 +267,20 @@ public final class WorktreeManager {
                     throw new IllegalStateException("git add failed: " + add.stderr.trim());
                 }
                 // Fail closed: never leave Steam run-state staged if reset cannot confirm exclusion.
-                CmdOut reset = runGit(worktree, List.of("reset", "-q", "--", ".steam/runs", ".steam/worktrees"));
-                if (reset.exitCode != 0) {
-                    throw new IllegalStateException(
-                            "git reset of Steam run-state failed: " + reset.stderr.trim());
+                // Skip the reset when nothing is staged under these paths (fresh worktrees cannot
+                // have created them), so behavior does not depend on unmatched-pathspec handling.
+                CmdOut excluded = runGit(worktree, List.of(
+                        "ls-files", "--cached", "--", ".steam/runs", ".steam/worktrees"));
+                if (excluded.exitCode != 0) {
+                    throw new IllegalStateException("git ls-files failed: " + excluded.stderr.trim());
+                }
+                if (!excluded.stdout.isBlank()) {
+                    CmdOut reset = runGit(worktree,
+                            List.of("reset", "-q", "--", ".steam/runs", ".steam/worktrees"));
+                    if (reset.exitCode != 0) {
+                        throw new IllegalStateException(
+                                "git reset of Steam run-state failed: " + reset.stderr.trim());
+                    }
                 }
                 CmdOut staged = runGit(worktree, List.of("diff", "--cached", "--name-only"));
                 if (staged.exitCode != 0) {
@@ -300,20 +316,145 @@ public final class WorktreeManager {
     }
 
     /**
-     * Working-tree (+ index) diff against {@code baseSha}, including uncommitted tracked edits.
-     * Used for Coordinator clarification/recovery context before a READY commit.
+     * Working-tree (+ index) diff against {@code baseSha}, including uncommitted tracked edits and
+     * untracked files. Used for Coordinator clarification/recovery context before a READY commit:
+     * a worker that stops with {@code QUESTION:}/{@code BLOCKED:} may have created new files that
+     * plain {@code git diff} cannot show.
      */
     public String diffWorkingTreeAgainstBase(Path worktree, String baseSha, int maxChars) {
         if (worktree == null || baseSha == null || baseSha.isBlank()) {
             return "";
         }
+        int untrackedBudget = Math.min(Math.max(0, maxChars) / 2, MAX_UNTRACKED_CONTEXT_CHARS);
+        String untracked = untrackedContext(worktree, untrackedBudget);
         CmdOut stat = runGit(worktree, List.of("diff", "--stat", baseSha));
         CmdOut patch = runGit(worktree, List.of("diff", baseSha));
-        String combined = (stat.stdout.trim() + "\n\n" + patch.stdout.trim()).trim();
+        String tracked = (stat.stdout.trim() + "\n\n" + patch.stdout.trim()).trim();
+        int reserve = untracked.isEmpty() ? 0 : untracked.length() + 2;
+        int diffBudget = Math.max(0, maxChars - reserve);
+        if (tracked.length() > diffBudget) {
+            tracked = truncateWithNotice(tracked, diffBudget, "...[diff truncated]");
+        }
+        String combined = untracked.isEmpty() || tracked.isEmpty()
+                ? tracked + untracked
+                : tracked + "\n\n" + untracked;
         if (combined.length() > maxChars) {
-            return combined.substring(0, maxChars) + "\n...[diff truncated at " + maxChars + " chars]";
+            return combined.substring(0, Math.max(0, maxChars))
+                    + "\n...[diff truncated at " + maxChars + " chars]";
         }
         return combined;
+    }
+
+    private static String truncateWithNotice(String text, int budget, String notice) {
+        if (budget <= 0) {
+            return "";
+        }
+        if (budget <= notice.length()) {
+            return notice.substring(0, budget);
+        }
+        int cut = Math.min(text.length(), budget - notice.length());
+        return text.substring(0, cut) + notice;
+    }
+
+    /**
+     * Lists untracked files (excluding Steam run-state) plus bounded text snippets. Uses
+     * {@code -z} so Git never quotes or mangles paths with spaces or non-ASCII characters.
+     */
+    private String untrackedContext(Path worktree, int maxChars) {
+        if (maxChars <= 0) {
+            return "";
+        }
+        CmdOut status = runGitBounded(worktree,
+                List.of("status", "--porcelain", "-z", "--untracked-files=all"), MAX_STATUS_BYTES);
+        if (status.exitCode != 0 || status.stdout.isBlank()) {
+            return "";
+        }
+        List<String> paths = new ArrayList<>();
+        for (String entry : status.stdout.split("\0")) {
+            if (!entry.startsWith("?? ")) {
+                continue;
+            }
+            String relative = entry.substring(3);
+            if (!relative.isBlank() && !isSteamStatePath(relative)) {
+                paths.add(relative);
+            }
+        }
+        if (paths.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("UNTRACKED FILES (not part of `git diff`):");
+        int listed = 0;
+        for (String relative : paths) {
+            if (listed >= MAX_UNTRACKED_CONTEXT_FILES || sb.length() >= maxChars) {
+                int remaining = paths.size() - listed;
+                if (remaining > 0) {
+                    sb.append("\n...[").append(remaining).append(" more untracked files omitted]");
+                }
+                break;
+            }
+            sb.append("\n?? ").append(relative);
+            listed++;
+        }
+        int included = 0;
+        for (String relative : paths) {
+            if (included >= MAX_UNTRACKED_CONTEXT_FILES || sb.length() >= maxChars) {
+                break;
+            }
+            String snippet = untrackedSnippet(worktree, relative);
+            if (snippet.isEmpty()) {
+                continue;
+            }
+            if (sb.length() + snippet.length() > maxChars) {
+                sb.append(snippet, 0, Math.max(0, maxChars - sb.length()));
+                break;
+            }
+            sb.append(snippet);
+            included++;
+        }
+        return sb.length() > maxChars ? sb.substring(0, maxChars) : sb.toString();
+    }
+
+    private static String untrackedSnippet(Path worktree, String relative) {
+        Path root = worktree.toAbsolutePath().normalize();
+        Path file = root.resolve(relative).normalize();
+        if (!file.startsWith(root) || Files.isSymbolicLink(file) || !Files.isRegularFile(file)) {
+            return "";
+        }
+        byte[] bytes;
+        try (InputStream in = Files.newInputStream(file)) {
+            bytes = in.readNBytes(MAX_UNTRACKED_FILE_BYTES);
+        } catch (IOException e) {
+            return "";
+        }
+        if (bytes.length == 0) {
+            return "\n--- untracked: " + relative + " (empty)";
+        }
+        int sample = Math.min(bytes.length, 4_096);
+        for (int i = 0; i < sample; i++) {
+            if (bytes[i] == 0) {
+                return "\n--- untracked: " + relative + " (binary content omitted)";
+            }
+        }
+        String content = new String(bytes, StandardCharsets.UTF_8);
+        StringBuilder block = new StringBuilder()
+                .append("\n--- untracked: ").append(relative).append("\n").append(content);
+        if (!content.endsWith("\n")) {
+            block.append("\n");
+        }
+        if (bytes.length == MAX_UNTRACKED_FILE_BYTES) {
+            block.append("...[untracked snippet truncated at ")
+                    .append(MAX_UNTRACKED_FILE_BYTES)
+                    .append(" bytes]\n");
+        }
+        return block.toString();
+    }
+
+    private static boolean isSteamStatePath(String relative) {
+        String normalized = relative.replace('\\', '/');
+        return normalized.equals(".steam/runs")
+                || normalized.startsWith(".steam/runs/")
+                || normalized.equals(".steam/worktrees")
+                || normalized.startsWith(".steam/worktrees/");
     }
 
     /**

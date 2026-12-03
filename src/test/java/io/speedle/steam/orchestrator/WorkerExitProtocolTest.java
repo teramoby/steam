@@ -705,6 +705,75 @@ class WorkerExitProtocolTest {
         assertThat(t1.failoverTrail().toString()).doesNotContain("MISSING_TRUNCATION");
     }
 
+    @Test
+    void coordinatorUnavailableDuringQuestionHaltsTaskAndPreservesSibling() throws Exception {
+        runCoordinatorUnavailableScenario("cu-question", "QUESTION: coordinator routing is unavailable");
+    }
+
+    @Test
+    void coordinatorUnavailableDuringBlockedHaltsTaskAndPreservesSibling() throws Exception {
+        runCoordinatorUnavailableScenario("cu-blocked", "BLOCKED: coordinator routing is unavailable");
+    }
+
+    private void runCoordinatorUnavailableScenario(String prefix, String statusLine) throws Exception {
+        Path repo = tempDir.resolve(prefix + "-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Path cooldownFile = tempDir.resolve(prefix + "-cooldowns.json");
+
+        // The blocked task cools down every coordinator candidate after PLAN has already run, so
+        // the clarification/recovery routing has no healthy candidate and throws IllegalStateException.
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%%s\\n' '{"mode":"EXECUTE","summary":"two tasks","directResponse":null,"tasks":[{"id":"t1","title":"Blocked task","description":"Create blocked.txt.","acceptance":"blocked.txt exists","dependsOn":[],"targetFiles":["blocked.txt"],"preferredSpecialty":"modules"},{"id":"t2","title":"Sibling task","description":"Create sibling.txt.","acceptance":"sibling.txt exists","dependsOn":[],"targetFiles":["sibling.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  if printf '%%s' "$prompt" | /usr/bin/grep -q "blocked.txt"; then
+                    printf '%%s\\n' '{"alpha":{"agentId":"alpha","kind":"RATE_LIMITED","reason":"test","triggeredAtEpochSec":1000,"untilEpochSec":9999999999}}' > "%1$s"
+                    printf '%%s\\n' '%2$s'
+                    exit 0
+                  fi
+                  printf '%%s\\n' 'sibling' > sibling.txt
+                  printf '%%s\\n' 'READY: wrote sibling'
+                  exit 0
+                fi
+                printf '%%s\\n' 'ok'
+                exit 0
+                """.formatted(cooldownFile.toAbsolutePath(), statusLine);
+
+        Path binary = writeExecutable(tempDir.resolve(prefix + "-bin"), script);
+        OrchestratorEngine engine = engine(repo, cooldownFile,
+                agent("alpha", "vendor-a", binary, strengths()),
+                agent("beta", "vendor-b", binary, strengths()),
+                agent("gamma", "vendor-c", binary, strengths()));
+        // Coordinator chain is alpha + an unregistered backup; workers are beta/gamma only, so
+        // cooling alpha leaves the sibling's CODE phase untouched. Cross-review is disabled to
+        // isolate the Coordinator-unavailability path.
+        OrchestratorEngine.OrchestrationOptions opts = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(), null, false, true, false, 2, 2, 2, true, Duration.ofSeconds(30),
+                "alpha", Set.of("beta", "gamma"), List.of("ghost-coordinator"));
+        OrchestratorEngine.RunOutcome outcome = engine.run("Implement", List.of(), opts);
+
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+        OrchestratorEngine.TaskExecutionRecord t2 = record(outcome, "t2");
+
+        assertThat(outcome.taskRecords()).hasSize(2);
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertThat(t1.approved()).isFalse();
+        assertThat(t1.merged()).isFalse();
+        assertThat(t1.summary()).contains("Coordinator failed").contains("已保留");
+        assertThat(repo.resolve("blocked.txt")).doesNotExist();
+
+        assertThat(t2.approved()).isTrue();
+        assertThat(t2.merged()).isTrue();
+        assertThat(repo.resolve("sibling.txt")).content(StandardCharsets.UTF_8).isEqualTo("sibling\n");
+        String branches = git(repo, "branch", "--list", "steam/*");
+        assertThat(branches).contains("/t1").doesNotContain("/t2");
+    }
+
     private OrchestratorEngine.RunOutcome runDual(Path repo, String prefix, String script) throws Exception {
         OrchestratorEngine engine = engine(repo, tempDir.resolve(prefix + "-cd.json"),
                 agent("alpha", "vendor-a", writeExecutable(tempDir.resolve(prefix + "-alpha"), script), strengths()),

@@ -146,6 +146,84 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void diffWorkingTreeAgainstBaseIncludesUntrackedFilesButSkipsSteamState() throws Exception {
+        Path repo = tempDir.resolve("repo-untracked-diff");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        WorktreeManager mgr = new WorktreeManager();
+        WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
+        WorktreeManager.WorktreeHandle handle = mgr.createWorktree(ctx, "run-diff", "t1", ctx.headSha());
+
+        // Clear the worktree exclude so this test exercises the explicit Steam-state filter.
+        Path exclude = Path.of(git(handle.worktreePath(), "rev-parse", "--git-path", "info/exclude").trim());
+        if (!exclude.isAbsolute()) {
+            exclude = handle.worktreePath().resolve(exclude).normalize();
+        }
+        Files.writeString(exclude, "", StandardCharsets.UTF_8);
+
+        Files.writeString(handle.worktreePath().resolve("new-file.txt"), "brand new content\n");
+        Files.createDirectories(handle.worktreePath().resolve(".steam/runs/run-diff"));
+        Files.writeString(handle.worktreePath().resolve(".steam/runs/run-diff/t1.last.md"), "READY: noise\n");
+        Files.createDirectories(handle.worktreePath().resolve(".steam/worktrees/other"));
+        Files.writeString(handle.worktreePath().resolve(".steam/worktrees/other/file.txt"), "noise\n");
+
+        String diff = mgr.diffWorkingTreeAgainstBase(handle.worktreePath(), handle.baseSha(), 8_000);
+        assertThat(diff).contains("UNTRACKED FILES");
+        assertThat(diff).contains("new-file.txt");
+        assertThat(diff).contains("brand new content");
+        assertThat(diff).doesNotContain(".steam/runs").doesNotContain(".steam/worktrees");
+    }
+
+    @Test
+    void commitPendingWorksOnFreshWorktreeWithoutSteamRunState() throws Exception {
+        Path repo = tempDir.resolve("repo-fresh-worktree");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        WorktreeManager mgr = new WorktreeManager();
+        WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
+        WorktreeManager.WorktreeHandle handle = mgr.createWorktree(ctx, "run-fresh", "t1", ctx.headSha());
+        assertThat(Files.exists(handle.worktreePath().resolve(".steam/runs"))).isFalse();
+        assertThat(Files.exists(handle.worktreePath().resolve(".steam/worktrees"))).isFalse();
+
+        Files.writeString(handle.worktreePath().resolve("fresh.txt"), "fresh\n");
+
+        assertThat(mgr.commitPendingAndCheckChanges(
+                handle.worktreePath(), handle.baseSha(), "steam(t1): fresh")).isTrue();
+        assertThat(git(handle.worktreePath(), "diff", "--name-only", handle.baseSha() + "..HEAD"))
+                .contains("fresh.txt");
+    }
+
+    @Test
+    void commitPendingResetsRunStateStagedWhenExcludeIsUnavailable() throws Exception {
+        Path repo = tempDir.resolve("repo-staged-run-state");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        WorktreeManager mgr = new WorktreeManager();
+        WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
+        WorktreeManager.WorktreeHandle handle = mgr.createWorktree(ctx, "run-reset", "t1", ctx.headSha());
+
+        Path exclude = Path.of(git(handle.worktreePath(), "rev-parse", "--git-path", "info/exclude").trim());
+        if (!exclude.isAbsolute()) {
+            exclude = handle.worktreePath().resolve(exclude).normalize();
+        }
+        Files.writeString(exclude, "", StandardCharsets.UTF_8);
+
+        Files.createDirectories(handle.worktreePath().resolve(".steam/runs/run-reset"));
+        Files.writeString(handle.worktreePath().resolve(".steam/runs/run-reset/t1.last.md"), "READY: decoy\n");
+        Files.writeString(handle.worktreePath().resolve("feature.txt"), "ok\n");
+
+        assertThat(mgr.commitPendingAndCheckChanges(
+                handle.worktreePath(), handle.baseSha(), "steam(t1): feature")).isTrue();
+        String names = git(handle.worktreePath(), "diff", "--name-only", handle.baseSha() + "..HEAD");
+        assertThat(names).contains("feature.txt");
+        assertThat(names).doesNotContain(".steam/runs");
+        assertThat(names).doesNotContain(".last.md");
+    }
+
+    @Test
     void hasUncommittedChangesMatchesWorkspaceDiffFallbackGate() throws Exception {
         Path repo = tempDir.resolve("repo-clean");
         Files.createDirectories(repo);

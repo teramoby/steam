@@ -109,7 +109,7 @@ Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_
 5. **Git Worktree 隔离 + Coordinator 审查**
    - Worker 在临时 Worktree 提交后，由 Coordinator（若与作者同身份则退回异构交叉审查）审 Diff。`REVISE` 打回返工，`APPROVE` 后合入当前分支。
 6. **结构化 Worker 退出协议 + 卡死环路升级**
-   - Worker 以 `READY:` / `QUESTION:` / `BLOCKED:` / `FAILED:` 结束（优先写主工作区每次尝试独立的绝对路径 `<workspace>/.steam/runs/<runId>/<taskId>.<nonce>.last.md`，不在任务 Worktree 内；提交排除 `.steam/runs/` / `.steam/worktrees/`，但已跟踪的 `.steam/rules.md` / `.steam/agents.json` 仍可合入）。`QUESTION` 由 Coordinator 在临时 scratch 目录只读澄清后同 Worktree 续跑（每任务最多 2 轮）；`BLOCKED`/`FAILED` 或重复相同审查意见时，仅在 Coordinator 返回非空引导时做一次诊断重试，若仍重复或引导为空则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。无状态头且 exit 0 的旧 Worker 仍视为 `READY`。
+   - Worker 以 `READY:` / `QUESTION:` / `BLOCKED:` / `FAILED:` 结束（优先写主工作区每次尝试独立的绝对路径 `<workspace>/.steam/runs/<runId>/<taskId>.<nonce>.last.md`，不在任务 Worktree 内；该报告文件的首次/末次非空行状态头具有权威性。仅在没有报告文件时才回退到 stdout：裸状态头只在首个非空行可信，后续行必须带显式 `STEAM_STATUS: <STATUS>:` 标记；结尾恰好出现 `FAILED: ...` / `Question: ...` 等字样的旧式 exit-0 输出仍按 `READY` 处理。提交排除 `.steam/runs/` / `.steam/worktrees/`，但已跟踪的 `.steam/rules.md` / `.steam/agents.json` 仍可合入）。`QUESTION` 由 Coordinator 在临时 scratch 目录只读澄清后同 Worktree 续跑（每任务最多 2 轮）；`BLOCKED`/`FAILED` 或重复相同审查意见时，仅在 Coordinator 返回非空引导时做一次诊断重试，若仍重复或引导为空则立刻停任务并保留分支/Worktree，绝不静默批准合入，也不盲目耗尽审查轮次。无状态头且 exit 0 的旧 Worker 仍视为 `READY`。
 7. **DAG 并发与多 CLI 竞速 (`steam race`)**
    - 无文件冲突的子任务用虚拟线程并行推进。`steam race` 让多个 CLI 同时解题，由独立裁判择优合入。
 8. **统一的 stderr 徽章（`agent:phase`）**

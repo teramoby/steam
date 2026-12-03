@@ -124,6 +124,60 @@ class WorkerReportTest {
     }
 
     @Test
+    void stdoutFallbackIgnoresUnmarkedTrailingStatusLikeLegacyOutput() {
+        WorkerReport failedTail = WorkerReport.parseStdoutFallback(
+                "ran all suites\nFAILED: 2 tests (fixed in a1b2c3d)\n", 0);
+        assertThat(failedTail.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(failedTail.headline()).isEqualTo("ran all suites");
+        assertThat(failedTail.explicitHeader()).isFalse();
+
+        WorkerReport questionTail = WorkerReport.parseStdoutFallback(
+                "ran all suites\nQuestion: did it pass?\n", 0);
+        assertThat(questionTail.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(questionTail.explicitHeader()).isFalse();
+    }
+
+    @Test
+    void stdoutFallbackTrustsFirstLineHeaderOrExplicitProtocolMarker() {
+        WorkerReport firstLine = WorkerReport.parseStdoutFallback(
+                "QUESTION: which API?\nmore log\n", 0);
+        assertThat(firstLine.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(firstLine.headline()).isEqualTo("which API?");
+        assertThat(firstLine.explicitHeader()).isTrue();
+
+        WorkerReport markedTail = WorkerReport.parseStdoutFallback(
+                "working...\nSTEAM_STATUS: BLOCKED: need a fixture\n", 0);
+        assertThat(markedTail.status()).isEqualTo(WorkerReport.Status.BLOCKED);
+        assertThat(markedTail.headline()).isEqualTo("need a fixture");
+        assertThat(markedTail.explicitHeader()).isTrue();
+    }
+
+    @Test
+    void reportFileStillTrustsTrailingStatusHeaders() {
+        WorkerReport question = WorkerReport.parseReportFile(
+                "notes from implementation\nQUESTION: which API?\n", 0);
+        assertThat(question.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(question.headline()).isEqualTo("which API?");
+        assertThat(question.explicitHeader()).isTrue();
+
+        WorkerReport blocked = WorkerReport.parseReportFile("BLOCKED: stuck\n", 0);
+        assertThat(blocked.status()).isEqualTo(WorkerReport.Status.BLOCKED);
+
+        WorkerReport failed = WorkerReport.parseReportFile("FAILED: cannot compile\n", 0);
+        assertThat(failed.status()).isEqualTo(WorkerReport.Status.FAILED);
+    }
+
+    @Test
+    void legacyStdoutTailIsIgnoredWhenNoReportFileExists() {
+        Path missing = tempDir.resolve("missing-tail.last.md");
+        WorkerReport report = WorkerReport.parse(
+                missing, "tests ran\nFAILED: 2 tests (fixed in a1b2c3d)\n", 0);
+        assertThat(report.status()).isEqualTo(WorkerReport.Status.READY);
+        assertThat(report.headline()).isEqualTo("tests ran");
+        assertThat(report.explicitHeader()).isFalse();
+    }
+
+    @Test
     void reportPathUsesSanitizedSegmentsUnderWorkspaceStateDir() {
         Path path = WorkerReport.reportPath(tempDir, "run/../x", "task id!");
         assertThat(path.getFileName().toString()).isEqualTo("task-id-.last.md");

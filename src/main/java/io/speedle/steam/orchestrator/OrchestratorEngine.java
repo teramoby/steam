@@ -1326,9 +1326,33 @@ public final class OrchestratorEngine {
         } catch (IOException e) {
             ui.warn("coord", "Failed to create Coordinator scratch dir: " + e.getMessage());
             return null;
+        } catch (RuntimeException e) {
+            // Coordinator unavailability (for example all candidates cooling down) must halt only
+            // the affected task, not abort the wave and force-clean sibling worktrees.
+            boolean interrupted = Thread.currentThread().isInterrupted() || causedByInterrupt(e);
+            String reason = e.getMessage() == null || e.getMessage().isBlank()
+                    ? e.getClass().getSimpleName()
+                    : e.getMessage();
+            ui.warn("coord", "Coordinator unavailable: " + reason);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return null;
         } finally {
             deleteScratchQuietly(scratch);
         }
+    }
+
+    private static boolean causedByInterrupt(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof InterruptedException) {
+                return true;
+            }
+            if (current.getCause() == current) {
+                break;
+            }
+        }
+        return false;
     }
 
     private String buildExplorePrompt(String question, List<String> history) {
@@ -1617,11 +1641,12 @@ public final class OrchestratorEngine {
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
         sb.append("Do NOT run `git push` or switch branches (`steam` manages worktrees and branch merges).\n");
         sb.append("STRUCTURED EXIT PROTOCOL: end by writing ").append(reportAbs)
-                .append(" (absolute path outside the worktree; and/or printing a final status line) that starts with exactly one of:\n");
+                .append(" (absolute path outside the worktree; this report file is the authoritative status channel) whose first non-blank line starts with exactly one of:\n");
         sb.append("- READY: <summary> when the task is implemented and ready for review\n");
         sb.append("- QUESTION: <concise question> when requirements are ambiguous — do NOT guess\n");
         sb.append("- BLOCKED: <what you tried> - <what you need> after hitting the same error repeatedly\n");
         sb.append("- FAILED: <reason> when you cannot complete the task\n");
+        sb.append("If you also print the status to stdout, make it your first stdout line or prefix it with `STEAM_STATUS: ` (for example `STEAM_STATUS: QUESTION: which API?`); unmarked status-like lines later in stdout are ignored for legacy compatibility.\n");
         appendSharedRules(sb, rules);
         sb.append("\nTASK ID: ").append(node.id()).append("\n");
         sb.append("TITLE: ").append(node.title()).append("\n");

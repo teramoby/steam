@@ -123,8 +123,16 @@ public final class CooldownStore {
     public synchronized void clear(String agentId) {
         locked(() -> {
             Map<String, CooldownEntry> entries = loadActive(Instant.now().getEpochSecond());
-            boolean changed = entries.remove(agentId) != null;
-            changed |= entries.keySet().removeIf(key -> key.startsWith(agentId + MODEL_KEY_SEPARATOR));
+            boolean changed = entries.entrySet().removeIf(e -> {
+                CooldownEntry entry = e.getValue();
+                String entryAgentId = entry == null ? null : entry.agentId();
+                if (entryAgentId != null) {
+                    return entryAgentId.equalsIgnoreCase(agentId);
+                }
+                String key = e.getKey();
+                return agentId != null
+                    && (key.equals(agentId) || key.startsWith(agentId + MODEL_KEY_SEPARATOR));
+            });
             if (changed) {
                 persist(entries);
             }

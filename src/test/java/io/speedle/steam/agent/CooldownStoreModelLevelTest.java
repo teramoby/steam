@@ -77,18 +77,18 @@ class CooldownStoreModelLevelTest {
     void agentAndModelCooldownsCoexistAndClearingAnAgentClearsBoth() {
         CooldownStore store = new CooldownStore(tempDir.resolve("cd.json"));
         long now = Instant.now().getEpochSecond();
-        store.record("a", FailureKind.AUTH_REQUIRED, 600, "auth");
-        store.recordModel("a", "m1", FailureKind.RATE_LIMITED, 0, "rl");
-        store.recordModel("ab", "m1", FailureKind.RATE_LIMITED, 60, "rl");
+        store.record("MyAgent", FailureKind.AUTH_REQUIRED, 600, "auth");
+        store.recordModel("MyAgent", "m1", FailureKind.RATE_LIMITED, 0, "rl");
+        store.recordModel("MyAgentOther", "m1", FailureKind.RATE_LIMITED, 60, "rl");
 
-        assertThat(store.activeFor("a", now)).isPresent();
-        assertThat(store.isModelCoolingDown("a", "m1", now)).isTrue();
+        assertThat(store.activeFor("MyAgent", now)).isPresent();
+        assertThat(store.isModelCoolingDown("MyAgent", "m1", now)).isTrue();
 
-        store.clear("a");
+        store.clear("myagent");
 
-        assertThat(store.activeFor("a", now)).isEmpty();
-        assertThat(store.isModelCoolingDown("a", "m1", now)).isFalse();
-        assertThat(store.isModelCoolingDown("ab", "m1", now)).isTrue();
+        assertThat(store.activeFor("MyAgent", now)).isEmpty();
+        assertThat(store.isModelCoolingDown("MyAgent", "m1", now)).isFalse();
+        assertThat(store.isModelCoolingDown("MyAgentOther", "m1", now)).isTrue();
     }
 
     @Test

@@ -23,6 +23,7 @@ import io.speedle.steam.util.JsonExtractor;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Core multi-CLI orchestration engine combining:
@@ -57,6 +59,7 @@ public final class OrchestratorEngine {
             "删除", "移除", "重构", "优化", "更新", "调整", "编写", "生成",
             "fix", "implement", "add", "create", "update", "replace", "change", "remove", "refactor", "write", "build"
     );
+    private static final SecureRandom REPORT_NONCE_RANDOM = new SecureRandom();
 
     private final Path workspace;
     private final AgentRegistry registry;
@@ -811,8 +814,6 @@ public final class OrchestratorEngine {
             String runId
     ) {
         Path execDir = handle != null ? handle.worktreePath() : workspace;
-        // Report lives under the main workspace Steam state dir — never inside the task worktree.
-        Path reportFile = WorkerReport.reportPath(workspace, runId, node.id());
         List<String> reviewFeedback = new ArrayList<>();
         List<String> clarificationNotes = new ArrayList<>();
         List<String> recoveryGuidance = new ArrayList<>();
@@ -829,16 +830,25 @@ public final class OrchestratorEngine {
                 + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
 
         while (true) {
-            prepareReportFile(reportFile);
-            String codePrompt = buildCodeTaskPrompt(
-                    node, reviewFeedback, rules, runId, clarificationNotes, recoveryGuidance);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer)
             );
 
+            // Per-attempt unguessable report path so a failed failover candidate cannot poison the winner.
+            AtomicReference<Path> attemptReport = new AtomicReference<>();
             ExecutionResult codeRes = failover.executeWithFailover(
-                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions());
+                    codeCriteria,
+                    (agent, attemptIndex) -> {
+                        Path reportFile = WorkerReport.reportPath(
+                                workspace, runId, node.id(), newReportNonce());
+                        prepareReportFile(reportFile);
+                        attemptReport.set(reportFile);
+                        return buildCodeTaskPrompt(
+                                node, reviewFeedback, rules, runId, clarificationNotes, recoveryGuidance,
+                                reportFile);
+                    },
+                    execDir, true, opts.stepTimeout(), opts.workerOptions());
             combinedTrail.addAll(codeRes.failoverTrail());
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();
@@ -851,7 +861,8 @@ public final class OrchestratorEngine {
                 );
             }
 
-            WorkerReport report = WorkerReport.parse(reportFile, codeRes.stdout(), codeRes.exitCode());
+            WorkerReport report = WorkerReport.parse(
+                    attemptReport.get(), codeRes.stdout(), codeRes.exitCode());
             // Non-zero / unsuccessful CODE must never proceed as READY even with a READY: header
             if (report.status() == WorkerReport.Status.READY && !codeRes.isSuccess()) {
                 report = new WorkerReport(
@@ -892,11 +903,15 @@ public final class OrchestratorEngine {
                         if (guidance != null && !guidance.isBlank()) {
                             recoveryGuidance.clear();
                             recoveryGuidance.add(guidance);
+                            protocolGuidanceUsed = true;
+                            stuck.markGuidanceIssued();
+                            ui.warn("recover", "任务 [" + node.id() + "] Worker FAILED，尝试一次诊断引导重试");
+                            continue;
                         }
-                        protocolGuidanceUsed = true;
-                        stuck.markGuidanceIssued();
-                        ui.warn("recover", "任务 [" + node.id() + "] Worker FAILED，尝试一次诊断引导重试");
-                        continue;
+                        return haltPreserved(
+                                node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
+                                "Coordinator failed to provide recovery guidance: "
+                                        + blankAs(report.headline(), "no headline"));
                     }
                     return haltPreserved(
                             node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
@@ -912,11 +927,15 @@ public final class OrchestratorEngine {
                         if (guidance != null && !guidance.isBlank()) {
                             recoveryGuidance.clear();
                             recoveryGuidance.add(guidance);
+                            protocolGuidanceUsed = true;
+                            stuck.markGuidanceIssued();
+                            ui.warn("recover", "任务 [" + node.id() + "] Worker BLOCKED，尝试一次诊断引导重试");
+                            continue;
                         }
-                        protocolGuidanceUsed = true;
-                        stuck.markGuidanceIssued();
-                        ui.warn("recover", "任务 [" + node.id() + "] Worker BLOCKED，尝试一次诊断引导重试");
-                        continue;
+                        return haltPreserved(
+                                node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
+                                "Coordinator failed to provide recovery guidance: "
+                                        + blankAs(report.headline(), "no headline"));
                     }
                     return haltPreserved(
                             node, lastAuthor, lastReviewer, reportedRound, combinedTrail,
@@ -1024,11 +1043,15 @@ public final class OrchestratorEngine {
                 if (guidance != null && !guidance.isBlank()) {
                     recoveryGuidance.clear();
                     recoveryGuidance.add(guidance);
+                    stuck.markGuidanceIssued();
+                    protocolGuidanceUsed = true;
+                    ui.warn("recover", "任务 [" + node.id() + "] 审查意见重复，注入一次诊断引导后重试");
+                    continue;
                 }
-                stuck.markGuidanceIssued();
-                protocolGuidanceUsed = true;
-                ui.warn("recover", "任务 [" + node.id() + "] 审查意见重复，注入一次诊断引导后重试");
-                continue;
+                return haltPreserved(
+                        node, lastAuthor, lastReviewer, reviewRoundsUsed, combinedTrail,
+                        "Coordinator failed to provide recovery guidance: "
+                                + summarizeOutput(feedbackSignature, "repeated review issues"));
             }
             if (reviewRoundsUsed >= maxRounds) {
                 return new TaskExecutionRecord(
@@ -1180,6 +1203,17 @@ public final class OrchestratorEngine {
         } catch (IOException ignored) {
             // best-effort stale report cleanup
         }
+    }
+
+    /** Fresh >=64-bit hex nonce for a single CODE failover attempt's report filename. */
+    static String newReportNonce() {
+        byte[] bytes = new byte[8];
+        REPORT_NONCE_RANDOM.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(16);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.ROOT, "%02x", b));
+        }
+        return sb.toString();
     }
 
     private static void deleteScratchQuietly(Path dir) {
@@ -1560,8 +1594,24 @@ public final class OrchestratorEngine {
             List<String> clarificationNotes,
             List<String> recoveryGuidance
     ) {
-        // Absolute path under the main workspace Steam state dir (outside the task worktree).
         Path reportAbs = WorkerReport.reportPath(workspace, runId, node.id()).toAbsolutePath().normalize();
+        return buildCodeTaskPrompt(
+                node, reviewFeedback, rules, runId, clarificationNotes, recoveryGuidance, reportAbs);
+    }
+
+    String buildCodeTaskPrompt(
+            TaskNode node,
+            List<String> reviewFeedback,
+            PromptRulesLoader.LoadedRules rules,
+            String runId,
+            List<String> clarificationNotes,
+            List<String> recoveryGuidance,
+            Path reportFile
+    ) {
+        // Absolute path under the main workspace Steam state dir (outside the task worktree).
+        Path reportAbs = (reportFile == null
+                ? WorkerReport.reportPath(workspace, runId, node.id())
+                : reportFile).toAbsolutePath().normalize();
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");

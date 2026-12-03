@@ -36,6 +36,15 @@ public final class FailoverExecutor {
         this.ui = ui;
     }
 
+    /**
+     * Builds the prompt for a single failover attempt. Used when each attempt needs distinct
+     * side state (for example a unique worker-report path).
+     */
+    @FunctionalInterface
+    public interface AttemptPromptFactory {
+        String promptForAttempt(AgentSpec agent, int attemptIndex);
+    }
+
     public ExecutionResult executeWithFailover(
             StrengthRouter.RoutingCriteria criteria,
             String prompt,
@@ -54,6 +63,21 @@ public final class FailoverExecutor {
             Duration timeout,
             Map<String, ModelOptions> modelOptionsByAgent
     ) {
+        return executeWithFailover(
+                criteria, (agent, attemptIndex) -> prompt, workingDir, allowWrite, timeout, modelOptionsByAgent);
+    }
+
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria,
+            AttemptPromptFactory promptFactory,
+            Path workingDir,
+            boolean allowWrite,
+            Duration timeout,
+            Map<String, ModelOptions> modelOptionsByAgent
+    ) {
+        if (promptFactory == null) {
+            throw new IllegalArgumentException("promptFactory must not be null");
+        }
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
             throw new IllegalStateException(
@@ -73,6 +97,7 @@ public final class FailoverExecutor {
 
             ModelOptions modelOptions = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
             String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
+            String prompt = promptFactory.promptForAttempt(spec, i);
             ExecutionResult res;
             // The handle exists only while the CLI process runs, so queued or finished work never animates.
             try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attempt)) {

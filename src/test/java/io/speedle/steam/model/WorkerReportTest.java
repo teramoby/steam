@@ -133,6 +133,14 @@ class WorkerReportTest {
                 || path.startsWith(tempDir)).isTrue();
     }
 
+    @Test
+    void reportPathIncludesAttemptNonceWhenProvided() {
+        Path path = WorkerReport.reportPath(tempDir, "run1", "t1", "a1b2c3d4e5f60708");
+        assertThat(path.getFileName().toString()).isEqualTo("t1.a1b2c3d4e5f60708.last.md");
+        assertThat(path.toString().replace('\\', '/'))
+                .endsWith(".steam/runs/run1/t1.a1b2c3d4e5f60708.last.md");
+    }
+
     private static void assertStatus(
             String text, int exitCode, WorkerReport.Status status, String headline, boolean explicit
     ) {

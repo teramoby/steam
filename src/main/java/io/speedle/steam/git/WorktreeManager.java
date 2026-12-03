@@ -244,7 +244,9 @@ public final class WorktreeManager {
 
     /**
      * Stages and commits any uncommitted edits left by a CLI worker, then checks if branch moved ahead of baseSha.
-     * Steam state under {@code .steam/} is never staged (worktree {@code info/exclude} + {@code git reset -- .steam}).
+     * Run-state under {@code .steam/runs/} and {@code .steam/worktrees/} is never staged (worktree
+     * {@code info/exclude} + {@code git reset}); tracked project config such as {@code .steam/rules.md}
+     * and {@code .steam/agents.json} remains reviewable and mergeable.
      */
     public boolean commitPendingAndCheckChanges(Path worktree, String baseSha, String commitMessage) {
         synchronized (gitMutationLock) {
@@ -253,12 +255,17 @@ public final class WorktreeManager {
                 throw new IllegalStateException("git status failed: " + status.stderr.trim());
             }
             if (!status.stdout.isBlank()) {
-                // info/exclude covers .steam/ for untracked files; reset drops any that slipped through.
+                // info/exclude covers run-state for untracked files; reset drops any that slipped through.
                 CmdOut add = runGit(worktree, List.of("add", "-A", "--", "."));
                 if (add.exitCode != 0) {
                     throw new IllegalStateException("git add failed: " + add.stderr.trim());
                 }
-                runGit(worktree, List.of("reset", "-q", "--", ".steam"));
+                // Fail closed: never leave Steam run-state staged if reset cannot confirm exclusion.
+                CmdOut reset = runGit(worktree, List.of("reset", "-q", "--", ".steam/runs", ".steam/worktrees"));
+                if (reset.exitCode != 0) {
+                    throw new IllegalStateException(
+                            "git reset of Steam run-state failed: " + reset.stderr.trim());
+                }
                 CmdOut staged = runGit(worktree, List.of("diff", "--cached", "--name-only"));
                 if (staged.exitCode != 0) {
                     throw new IllegalStateException("git diff --cached failed: " + staged.stderr.trim());
@@ -309,7 +316,10 @@ public final class WorktreeManager {
         return combined;
     }
 
-    /** Appends {@code .steam/} to the worktree-local {@code info/exclude} so status ignores Steam state. */
+    /**
+     * Appends run-state excludes to the worktree-local {@code info/exclude}.
+     * Tracked project config under {@code .steam/} (rules, agents) stays visible to status/commit.
+     */
     void ensureSteamExcluded(Path worktree) {
         if (worktree == null) {
             return;
@@ -325,13 +335,20 @@ public final class WorktreeManager {
             }
             Files.createDirectories(exclude.getParent());
             String existing = Files.exists(exclude) ? Files.readString(exclude) : "";
-            if (existing.contains(".steam/")) {
+            StringBuilder extra = new StringBuilder();
+            if (!existing.contains(".steam/runs/")) {
+                extra.append(".steam/runs/\n");
+            }
+            if (!existing.contains(".steam/worktrees/")) {
+                extra.append(".steam/worktrees/\n");
+            }
+            if (extra.isEmpty()) {
                 return;
             }
             String prefix = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
-            Files.writeString(exclude, existing + prefix + ".steam/\n");
+            Files.writeString(exclude, existing + prefix + extra);
         } catch (IOException ignored) {
-            // best-effort defence; commit pathspec still excludes .steam
+            // best-effort defence; commit reset still excludes run-state
         }
     }
 

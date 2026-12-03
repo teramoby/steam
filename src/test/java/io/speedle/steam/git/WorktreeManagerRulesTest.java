@@ -84,10 +84,15 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
-    void commitPendingExcludesSteamStateDirectory() throws Exception {
+    void commitPendingExcludesSteamRunStateButKeepsTrackedRules() throws Exception {
         Path repo = tempDir.resolve("repo-steam-exclude");
         Files.createDirectories(repo);
         initRepo(repo);
+        Path rules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(rules.getParent());
+        Files.writeString(rules, "base rules\n", StandardCharsets.UTF_8);
+        git(repo, "add", ".steam/rules.md");
+        git(repo, "commit", "-m", "track rules");
 
         WorktreeManager mgr = new WorktreeManager();
         WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
@@ -97,7 +102,9 @@ class WorktreeManagerRulesTest {
         if (!exclude.isAbsolute()) {
             exclude = handle.worktreePath().resolve(exclude).normalize();
         }
-        assertThat(Files.readString(exclude)).contains(".steam/");
+        String excludeText = Files.readString(exclude);
+        assertThat(excludeText).contains(".steam/runs/");
+        assertThat(excludeText).contains(".steam/worktrees/");
 
         Files.createDirectories(handle.worktreePath().resolve(".steam/runs/x"));
         Files.writeString(handle.worktreePath().resolve(".steam/runs/x/t1.last.md"), "READY: decoy\n");
@@ -107,7 +114,35 @@ class WorktreeManagerRulesTest {
                 handle.worktreePath(), handle.baseSha(), "steam(t1): feature")).isTrue();
         String names = git(handle.worktreePath(), "diff", "--name-only", handle.baseSha() + "..HEAD");
         assertThat(names).contains("feature.txt");
-        assertThat(names).doesNotContain(".steam");
+        assertThat(names).doesNotContain(".steam/runs");
+        assertThat(names).doesNotContain(".last.md");
+    }
+
+    @Test
+    void commitPendingKeepsTrackedSteamRulesEdits() throws Exception {
+        Path repo = tempDir.resolve("repo-steam-rules-edit");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Path rules = repo.resolve(".steam/rules.md");
+        Files.createDirectories(rules.getParent());
+        Files.writeString(rules, "original\n", StandardCharsets.UTF_8);
+        git(repo, "add", ".steam/rules.md");
+        git(repo, "commit", "-m", "track rules");
+
+        WorktreeManager mgr = new WorktreeManager();
+        WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
+        WorktreeManager.WorktreeHandle handle = mgr.createWorktree(ctx, "run2", "rules", ctx.headSha());
+
+        Files.writeString(handle.worktreePath().resolve(".steam/rules.md"), "worker edit\n", StandardCharsets.UTF_8);
+        Files.createDirectories(handle.worktreePath().resolve(".steam/runs/local"));
+        Files.writeString(handle.worktreePath().resolve(".steam/runs/local/noise.last.md"), "READY: noise\n");
+
+        assertThat(mgr.commitPendingAndCheckChanges(
+                handle.worktreePath(), handle.baseSha(), "steam(rules): edit rules")).isTrue();
+        String names = git(handle.worktreePath(), "diff", "--name-only", handle.baseSha() + "..HEAD");
+        assertThat(names).contains(".steam/rules.md");
+        assertThat(names).doesNotContain(".steam/runs");
+        assertThat(git(handle.worktreePath(), "show", "HEAD:.steam/rules.md")).isEqualTo("worker edit\n");
     }
 
     @Test

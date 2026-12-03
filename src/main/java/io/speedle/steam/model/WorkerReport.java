@@ -111,10 +111,22 @@ public record WorkerReport(
      * {@code execDir}, so the report cannot be committed or merged with worker changes.
      */
     public static Path reportPath(Path workspace, String runId, String taskId) {
+        return reportPath(workspace, runId, taskId, null);
+    }
+
+    /**
+     * Like {@link #reportPath(Path, String, String)} with an optional per-attempt nonce so failover
+     * retries cannot read a prior attempt's report ({@code <taskId>.<nonce>.last.md}).
+     */
+    public static Path reportPath(Path workspace, String runId, String taskId, String attemptNonce) {
         Path base = workspace == null ? Path.of(".") : workspace;
         String safeRun = sanitizeTaskId(runId == null || runId.isBlank() ? "run" : runId);
+        String name = sanitizeTaskId(taskId);
+        if (attemptNonce != null && !attemptNonce.isBlank()) {
+            name = name + "." + sanitizeTaskId(attemptNonce);
+        }
         return base.resolve(".steam").resolve("runs").resolve(safeRun)
-                .resolve(sanitizeTaskId(taskId) + ".last.md");
+                .resolve(name + ".last.md");
     }
 
     private static String readBounded(Path reportFile) {

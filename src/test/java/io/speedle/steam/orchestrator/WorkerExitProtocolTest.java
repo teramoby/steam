@@ -381,6 +381,116 @@ class WorkerExitProtocolTest {
     }
 
     @Test
+    void failoverUsesWinningAttemptReportNotPriorQuestion() throws Exception {
+        Path repo = tempDir.resolve("failover-report-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+
+        String alphaScript = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write won","description":"Create won.txt","acceptance":"won.txt exists","dependsOn":[],"targetFiles":["won.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
+                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
+                  printf '%s\\n' 'QUESTION: should never be read after failover' > "$report"
+                  printf '%s\\n' 'temporary worker crash' >&2
+                  exit 1
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        String betaScript = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write won","description":"Create won.txt","acceptance":"won.txt exists","dependsOn":[],"targetFiles":["won.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"Looks great","issues":[]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  report=$(printf '%s' "$prompt" | /usr/bin/sed -n 's/.*end by writing \\([^ ]*\\) .*/\\1/p' | /usr/bin/head -n1)
+                  /bin/mkdir -p "$(/usr/bin/dirname "$report")"
+                  printf '%s\\n' 'won' > won.txt
+                  printf '%s\\n' 'READY: failover winner' > "$report"
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """;
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("fo-cd.json"),
+                agent("alpha", "vendor-a", writeExecutable(tempDir.resolve("fo-alpha"), alphaScript),
+                        Map.of(TaskPhase.PLAN, 99, TaskPhase.CODE, 99, TaskPhase.REVIEW, 80,
+                                TaskPhase.EXPLORE, 85, TaskPhase.JUDGE, 40)),
+                agent("beta", "vendor-b", writeExecutable(tempDir.resolve("fo-beta"), betaScript),
+                        Map.of(TaskPhase.PLAN, 50, TaskPhase.CODE, 90, TaskPhase.REVIEW, 95,
+                                TaskPhase.EXPLORE, 85, TaskPhase.JUDGE, 40)));
+        OrchestratorEngine.RunOutcome outcome = engine.run("Implement", List.of(), options());
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(t1.approved()).isTrue();
+        assertThat(t1.merged()).isTrue();
+        assertThat(t1.authorAgentId()).isEqualTo("beta");
+        assertThat(t1.failoverTrail().toString()).contains("alpha:").contains("beta:ok");
+        assertThat(t1.summary()).isEqualTo("Looks great");
+        assertThat(repo.resolve("won.txt")).content(StandardCharsets.UTF_8).isEqualTo("won\n");
+        assertThat(t1.summary()).doesNotContainIgnoringCase("QUESTION");
+    }
+
+    @Test
+    void blankRecoveryGuidanceHaltsWithoutConsumingGuidedRetry() throws Exception {
+        Path repo = tempDir.resolve("blank-recovery-repo");
+        Files.createDirectories(repo);
+        initRepo(repo);
+        Path attempts = tempDir.resolve("blank-recovery-attempts");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Blocked","description":"Create blank.txt","acceptance":"blank.txt exists","dependsOn":[],"targetFiles":["blank.txt"],"preferredSpecialty":"modules"}]}'
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "READ-ONLY recovery"; then
+                  # Blank stdout — Coordinator failed to provide guidance
+                  exit 0
+                fi
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%%s\\n' '1' >> "%1$s"
+                  printf '%%s\\n' 'BLOCKED: need recovery - still stuck'
+                  exit 0
+                fi
+                printf '%%s\\n' 'ok'
+                exit 0
+                """.formatted(attempts.toAbsolutePath());
+
+        OrchestratorEngine.RunOutcome outcome = runDual(repo, "br", script);
+        OrchestratorEngine.TaskExecutionRecord t1 = record(outcome, "t1");
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertThat(t1.approved()).isFalse();
+        assertThat(t1.merged()).isFalse();
+        assertThat(t1.summary()).contains("Coordinator failed to provide recovery guidance");
+        assertThat(t1.summary()).contains("已保留");
+        // Worker ran once; blank recovery must halt instead of counting as the guided retry
+        assertThat(Files.readString(attempts).trim()).isEqualTo("1");
+        assertThat(git(repo, "branch", "--list", "steam/*")).isNotBlank();
+    }
+
+    @Test
     void readyReportOnlyOnMainWorkspaceTakesNoChangePath() throws Exception {
         Path repo = tempDir.resolve("report-only-repo");
         Files.createDirectories(repo);

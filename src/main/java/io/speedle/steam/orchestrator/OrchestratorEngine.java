@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
@@ -1217,6 +1218,21 @@ public final class OrchestratorEngine {
 
         Path runsRoot = steamDir.resolve("runs").normalize();
         ensureWritableRealDirectory(runsRoot, ".steam/runs");
+        Path realRunsRoot = runsRoot.toRealPath();
+        if (!realRunsRoot.startsWith(realWorkspace)) {
+            throw new IOException("拒绝写入工作区外的设计产物目录: " + realRunsRoot);
+        }
+
+        Path ignoreFile = realRunsRoot.resolve(".gitignore");
+        try {
+            Files.writeString(ignoreFile, "*\n", StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+        } catch (FileAlreadyExistsException e) {
+            // Multiple tasks can reach this concurrently. Keep an existing regular file.
+            if (!Files.isRegularFile(ignoreFile, LinkOption.NOFOLLOW_LINKS)) {
+                throw e;
+            }
+        }
 
         Path runDir = runsRoot.resolve(safeRunId).normalize();
         if (!runDir.startsWith(runsRoot)) {
@@ -1264,7 +1280,7 @@ public final class OrchestratorEngine {
 
     /**
      * Sanitizes a path segment against traversal / separator injection for {@code .steam/runs} artifacts.
-     * When normalization changes the id, appends a deterministic short SHA-256 suffix to reduce collisions.
+     * Appends a deterministic short SHA-256 suffix when normalization changes the ID or it contains uppercase letters.
      */
     static String sanitizePathSegment(String raw, String fallback) {
         String base = fallback == null || fallback.isBlank() ? "item" : fallback.trim();
@@ -1276,7 +1292,7 @@ public final class OrchestratorEngine {
                 .replaceAll(".*/", "");
         cleaned = cleaned.replaceAll("[^A-Za-z0-9._-]", "_");
         cleaned = cleaned.replaceAll("^\\.+", "");
-        boolean needsHash = !cleaned.equals(raw);
+        boolean needsHash = !cleaned.equals(raw) || !cleaned.equals(cleaned.toLowerCase(Locale.ROOT));
         if (cleaned.isBlank() || ".".equals(cleaned) || "..".equals(cleaned) || cleaned.contains("..")) {
             cleaned = base;
             needsHash = true;

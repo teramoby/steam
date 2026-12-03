@@ -149,6 +149,61 @@ class DesignPhaseGateTest {
     }
 
     @Test
+    void sanitizePathSegmentDistinguishesIdsOnCaseInsensitiveFilesystems() {
+        String upper = OrchestratorEngine.sanitizePathSegment("Auth", "task");
+        String lower = OrchestratorEngine.sanitizePathSegment("auth", "task");
+        assertThat(upper).matches("Auth-[a-f0-9]{8}").isNotEqualToIgnoringCase(lower);
+        assertThat(lower).isEqualTo("auth");
+    }
+
+    @Test
+    void persistDesignProposalIgnoresRunArtifactsAndKeepsExistingIgnoreFile() throws Exception {
+        Path repo = tempDir.resolve("design-ignore-repo");
+        OrchestratorEngine engine = bareEngine(repo);
+        initRepo(repo);
+        List<String> configFiles = List.of(".steam/rules.md", ".steam/team.json", ".steam/agents.json");
+        Files.createDirectories(repo.resolve(".steam"));
+        for (String config : configFiles) {
+            Files.writeString(repo.resolve(config), "");
+        }
+        git(repo, "add", ".steam");
+
+        engine.persistDesignProposal("run-1", "task-1", "# design");
+        Path ignoreFile = repo.resolve(".steam/runs/.gitignore");
+        Path designFile = repo.resolve(".steam/runs/run-1/task-1.design.md");
+        assertThat(Files.readString(ignoreFile)).isEqualTo("*\n");
+        assertThat(Files.readString(designFile)).isEqualTo("# design");
+
+        Files.writeString(ignoreFile, "# Local run artifacts\n*\n");
+        engine.persistDesignProposal("run-1", "task-1", "# revised design");
+        assertThat(Files.readString(ignoreFile)).isEqualTo("# Local run artifacts\n*\n");
+        assertThat(Files.readString(designFile)).isEqualTo("# revised design");
+        assertThat(git(repo, "status", "--porcelain", "--untracked-files=all")).doesNotContain(".steam/runs");
+        assertThat(git(repo, "ls-files", ".steam").lines()).containsExactlyInAnyOrderElementsOf(configFiles);
+    }
+
+    @Test
+    void persistDesignProposalRejectsSymlinkedIgnoreFile() throws Exception {
+        Path repo = tempDir.resolve("design-ignore-symlink-repo");
+        OrchestratorEngine engine = bareEngine(repo);
+        Path runs = Files.createDirectories(repo.resolve(".steam/runs"));
+        Path outside = Files.writeString(tempDir.resolve("outside.gitignore"), "keep\n");
+        Path ignoreLink = runs.resolve(".gitignore");
+        try {
+            Files.createSymbolicLink(ignoreLink, outside);
+        } catch (UnsupportedOperationException | IOException ex) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "symlinks unsupported: " + ex);
+        }
+
+        assertThatThrownBy(() -> engine.persistDesignProposal("run-1", "task-1", "# design"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining(".gitignore");
+        assertThat(Files.isSymbolicLink(ignoreLink)).isTrue();
+        assertThat(Files.readString(outside)).isEqualTo("keep\n");
+        assertThat(runs.resolve("run-1")).doesNotExist();
+    }
+
+    @Test
     void persistDesignProposalRejectsSymlinkedRunsDirectory() throws Exception {
         Path repo = tempDir.resolve("design-symlink-repo");
         Files.createDirectories(repo);

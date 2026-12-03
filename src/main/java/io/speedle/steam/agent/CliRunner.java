@@ -236,7 +236,7 @@ public final class CliRunner {
         List<String> tools = IsolationPolicy.effectiveDeniedTools(spec);
         switch (IsolationPolicy.key(spec)) {
             case "claude" -> {
-                String token = IsolationPolicy.claudeDisallowedTools(commands, tools);
+                String token = IsolationPolicy.claudeDisallowedTools(commands, tools, xdgConfigHome);
                 return token == null ? List.of() : List.of(token);
             }
             case "agy" -> {

@@ -94,7 +94,7 @@ steam
 
 ## Worker 隔离
 
-Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
+Worker（`CODE` 阶段）不会继承 `GH_TOKEN`、`AWS_*`、`NPM_TOKEN`、`SSH_AUTH_SOCK` 等宿主机凭据，并受禁用清单约束：破坏性的 Git/GitHub 操作、嵌套启动 Agent CLI、修改宿主机配置文件。`DEEPSEEK_API_KEY` 对所有子进程都会移除。内置 CLI 保留各自的认证变量；需要更多变量时，可在 `agents.json` 中设置 `passEnv`、使用 `STEAM_PASS_ENV=NAME,PREFIX_*`，或为单个 Agent 设置 `"envScrub": "OFF"`。`claude`、`agy`、`gemini` 使用原生禁用参数，`codex` 依赖沙箱，其余 CLI 使用 Prompt 约束。项目级 `.steam/agents.json` 只能追加禁用规则，其中的 `envScrub`、`passEnv` 与空禁用清单会被忽略。这些措施是纵深防御，不是安全边界。`steam agents` 会显示各 Agent 的隔离状态。详见 [docs/agents.md](docs/agents.md#isolation)。
 
 ## 核心特性
 

@@ -84,7 +84,11 @@ class WorkerIsolationArgvTest {
         assertThat(deny).hasSize(1);
         assertThat(deny.getFirst()).startsWith("--disallowedTools=")
                 .contains("Bash(gh pr merge:*)", "Bash(git push --force:*)", "Bash(claude)", "Bash(claude:*)",
-                        "Edit(~/.ssh/**)", "Read(~/.claude/settings.json*)", "Bash(git push * main)");
+                        "Edit(~/.ssh/**)", "Read(~/.claude/settings.json*)"
+                        , "Bash(git push origin main:*)", "Bash(git push origin HEAD:master:*)",
+                        "Bash(git push origin --delete:*)", "Bash(gh auth:*)", "Read(~/.config/gh/**)",
+                        "Read(~/.docker/**)", "Read(~/.kube/**)", "Read(~/.config/gcloud/**)");
+        assertThat(deny.getFirst()).doesNotContain("Bash(git push * ");
         assertThat(args.indexOf(deny.getFirst())).isLessThan(args.indexOf("-p"));
         assertThat(args).contains("--allowedTools", "Read,Edit,Write,Glob,Grep,Bash");
     }
@@ -189,6 +193,45 @@ class WorkerIsolationArgvTest {
             if (value.length() > 12) {
                 assertThat(text).doesNotContain(value);
             }
+        }
+    }
+
+    @Test
+    void claudeNeverReceivesInteriorWildcardRules() {
+        String token = IsolationPolicy.claudeDisallowedTools(IsolationPolicy.DEFAULT_DENY_COMMANDS,
+                IsolationPolicy.DEFAULT_DENIED_TOOLS, null);
+        for (String rule : token.substring("--disallowedTools=".length()).split(",")) {
+            if (rule.startsWith("Bash(")) {
+                String body = rule.substring(5, rule.length() - 1);
+                assertThat(body.indexOf('*')).as(rule).isIn(-1, body.length() - 1);
+                if (body.endsWith("*")) {
+                    assertThat(body).as(rule).endsWith(":*");
+                }
+            }
+        }
+    }
+
+    @Test
+    void claudeAddsXdgConfigRulesAndOtherCliTranslationsKeepInteriorWildcards() {
+        String token = IsolationPolicy.claudeDisallowedTools(List.of(), IsolationPolicy.DEFAULT_DENIED_TOOLS, "/x/cfg");
+        assertThat(token).contains("Read(//x/cfg/gh/**)", "Read(//x/cfg/gcloud/**)", "Edit(//x/cfg/**)");
+        assertThat(IsolationPolicy.agySettingsJson(IsolationPolicy.DEFAULT_DENY_COMMANDS, List.of(), "/h", null))
+                .contains("command(git push * main)", "command(gh auth*)");
+        assertThat(IsolationPolicy.geminiPolicyToml(IsolationPolicy.DEFAULT_DENY_COMMANDS,
+                IsolationPolicy.DEFAULT_DENIED_TOOLS, "/h", "/x/cfg"))
+                .contains("commandRegex = \"^git push .* main$\"", "/x/cfg/gh/.*", "/h/\\\\.docker/.*");
+    }
+
+    @Test
+    void googleCliPassListsKeepApplicationDefaultCredentials() {
+        for (String id : List.of("gemini", "agy")) {
+            AgentSpec spec = spec(id);
+            java.util.Map<String, String> env = new java.util.HashMap<>();
+            env.put("GOOGLE_APPLICATION_CREDENTIALS", "synthetic-not-a-secret");
+            env.put("GOOGLE_CLOUD_QUOTA_PROJECT", "synthetic");
+            env.put("AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret");
+            IsolationPolicy.scrubWorkerEnvironment(spec, env);
+            assertThat(env).as(id).containsOnlyKeys("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_QUOTA_PROJECT");
         }
     }
 }

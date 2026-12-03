@@ -126,27 +126,67 @@ public final class IsolationPolicy {
 
     // ---- Claude Code -------------------------------------------------------------------------
 
-    /** Single {@code --disallowedTools=a,b,c} token, or {@code null} when nothing is denied. */
-    public static String claudeDisallowedTools(List<String> commands, List<String> tools) {
+    /**
+     * Claude Code rules that express the interior-wildcard defaults (pushes to a default branch,
+     * remote branch deletion, force flags after a remote) as well-formed {@code prefix:*} rules for
+     * the {@code origin} remote. Other CLIs and the prompt guardrail use the general patterns.
+     */
+    static final List<String> CLAUDE_EXTRA_BASH_RULES = buildClaudeExtraRules();
+
+    private static List<String> buildClaudeExtraRules() {
+        List<String> out = new ArrayList<>();
+        for (String flag : List.of("--force", "-f", "--force-with-lease", "--delete", "-d")) {
+            out.add("Bash(git push origin " + flag + ":*)");
+        }
+        for (String branch : List.of("main", "master")) {
+            for (String ref : List.of(branch, "HEAD:" + branch, "refs/heads/" + branch,
+                    "HEAD:refs/heads/" + branch)) {
+                out.add("Bash(git push origin " + ref + ":*)");
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * Single {@code --disallowedTools=a,b,c} token, or {@code null} when nothing is denied. Command
+     * patterns with a wildcard that is not trailing cannot be written in Claude's {@code prefix:*}
+     * grammar and are skipped; {@link #CLAUDE_EXTRA_BASH_RULES} and the prompt guardrail cover them.
+     */
+    public static String claudeDisallowedTools(List<String> commands, List<String> tools,
+                                               String xdgConfigHome) {
         List<String> rules = new ArrayList<>();
         for (String command : commands) {
-            rules.add(claudeBashRule(command));
+            String rule = claudeBashRule(command);
+            if (rule != null) {
+                rules.add(rule);
+            }
+        }
+        if (!commands.isEmpty()) {
+            rules.addAll(CLAUDE_EXTRA_BASH_RULES);
         }
         rules.addAll(tools);
+        if (xdgConfigHome != null && !xdgConfigHome.isBlank() && xdgConfigHome.startsWith("/")) {
+            for (String tool : tools) {
+                String kind = toolKind(tool);
+                String arg = kind == null ? "" : toolArgument(tool);
+                if (arg.startsWith("~/.config/")) {
+                    rules.add(kind + "(/" + slash(xdgConfigHome) + arg.substring("~/.config".length()) + ")");
+                }
+            }
+        }
         if (rules.isEmpty()) {
             return null;
         }
         return "--disallowedTools=" + String.join(",", new LinkedHashSet<>(rules));
     }
 
+    /** {@code null} when the pattern cannot be expressed as a literal or a trailing-wildcard prefix. */
     static String claudeBashRule(String pattern) {
         if (pattern.endsWith("*")) {
             String prefix = pattern.substring(0, pattern.length() - 1).trim();
-            if (!prefix.isEmpty() && !prefix.contains("*")) {
-                return "Bash(" + prefix + ":*)";
-            }
+            return prefix.isEmpty() || prefix.contains("*") ? null : "Bash(" + prefix + ":*)";
         }
-        return "Bash(" + pattern + ")";
+        return pattern.contains("*") ? null : "Bash(" + pattern + ")";
     }
 
     // ---- Antigravity (agy) -------------------------------------------------------------------

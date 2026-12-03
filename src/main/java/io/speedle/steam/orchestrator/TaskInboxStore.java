@@ -12,14 +12,17 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 
@@ -29,9 +32,12 @@ public final class TaskInboxStore {
     private static final String INBOX_SUFFIX = ".inbox.md";
     private static final String ACK_SUFFIX = ".inbox-ack.md";
     private static final Pattern ID = Pattern.compile("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}");
-    private static final Pattern MESSAGE = Pattern.compile("^(\\d+)\\. (\\S+) (.+)$");
-    private static final Pattern ACK = Pattern.compile("^ACK\\s+(\\d+)\\s+(\\S+)\\s*(.*)$",
+    // Keep older directives visible and sequenced, but never accept an unbound ACK for one.
+    private static final Pattern MESSAGE = Pattern.compile(
+            "^(\\d+)\\. (\\S+) (?:\\[token:([0-9a-f]{16})\\] )?(.+)$");
+    private static final Pattern ACK = Pattern.compile("^ACK\\s+(\\d+)\\s+([0-9a-f]{16})\\s+(\\S+)(?:\\s+(.*))?$",
             Pattern.CASE_INSENSITIVE);
+    private static final SecureRandom RANDOM = new SecureRandom();
     // FileChannel rejects overlapping locks in the same JVM, even across store instances.
     private static final Object[] JVM_LOCKS = IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
 
@@ -46,6 +52,8 @@ public final class TaskInboxStore {
     public record InboxStatus(String runId, String taskId, Path inboxPath, Path ackPath,
                               List<InboxMessage> messages, Map<Integer, InboxAck> acks,
                               List<InboxMessage> pending) {}
+
+    private record StoredMessage(InboxMessage message, String token) {}
 
     public void startRun(String runId, List<String> taskIds) throws IOException {
         validateId(runId, "runId");
@@ -80,34 +88,36 @@ public final class TaskInboxStore {
         if (text.isBlank()) {
             throw new IllegalArgumentException("Inbox instruction must not be blank.");
         }
-        Path run = runDirectory(runId, true);
-        return withTaskLock(run, taskId, () -> {
-            Path path = run.resolve(taskId + INBOX_SUFFIX);
-            String content = readFile(path);
+        Path path = inboxPath(runId, taskId);
+        return lockTask(path.getParent(), taskId, () -> {
+            String content = readRequiredFile(path);
             int sequence = Math.incrementExact(parseMessages(content).stream()
-                    .mapToInt(InboxMessage::sequence).max().orElse(0));
+                    .mapToInt(entry -> entry.message().sequence()).max().orElse(0));
             InboxMessage message = new InboxMessage(sequence, Instant.now(), text);
+            byte[] token = new byte[8];
+            RANDOM.nextBytes(token);
             atomicWrite(path, newlineTerminated(content) + sequence + ". " + message.timestampUtc()
-                    + " " + text + "\n");
+                    + " [token:" + HexFormat.of().formatHex(token) + "] " + text + "\n");
             return message;
         });
     }
 
     public InboxStatus status(String runId, String taskId) throws IOException {
-        validateId(taskId, "taskId");
-        return readStatus(runDirectory(runId, false), runId, taskId);
+        return readStatus(inboxPath(runId, taskId), runId, taskId);
     }
 
     public Path inboxPath(String runId, String taskId) throws IOException {
         validateId(taskId, "taskId");
-        return runDirectory(runId, false).resolve(taskId + INBOX_SUFFIX);
+        Path path = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
+        requireRegularFile(path);
+        if (Files.notExists(path, NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Unknown inbox task: " + taskId + " (run " + runId + ")");
+        }
+        return path;
     }
 
     public List<InboxStatus> statuses(String runId) throws IOException {
-        Path run = runDirectory(runId, false);
-        if (Files.notExists(run, NOFOLLOW_LINKS)) {
-            throw new IllegalArgumentException("Unknown inbox run: " + runId);
-        }
+        Path run = registeredRun(runId);
         TreeSet<String> taskIds = new TreeSet<>();
         try (var files = Files.newDirectoryStream(run, "*" + INBOX_SUFFIX)) {
             for (Path path : files) {
@@ -118,62 +128,59 @@ public final class TaskInboxStore {
         }
         var result = new ArrayList<InboxStatus>();
         for (String taskId : taskIds) {
-            result.add(readStatus(run, runId, taskId));
+            result.add(readStatus(run.resolve(taskId + INBOX_SUFFIX), runId, taskId));
         }
         return List.copyOf(result);
     }
 
-    /** Workers whose native sandbox blocks the ACK file can report exact ACK lines in stdout. */
-    void recordReportedAcks(String runId, String taskId, String output) throws IOException {
-        Map<Integer, InboxAck> reported = parseAcks(output);
-        if (reported.isEmpty()) return;
-        validateId(taskId, "taskId");
-        Path run = runDirectory(runId, false);
-        withTaskLock(run, taskId, () -> {
-            InboxStatus status = readStatus(run, runId, taskId);
-            StringBuilder additions = new StringBuilder();
-            for (InboxMessage message : status.pending()) {
-                InboxAck ack = reported.get(message.sequence());
-                if (ack != null) {
-                    additions.append("ACK ").append(ack.sequence()).append(' ')
-                            .append(singleLine(ack.timestampText())).append(' ')
-                            .append(singleLine(ack.summary())).append('\n');
-                }
-            }
-            if (!additions.isEmpty()) {
-                atomicWrite(status.ackPath(), newlineTerminated(readFile(status.ackPath())) + additions);
-            }
-            return null;
-        });
+    /** Serialize a final status check and integration with concurrent directive appends. */
+    public <T> T withTaskLock(String runId, String taskId, Supplier<T> action) throws IOException {
+        Path path = inboxPath(runId, taskId);
+        return lockTask(path.getParent(), taskId, action::get);
     }
 
-    private static InboxStatus readStatus(Path run, String runId, String taskId) throws IOException {
-        Path inbox = run.resolve(taskId + INBOX_SUFFIX);
-        Path ack = run.resolve(taskId + ACK_SUFFIX);
-        List<InboxMessage> messages = parseMessages(readFile(inbox));
-        Map<Integer, InboxAck> acks = Map.copyOf(parseAcks(readFile(ack)));
+    private Path registeredRun(String runId) throws IOException {
+        Path run = runDirectory(runId, false);
+        if (Files.notExists(run, NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Unknown inbox run: " + runId);
+        }
+        return run;
+    }
+
+    private static InboxStatus readStatus(Path inbox, String runId, String taskId) throws IOException {
+        Path ack = inbox.resolveSibling(taskId + ACK_SUFFIX);
+        List<StoredMessage> entries = parseMessages(readRequiredFile(inbox));
+        Map<Integer, String> tokens = new LinkedHashMap<>();
+        entries.forEach(entry -> tokens.put(entry.message().sequence(), entry.token()));
+        List<InboxMessage> messages = entries.stream().map(StoredMessage::message).toList();
+        Map<Integer, InboxAck> acks = Map.copyOf(parseAcks(readFile(ack), tokens));
         return new InboxStatus(runId, taskId, inbox, ack, messages, acks,
                 messages.stream().filter(message -> !acks.containsKey(message.sequence())).toList());
     }
 
-    private static List<InboxMessage> parseMessages(String content) throws IOException {
+    private static List<StoredMessage> parseMessages(String content) throws IOException {
         try {
             return content.lines().map(MESSAGE::matcher).filter(m -> m.matches())
-                    .map(m -> new InboxMessage(Integer.parseInt(m.group(1)), Instant.parse(m.group(2)), m.group(3)))
+                    .map(m -> new StoredMessage(
+                            new InboxMessage(Integer.parseInt(m.group(1)), Instant.parse(m.group(2)), m.group(4)),
+                            m.group(3)))
                     .toList();
         } catch (NumberFormatException | DateTimeParseException e) {
             throw new IOException("Malformed numbered inbox directive", e);
         }
     }
 
-    private static Map<Integer, InboxAck> parseAcks(String content) {
+    private static Map<Integer, InboxAck> parseAcks(String content, Map<Integer, String> tokens) {
         Map<Integer, InboxAck> acks = new LinkedHashMap<>();
         content.lines().map(ACK::matcher).filter(m -> m.matches()).forEach(m -> {
             try {
                 int sequence = Integer.parseInt(m.group(1));
-                acks.put(sequence, new InboxAck(sequence, m.group(2), m.group(3)));
-            } catch (NumberFormatException ignored) {
-                // Ignore ACK numbers outside the representable range.
+                if (m.group(2).equals(tokens.get(sequence))) {
+                    Instant.parse(m.group(3));
+                    acks.put(sequence, new InboxAck(sequence, m.group(3), m.group(4) == null ? "" : m.group(4)));
+                }
+            } catch (NumberFormatException | DateTimeParseException ignored) {
+                // Ignore malformed ACKs.
             }
         });
         return acks;
@@ -231,11 +238,17 @@ public final class TaskInboxStore {
     }
 
     private static String readFile(Path path) throws IOException {
+        try {
+            return readRequiredFile(path);
+        } catch (NoSuchFileException ignored) {
+            return "";
+        }
+    }
+
+    private static String readRequiredFile(Path path) throws IOException {
         requireRegularFile(path);
         try (var in = Files.newInputStream(path, NOFOLLOW_LINKS)) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (NoSuchFileException ignored) {
-            return "";
         }
     }
 
@@ -250,7 +263,7 @@ public final class TaskInboxStore {
         }
     }
 
-    private static <T> T withTaskLock(Path run, String taskId, IoAction<T> action) throws IOException {
+    private static <T> T lockTask(Path run, String taskId, IoAction<T> action) throws IOException {
         Path lockPath = run.resolve(taskId + ".inbox.lock");
         // Case-fold the mutex index for case-insensitive filesystems.
         int stripe = Math.floorMod(lockPath.toString().toLowerCase(Locale.ROOT).hashCode(),

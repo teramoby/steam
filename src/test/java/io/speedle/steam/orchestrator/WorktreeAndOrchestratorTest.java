@@ -28,6 +28,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class WorktreeAndOrchestratorTest {
 
@@ -149,8 +151,11 @@ class WorktreeAndOrchestratorTest {
                 .doesNotContain("[plan:alpha]", "[review:beta]", "[review:alpha]", "[race:alpha]");
     }
 
-    @Test
-    void deliversMidRunDirectiveInAnotherCodeRoundBeforeIndependentReview() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"true, true", "false, true", "false, false"})
+    void deliversMidRunDirectiveAndRequiresIndependentReviewEvenWithoutADiff(
+            boolean editFiles, boolean crossReview
+    ) throws Exception {
         Path repo = Files.createDirectory(tempDir.resolve("inbox-repo"));
         initRepo(repo);
         Path waiting = tempDir.resolve("waiting");
@@ -158,30 +163,38 @@ class WorktreeAndOrchestratorTest {
         Path coder = writeExecutable(tempDir.resolve("inbox-coder"), """
                 #!/bin/sh
                 prompt=$(/bin/cat)
+                runs="%s/.steam/runs"
+                inbox="$runs/$(cat "$runs/latest-run.txt")/task-1.inbox.md"
                 if printf '%%s' "$prompt" | grep -q 'UNACKNOWLEDGED DIRECTIVES TO ADDRESS'; then
                   printf '%%s' "$prompt" | grep -q '1. Include the final header' || exit 1
-                  test -f result.txt || exit 1
-                  printf 'FINAL HEADER\\n' >> result.txt
-                  printf 'ACK 1 2026-01-01T00:00:00Z Added header\\n'
+                  if %s; then
+                    test -f result.txt || exit 1
+                    printf 'FINAL HEADER\\n' >> result.txt
+                  fi
+                  token=$(sed -n 's/.*\\[token:\\([0-9a-f]*\\)\\].*/\\1/p' "$inbox")
+                  test -n "$token" || exit 1
+                  printf 'ACK 1 %%s 2026-01-01T00:00:00Z Checked header\\n' "$token" >> "${inbox%%.inbox.md}.inbox-ack.md"
                 else
                   printf '%%s' "$prompt" | grep -q 'before commits, and before finishing' || exit 1
                   printf '%%s' "$prompt" | grep -q 'task-1.inbox-ack.md' || exit 1
-                  printf 'first round\\n' > result.txt
+                  if %s; then printf 'first round\\n' > result.txt; fi
                   touch "%s"
                   until test -f "%s"; do sleep 0.05; done
+                  token=$(sed -n 's/.*\\[token:\\([0-9a-f]*\\)\\].*/\\1/p' "$inbox")
+                  printf 'ACK 1 %%s 2026-01-01T00:00:00Z Ignored stdout ACK\\n' "$token"
                 fi
-                """.formatted(waiting, release));
+                """.formatted(repo, editFiles, editFiles, waiting, release));
         Path reviewer = writeExecutable(tempDir.resolve("inbox-reviewer"), """
                 #!/bin/sh
                 prompt=$(/bin/cat)
-                printf '%s' "$prompt" | grep -q 'Coordinator directives' || exit 1
-                printf '%s' "$prompt" | grep -q '+FINAL HEADER' || exit 1
+                printf '%%s' "$prompt" | grep -q 'Coordinator directives' || exit 1
+                printf '%%s' "$prompt" | grep -q '%s' || exit 1
                 echo '{"decision":"APPROVE","summary":"Reviewed final header","issues":[]}'
-                """);
+                """.formatted(editFiles ? "+FINAL HEADER" : "There is no diff."));
         AgentSpec alpha = agent("alpha", "vendor-a", coder, Map.of(TaskPhase.CODE, 99));
         AgentSpec beta = agent("beta", "vendor-b", reviewer, Map.of(TaskPhase.REVIEW, 99));
         var engine = engine(repo, tempDir.resolve("inbox-cooldowns.json"), alpha, beta);
-        var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, true, true,
+        var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, crossReview, true,
                 1, 1, 2, true, Duration.ofSeconds(10));
         var store = new TaskInboxStore(repo);
         try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -197,11 +210,23 @@ class WorktreeAndOrchestratorTest {
                 Files.createFile(release);
             }
             var outcome = future.get(15, TimeUnit.SECONDS);
-            assertThat(outcome.allSucceeded()).isTrue();
-            assertThat(record(outcome, "task-1").failoverTrail()).containsExactly("alpha:ok", "alpha:ok", "beta:ok");
+            var task = record(outcome, "task-1");
+            assertThat(outcome.allSucceeded()).isEqualTo(crossReview);
+            assertThat(task.approved()).isEqualTo(crossReview);
+            assertThat(task.merged()).isEqualTo(crossReview);
+            if (crossReview) {
+                assertThat(task.failoverTrail()).containsExactly("alpha:ok", "alpha:ok", "beta:ok");
+            } else {
+                assertThat(task.failoverTrail()).containsExactly("alpha:ok", "alpha:ok");
+                assertThat(task.summary()).contains("Independent review is required");
+            }
             assertThat(outcome.finalAnswer()).contains("1 ACKed, 0 pending");
         }
-        assertThat(repo.resolve("result.txt")).content().isEqualTo("first round\nFINAL HEADER\n");
+        if (editFiles) {
+            assertThat(repo.resolve("result.txt")).content().isEqualTo("first round\nFINAL HEADER\n");
+        } else {
+            assertThat(repo.resolve("result.txt")).doesNotExist();
+        }
         assertCleanRepo(repo);
     }
 

@@ -101,9 +101,13 @@ class SteamReplRulesTest {
                 "task-1 (1 pending)", "task-2 (0 pending)", "Keep local changes [PENDING]");
         var status = store.status("run-1", "task-1");
         assertThat(status.pending()).hasSize(1);
-        Files.writeString(status.ackPath(), "ACK 1 2026-01-01T00:00:00Z retained\n");
+        var token = java.util.regex.Pattern.compile("\\[token:([0-9a-f]{16})\\]")
+                .matcher(Files.readString(status.inboxPath())).results().findFirst().orElseThrow().group(1);
+        Files.writeString(status.ackPath(), "ACK 1 " + token + " 2026-01-01T00:00:00Z retained\n");
         assertThat(drive(repl, "/inbox task-1\n")).contains("task-1 (0 pending)", "ACK", "retained")
                 .doesNotContain("task-2");
+        assertThat(drive(repl, "/tell typo-task Keep local changes\n/inbox typo-task\n")).doesNotContain("Sent directive");
+        assertThat(status.inboxPath().resolveSibling("typo-task.inbox.md")).doesNotExist();
     }
 
     @Test

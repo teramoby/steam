@@ -4,12 +4,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.speedle.steam.orchestrator.TaskInboxStore.InboxMessage;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -52,23 +58,68 @@ class TaskInboxStoreTest {
     @Test
     void sanitizesDirectivesAndUsesLatestAckForEachSequence() throws Exception {
         var store = new TaskInboxStore(workspace);
+        store.startRun("run", List.of("task"));
+        var ackPath = store.status("run", "task").ackPath();
+        Files.writeString(ackPath, """
+                ACK 1 2026-01-01T00:00:00Z pre-existing
+                ACK 1 0000000000000000 2026-01-01T00:00:00Z wrong token
+                """);
         var first = store.append("run", "task", "one\r\n\tline\u2028with\u001bcontrols");
         var second = store.append("run", "task", "second");
         var third = store.append("run", "task", "third");
-        var ackPath = store.status("run", "task").ackPath();
+        var unacked = store.status("run", "task");
+        assertThat(unacked.acks()).isEmpty();
+        assertThat(unacked.pending()).containsExactly(first, second, third);
+
+        var tokens = Pattern.compile("\\[token:([0-9a-f]{16})\\]")
+                .matcher(Files.readString(unacked.inboxPath())).results().map(m -> m.group(1)).toList();
+        assertThat(tokens).hasSize(3).doesNotHaveDuplicates();
         Files.writeString(ackPath, """
                 ignore this
-                ACK 1 first-time original
-                ack 1 latest-time corrected summary
-                ACK 3 third-time
-                ACK 999999999999 invalid-number
-                """);
+                ACK 1 %1$s 2026-01-01T00:00:00Z original
+                ack 1 %1$s 2026-01-01T00:00:01Z corrected summary
+                ACK 1 %2$s 2026-01-01T00:00:02Z mismatched token
+                ACK 2 %2$s not-a-timestamp
+                ACK 3 %3$s 2026-01-01T00:00:00Z
+                ACK 999999999999 %1$s 2026-01-01T00:00:00Z invalid-number
+                """.formatted(tokens.get(0), tokens.get(1), tokens.get(2)));
         var status = store.status("run", "task");
         assertThat(first.instruction()).isEqualTo("one line with controls");
         assertThat(status.messages()).containsExactly(first, second, third);
         assertThat(status.acks()).containsOnlyKeys(1, 3);
-        assertThat(status.acks().get(1)).isEqualTo(new TaskInboxStore.InboxAck(1, "latest-time", "corrected summary"));
+        assertThat(status.acks().get(1)).isEqualTo(
+                new TaskInboxStore.InboxAck(1, "2026-01-01T00:00:01Z", "corrected summary"));
         assertThat(status.pending()).containsExactly(second);
+    }
+
+    @Test
+    void appendCannotLandBetweenFinalPendingCheckAndIntegration() throws Exception {
+        var store = new TaskInboxStore(workspace);
+        store.startRun("run", List.of("task"));
+        var startingAppend = new CountDownLatch(1);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<InboxMessage> append = store.withTaskLock("run", "task", () -> {
+                try {
+                    assertThat(store.status("run", "task").pending()).isEmpty();
+                    var future = pool.submit(() -> {
+                        startingAppend.countDown();
+                        return new TaskInboxStore(workspace).append("run", "task", "Late directive");
+                    });
+                    assertThat(startingAppend.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThatThrownBy(() -> future.get(150, TimeUnit.MILLISECONDS))
+                            .isInstanceOf(TimeoutException.class);
+                    assertThat(store.status("run", "task").pending()).isEmpty();
+                    return future;
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            });
+            InboxMessage sent = append.get(5, TimeUnit.SECONDS);
+            assertThat(store.status("run", "task").pending()).containsExactly(sent);
+        }
     }
 
     @Test

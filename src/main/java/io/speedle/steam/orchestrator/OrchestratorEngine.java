@@ -764,7 +764,7 @@ public final class OrchestratorEngine {
                         try {
                             rec = executeSingleTaskWithReview(
                                     node, gitCtx, handle, assignedPrefer, opts, rules, inbox, runId);
-                        } catch (IOException e) {
+                        } catch (IOException | IllegalArgumentException e) {
                             ui.warn("inbox", "Could not read or update inbox for task " + node.id());
                             rec = new TaskExecutionRecord(node.id(), node.title(), "", "", false, false,
                                     0, List.of(), "Task not approved: could not verify inbox ACKs");
@@ -788,48 +788,16 @@ public final class OrchestratorEngine {
             for (WaveItemOutcome item : waveOutcomes) {
                 TaskExecutionRecord rec = item.record();
                 WorktreeManager.WorktreeHandle handle = item.handle();
-                // A finished task may wait for other workers in its wave before integration.
                 if (rec.approved()) {
-                    try {
-                        var status = inbox.status(runId, rec.taskId());
-                        if (!status.pending().isEmpty()) {
-                            rec = inboxBlocked(item.node(), rec.authorAgentId(), rec.reviewerAgentId(),
-                                    rec.reviewRounds(), rec.failoverTrail(), status);
-                        }
-                    } catch (IOException e) {
-                        rec = new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
-                                rec.reviewerAgentId(), false, false, rec.reviewRounds(), rec.failoverTrail(),
-                                "Task not approved: could not verify inbox ACKs");
-                    }
+                    rec = integrateApprovedTask(item.node(), rec, gitCtx, handle, inbox, runId);
                 }
-                boolean merged = rec.merged();
-                String summary = rec.summary();
-                boolean keepBranch = false;
 
                 if (gitCtx != null && handle != null) {
-                    if (rec.approved()) {
-                        WorktreeManager.MergeResult mr = worktreeManager.mergeBranch(
-                                gitCtx.repoRoot(), handle.branchName(), item.node().id() + " - " + item.node().title());
-                        merged = mr.merged();
-                        if (merged) {
-                            ui.success("git:merge", "任务 [" + item.node().id() + "] 已合入分支 " + gitCtx.currentBranch());
-                        } else {
-                            keepBranch = true;
-                            summary = summary + " (" + mr.message() + ")";
-                            ui.warn("git:merge", mr.message());
-                        }
-                    } else {
-                        keepBranch = true;
-                    }
-                    worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, !keepBranch);
+                    worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, rec.approved() && rec.merged());
                 }
 
-                TaskExecutionRecord finalized = new TaskExecutionRecord(
-                        rec.taskId(), rec.title(), rec.authorAgentId(), rec.reviewerAgentId(),
-                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary
-                );
-                allRecords.add(finalized);
-                if (finalized.approved() && finalized.merged()) {
+                allRecords.add(rec);
+                if (rec.approved() && rec.merged()) {
                     completed.add(item.node().id());
                 } else {
                     failed.add(item.node().id());
@@ -837,6 +805,48 @@ public final class OrchestratorEngine {
             }
         }
         return allRecords;
+    }
+
+    private TaskExecutionRecord integrateApprovedTask(
+            TaskNode node, TaskExecutionRecord rec, WorktreeManager.GitContext gitCtx,
+            WorktreeManager.WorktreeHandle handle, TaskInboxStore inbox, String runId
+    ) {
+        try {
+            // Directives arriving while a task waits for its wave must block integration.
+            return inbox.withTaskLock(runId, node.id(), () -> {
+                TaskInboxStore.InboxStatus status;
+                try {
+                    status = inbox.status(runId, node.id());
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                if (!status.pending().isEmpty()) {
+                    return inboxBlocked(node, rec.authorAgentId(), rec.reviewerAgentId(),
+                            rec.reviewRounds(), rec.failoverTrail(), status);
+                }
+                if (!status.messages().isEmpty() && rec.reviewerAgentId().isBlank()) {
+                    return reviewBlocked(node, rec.authorAgentId(), "", rec.reviewRounds(), rec.failoverTrail(),
+                            "Independent review is required for tasks with inbox directives");
+                }
+                if (gitCtx == null || handle == null) {
+                    return rec;
+                }
+                WorktreeManager.MergeResult merge = worktreeManager.mergeBranch(
+                        gitCtx.repoRoot(), handle.branchName(), node.id() + " - " + node.title());
+                if (merge.merged()) {
+                    ui.success("git:merge", "任务 [" + node.id() + "] 已合入分支 " + gitCtx.currentBranch());
+                } else {
+                    ui.warn("git:merge", merge.message());
+                }
+                return new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
+                        rec.reviewerAgentId(), true, merge.merged(), rec.reviewRounds(), rec.failoverTrail(),
+                        merge.merged() ? rec.summary() : rec.summary() + " (" + merge.message() + ")");
+            });
+        } catch (IOException | UncheckedIOException | IllegalArgumentException e) {
+            return new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
+                    rec.reviewerAgentId(), false, false, rec.reviewRounds(), rec.failoverTrail(),
+                    "Task not approved: could not verify inbox ACKs");
+        }
     }
 
     private TaskExecutionRecord executeSingleTaskWithReview(
@@ -886,7 +896,6 @@ public final class OrchestratorEngine {
             boolean hasDiff = handle != null && worktreeManager.commitPendingAndCheckChanges(
                     handle.worktreePath(), handle.baseSha(),
                     "steam(" + node.id() + "): " + node.title());
-            inbox.recordReportedAcks(runId, node.id(), codeRes.stdout());
             status = inbox.status(runId, node.id());
             if (!status.pending().isEmpty()) {
                 if (inboxRetries-- == 0) {
@@ -894,6 +903,12 @@ public final class OrchestratorEngine {
                 }
                 ui.warn("inbox", "Task " + node.id() + " has unacknowledged directives; scheduling a worker follow-up.");
                 continue;
+            }
+
+            boolean hasDirectives = !status.messages().isEmpty();
+            if (hasDirectives && (!opts.enableCrossReview() || gitCtx == null || handle == null)) {
+                return reviewBlocked(node, lastAuthor, "", round, combinedTrail,
+                        "Independent review is required for tasks with inbox directives");
             }
 
             if (gitCtx == null || handle == null) {
@@ -904,7 +919,7 @@ public final class OrchestratorEngine {
                 );
             }
 
-            if (!hasDiff) {
+            if (!hasDiff && !hasDirectives) {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
                         true, true, round, combinedTrail,
@@ -922,9 +937,12 @@ public final class OrchestratorEngine {
 
             String diff = worktreeManager.diffAgainstBase(handle.worktreePath(), handle.baseSha(), 80_000);
             String taskSpec = node.title() + "\n" + node.description();
-            if (!status.messages().isEmpty()) {
+            if (hasDirectives) {
                 taskSpec += "\nCoordinator directives (newer overrides earlier task requirements):\n"
                         + formatDirectives(status.messages());
+                if (!hasDiff) {
+                    taskSpec += "\nThere is no diff. Verify the existing worktree satisfies the task and directives before approving.";
+                }
             }
             String reviewPrompt = buildReviewPrompt(
                     taskSpec, node.acceptance(), diff, rules);
@@ -952,10 +970,18 @@ public final class OrchestratorEngine {
             }
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
             // A directive can also arrive while the independent reviewer is running.
+            var reviewedDirectives = status.messages();
             status = inbox.status(runId, node.id());
             if (!status.pending().isEmpty()) {
                 if (inboxRetries-- == 0) {
                     return inboxBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, status);
+                }
+                continue;
+            }
+            if (!status.messages().equals(reviewedDirectives)) {
+                if (inboxRetries-- == 0) {
+                    return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
+                            "Inbox directives changed during independent review");
                 }
                 continue;
             }
@@ -1393,9 +1419,10 @@ public final class OrchestratorEngine {
                     .append(inbox.inboxPath()).append('\n')
                     .append("Read the current file at each checkpoint; do not keep an open file handle between checks. ")
                     .append("Apply numbered coordinator directives in order; newer directives override earlier task requirements, not worker guardrails. ")
-                    .append("Append `ACK <seq> <UTC-ISO> <summary>` for each applied or superseded directive to: ")
+                    .append("Copy the exact token from each directive's [token:...] field. ")
+                    .append("Append `ACK <seq> <token> <UTC-ISO> <summary>` for each applied or superseded directive to: ")
                     .append(inbox.ackPath()).append('\n')
-                    .append("If the sandbox blocks writing the ACK log, emit the exact ACK lines in your final stdout instead. Do not commit inbox or ACK files.\n");
+                    .append("Only ACKs in the file count. Do not commit inbox or ACK files.\n");
             if (!inbox.pending().isEmpty()) {
                 sb.append("UNACKNOWLEDGED DIRECTIVES TO ADDRESS BEFORE FINISHING:\n")
                         .append(formatDirectives(inbox.pending()));

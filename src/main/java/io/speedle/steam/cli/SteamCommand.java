@@ -779,9 +779,16 @@ public final class SteamCommand implements Callable<Integer> {
         @Override
         public Integer call() throws IOException {
             var store = options.store(spec);
-            String runId = store.resolveRunId(options.runId);
-            Path path = store.inboxPath(runId, taskId);
-            var sent = store.append(runId, taskId, String.join(" ", message));
+            String runId;
+            Path path;
+            TaskInboxStore.InboxMessage sent;
+            try {
+                runId = store.resolveRunId(options.runId);
+                path = store.inboxPath(runId, taskId);
+                sent = store.append(runId, taskId, String.join(" ", message));
+            } catch (IllegalArgumentException e) {
+                return inboxInputError(spec, e);
+            }
             var out = spec.commandLine().getOut();
             out.println(options.json(spec) ? JSON.writeValueAsString(Map.of(
                     "runId", runId, "taskId", taskId, "sequence", sent.sequence(),
@@ -802,8 +809,14 @@ public final class SteamCommand implements Callable<Integer> {
         @Override
         public Integer call() throws IOException {
             var store = options.store(spec);
-            String runId = store.resolveRunId(options.runId);
-            var statuses = taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
+            String runId;
+            List<TaskInboxStore.InboxStatus> statuses;
+            try {
+                runId = store.resolveRunId(options.runId);
+                statuses = taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
+            } catch (IllegalArgumentException e) {
+                return inboxInputError(spec, e);
+            }
             var out = spec.commandLine().getOut();
             if (options.json(spec)) {
                 var tasks = statuses.stream().map(status -> Map.of(
@@ -827,6 +840,13 @@ public final class SteamCommand implements Callable<Integer> {
             out.flush();
             return 0;
         }
+    }
+
+    private static int inboxInputError(CommandSpec spec, IllegalArgumentException e) {
+        var err = spec.commandLine().getErr();
+        err.println(TerminalText.sanitize(e.getMessage()));
+        err.flush();
+        return CommandLine.ExitCode.USAGE;
     }
 
     @Command(name = "cooldowns", mixinStandardHelpOptions = true,

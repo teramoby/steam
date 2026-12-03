@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import picocli.CommandLine;
@@ -24,7 +25,9 @@ class TaskInboxCommandTest {
         assertThat(run("tell", "task-1", "Add", "a", "header"))
                 .contains("Sent directive #1", "task-1.inbox.md");
         var status = store.status("first-run", "task-1");
-        Files.writeString(status.ackPath(), "ACK 1 2026-01-01T00:00:00Z added \u001b[2Jheader\n");
+        String token = Pattern.compile("\\[token:([0-9a-f]{16})\\]")
+                .matcher(Files.readString(status.inboxPath())).results().findFirst().orElseThrow().group(1);
+        Files.writeString(status.ackPath(), "ACK 1 " + token + " 2026-01-01T00:00:00Z added \u001b[2Jheader\n");
         assertThat(run("inbox")).contains("Run first-run", "task-1 (0 pending)", "task-2 (0 pending)",
                 "Add a header", "ACK 2026-01-01T00:00:00Z added \\u{1B}[2Jheader").doesNotContain("\u001b");
 
@@ -41,14 +44,38 @@ class TaskInboxCommandTest {
         assertThat(run("inbox", "task-1")).contains("second-run", "0 pending").doesNotContain("footer");
     }
 
+    @Test
+    void rejectsTypoedRunsAndTasksWithoutCreatingFiles() throws Exception {
+        var store = new TaskInboxStore(workspace);
+        store.startRun("real-run", List.of("real-task"));
+        assertThat(execute(2, "tell", "real-task", "update", "--run", "typo-run"))
+                .isEqualTo("Unknown inbox run: typo-run");
+        assertThat(execute(2, "inbox", "real-task", "--run", "typo-run", "--json"))
+                .isEqualTo("Unknown inbox run: typo-run");
+        assertThat(execute(2, "tell", "typo-task", "update"))
+                .isEqualTo("Unknown inbox task: typo-task (run real-run)");
+        assertThat(execute(2, "inbox", "typo-task"))
+                .isEqualTo("Unknown inbox task: typo-task (run real-run)");
+        Path runs = workspace.resolve(".steam/runs");
+        assertThat(runs.resolve("typo-run")).doesNotExist();
+        assertThat(runs.resolve("real-run/typo-task.inbox.md")).doesNotExist();
+        assertThat(runs.resolve("real-run/typo-task.inbox.lock")).doesNotExist();
+    }
+
     private String run(String... args) {
+        return execute(0, args);
+    }
+
+    private String execute(int expectedExit, String... args) {
         var output = new StringWriter();
         var errors = new StringWriter();
         var command = new CommandLine(new SteamCommand()).setOut(new PrintWriter(output))
                 .setErr(new PrintWriter(errors));
         var argv = new ArrayList<>(List.of("-C", workspace.toString()));
         argv.addAll(List.of(args));
-        assertThat(command.execute(argv.toArray(String[]::new))).as(errors.toString()).isZero();
-        return output.toString();
+        assertThat(command.execute(argv.toArray(String[]::new))).as(errors.toString()).isEqualTo(expectedExit);
+        if (expectedExit == 0) return output.toString();
+        assertThat(output.toString()).isEmpty();
+        return errors.toString().strip();
     }
 }

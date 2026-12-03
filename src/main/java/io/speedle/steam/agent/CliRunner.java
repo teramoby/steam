@@ -61,6 +61,14 @@ public final class CliRunner {
         ProviderArguments.forOptions(spec, options);
         ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), options);
         ProviderArguments.forTemplate(spec, spec.writeArgs(), options);
+        if (options != null) {
+            for (String fallback : options.fallbackModels()) {
+                ModelOptions single = options.forModel(fallback);
+                ProviderArguments.forOptions(spec, single);
+                ProviderArguments.forTemplate(spec, spec.readOnlyArgs(), single);
+                ProviderArguments.forTemplate(spec, spec.writeArgs(), single);
+            }
+        }
     }
 
     public ExecutionResult executeConfigured(

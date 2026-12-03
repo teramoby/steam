@@ -33,6 +33,10 @@ public final class CooldownStore {
         this.storePath = storePath;
     }
 
+    public Path storePath() {
+        return storePath;
+    }
+
     public static Path defaultStorePath() {
         String xdg = System.getenv("XDG_CONFIG_HOME");
         Path base = (xdg != null && !xdg.isBlank())
@@ -41,13 +45,49 @@ public final class CooldownStore {
         return base.resolve("steam").resolve("cooldowns.json");
     }
 
+    public static final String MODEL_KEY_SEPARATOR = "::";
+    private static final String DEFAULT_MODEL_LABEL = "<default>";
+
+    /**
+     * Storage key for a model-level cooldown. A {@code null} model maps to the CLI default model.
+     */
+    public static String cooldownKey(String agentId, String model) {
+        return agentId + MODEL_KEY_SEPARATOR + (model == null || model.isBlank() ? DEFAULT_MODEL_LABEL : model);
+    }
+
+    /** Agent-level cooldown only (auth, binary, unavailable, or an exhausted agent). */
     public synchronized Optional<CooldownEntry> activeFor(String agentId, long nowEpochSec) {
         Map<String, CooldownEntry> entries = loadActive(nowEpochSec);
         return Optional.ofNullable(entries.get(agentId));
     }
 
+    /** All active cooldowns, agent-level and model-level. */
     public synchronized List<CooldownEntry> listActive(long nowEpochSec) {
         return List.copyOf(loadActive(nowEpochSec).values());
+    }
+
+    public synchronized Optional<CooldownEntry> activeModelCooldown(String agentId, String model, long nowEpochSec) {
+        return Optional.ofNullable(loadActive(nowEpochSec).get(cooldownKey(agentId, model)));
+    }
+
+    public synchronized boolean isModelCoolingDown(String agentId, String model, long nowEpochSec) {
+        return activeModelCooldown(agentId, model, nowEpochSec).isPresent();
+    }
+
+    /**
+     * Records a cooldown scoped to one model of an agent, leaving the agent itself available.
+     */
+    public synchronized CooldownEntry recordModel(
+            String agentId, String model, FailureKind kind, long durationSeconds, String detail
+    ) {
+        long now = Instant.now().getEpochSecond();
+        long ttl = durationSeconds > 0 ? durationSeconds : Math.max(30L, kind.defaultCooldownSeconds());
+        Map<String, CooldownEntry> entries = loadActive(now);
+        String label = model == null || model.isBlank() ? DEFAULT_MODEL_LABEL : model;
+        CooldownEntry entry = new CooldownEntry(agentId, kind, detail, now, now + ttl, label);
+        entries.put(cooldownKey(agentId, model), entry);
+        persist(entries);
+        return entry;
     }
 
     public synchronized CooldownEntry record(String agentId, FailureKind kind, long durationSeconds, String reason) {
@@ -63,7 +103,9 @@ public final class CooldownStore {
     public synchronized void clear(String agentId) {
         long now = Instant.now().getEpochSecond();
         Map<String, CooldownEntry> entries = loadActive(now);
-        if (entries.remove(agentId) != null) {
+        boolean changed = entries.remove(agentId) != null;
+        changed |= entries.keySet().removeIf(key -> key.startsWith(agentId + MODEL_KEY_SEPARATOR));
+        if (changed) {
             persist(entries);
         }
     }

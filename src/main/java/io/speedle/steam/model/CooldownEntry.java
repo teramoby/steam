@@ -1,6 +1,7 @@
 package io.speedle.steam.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
  * Persistent circuit-breaker entry when an LLM CLI hits quota, rate limits, or auth errors.
@@ -11,8 +12,18 @@ public record CooldownEntry(
         FailureKind kind,
         String reason,
         long triggeredAtEpochSec,
-        long untilEpochSec
+        long untilEpochSec,
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        String model
 ) {
+    public CooldownEntry(String agentId, FailureKind kind, String reason, long triggeredAtEpochSec, long untilEpochSec) {
+        this(agentId, kind, reason, triggeredAtEpochSec, untilEpochSec, null);
+    }
+
+    public boolean isModelLevel() {
+        return model != null;
+    }
+
     public boolean isActive(long nowEpochSec) {
         return untilEpochSec > nowEpochSec;
     }

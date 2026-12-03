@@ -1,0 +1,335 @@
+package io.speedle.steam.router;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import io.speedle.steam.agent.AgentRegistry;
+import io.speedle.steam.agent.CliRunner;
+import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.WorkerFailureStore;
+import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.ModelOptions;
+import io.speedle.steam.model.TaskPhase;
+import io.speedle.steam.util.ConsoleUi;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class FailoverModelChainAndRetryTest {
+    private static final String QUOTA = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 15m";
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void quotaOnFirstModelFallsBackToNextModelOnSameCliWithoutCoolingDownIt() throws Exception {
+        Fixture f = fixture(modelScript("m1", QUOTA), okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+
+        ExecutionResult result = f.run(false, options);
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.agentId()).isEqualTo("a");
+        assertThat(result.stdout()).contains("a-m2-ok");
+        assertThat(result.failoverTrail()).containsExactly("a/m1:quota_exhausted", "a:ok");
+        assertThat(f.calls("a")).containsExactly("m1", "m2");
+        long now = Instant.now().getEpochSecond();
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m1", now)).isTrue();
+        assertThat(f.cooldowns.activeModelCooldown("a", "m1", now).orElseThrow().model()).isEqualTo("m1");
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m2", now)).isFalse();
+        assertThat(f.cooldowns.activeFor("a", now)).isEmpty();
+        assertThat(f.calls("b")).isEmpty();
+    }
+
+    @Test
+    void subsequentDispatchSkipsCooledModelUntilItExpires() throws Exception {
+        Fixture f = fixture(modelScript("m1", QUOTA), okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+        f.run(false, options);
+
+        ExecutionResult second = f.run(false, options);
+
+        assertThat(second.isSuccess()).isTrue();
+        assertThat(second.agentId()).isEqualTo("a");
+        assertThat(f.calls("a")).containsExactly("m1", "m2", "m2");
+        assertThat(second.failoverTrail()).containsExactly("a/m1:model_cooldown", "a:ok");
+
+        f.cooldowns.clear("a");
+        f.run(false, options);
+        assertThat(f.calls("a")).containsExactly("m1", "m2", "m2", "m1", "m2");
+    }
+
+    @Test
+    void failsOverToNextCliOnlyAfterEveryModelIsExhausted() throws Exception {
+        Fixture f = fixture(modelScript("m1,m2", QUOTA), okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+
+        ExecutionResult result = f.run(false, options);
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.agentId()).isEqualTo("b");
+        assertThat(f.calls("a")).containsExactly("m1", "m2");
+        assertThat(result.failoverTrail()).containsExactly("a/m1:quota_exhausted", "a/m2:quota_exhausted", "b:ok");
+        long now = Instant.now().getEpochSecond();
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m1", now)).isTrue();
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m2", now)).isTrue();
+
+        ExecutionResult again = f.run(false, options);
+        assertThat(again.agentId()).isEqualTo("b");
+        assertThat(f.calls("a")).containsExactly("m1", "m2");
+    }
+
+    @Test
+    void withoutFallbackModelsQuotaStillCoolsDownTheAgent() throws Exception {
+        Fixture f = fixture(modelScript("m1", QUOTA), okScript("b-ok"));
+
+        ExecutionResult result = f.run(false, Map.of("a", new ModelOptions("m1", null)));
+
+        assertThat(result.agentId()).isEqualTo("b");
+        long now = Instant.now().getEpochSecond();
+        assertThat(f.cooldowns.activeFor("a", now)).isPresent();
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m1", now)).isFalse();
+    }
+
+    @Test
+    void authFailureCoolsDownAgentAndFailsOverWithoutTryingFallbackModels() throws Exception {
+        Fixture f = fixture(modelScript("m1,m2", "401 Unauthorized"), okScript("b-ok"));
+
+        ExecutionResult result = f.run(false, Map.of("a", new ModelOptions("m1", null, List.of("m2"))));
+
+        assertThat(result.agentId()).isEqualTo("b");
+        assertThat(f.calls("a")).containsExactly("m1");
+        long now = Instant.now().getEpochSecond();
+        assertThat(f.cooldowns.activeFor("a", now)).isPresent();
+        assertThat(f.cooldowns.isModelCoolingDown("a", "m1", now)).isFalse();
+    }
+
+    @Test
+    void transientErrorRetriesOnSameModelAndResumesWorktreeInWriteMode() throws Exception {
+        Path counter = tempDir.resolve("a.count");
+        Fixture f = fixture("""
+                #!/bin/sh
+                n=$(cat "%1$s" 2>/dev/null || echo 0)
+                n=$((n+1))
+                echo $n > "%1$s"
+                /bin/cat > "%2$s/a.prompt.$n"
+                echo "$2" >> "%2$s/a.calls"
+                if [ "$n" -lt 3 ]; then
+                    echo 'read ECONNRESET: connection reset by peer' >&2
+                    exit 1
+                fi
+                echo a-ok
+                """.formatted(counter, tempDir), okScript("b-ok"));
+
+        ExecutionResult result = f.run(true, Map.of("a", new ModelOptions("m1", null)));
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.agentId()).isEqualTo("a");
+        assertThat(f.calls("a")).containsExactly("m1", "m1", "m1");
+        assertThat(result.failoverTrail()).containsExactly("a:retry1", "a:retry2", "a:ok");
+        String first = Files.readString(tempDir.resolve("a.prompt.1"));
+        String second = Files.readString(tempDir.resolve("a.prompt.2"));
+        String third = Files.readString(tempDir.resolve("a.prompt.3"));
+        assertThat(first).doesNotContain("RESUMED RUN");
+        assertThat(second).contains("RESUMED RUN").contains("git status").contains("git log");
+        assertThat(third.split("RESUMED RUN", -1)).hasSize(2);
+        assertThat(f.calls("b")).isEmpty();
+    }
+
+    @Test
+    void readOnlyRetryDoesNotAppendResumeText() throws Exception {
+        Path counter = tempDir.resolve("ro.count");
+        Fixture f = fixture("""
+                #!/bin/sh
+                n=$(cat "%1$s" 2>/dev/null || echo 0)
+                n=$((n+1))
+                echo $n > "%1$s"
+                /bin/cat > "%2$s/a.prompt.$n"
+                if [ "$n" -lt 2 ]; then
+                    echo 'unexpected EOF' >&2
+                    exit 1
+                fi
+                echo a-ok
+                """.formatted(counter, tempDir), okScript("b-ok"));
+
+        ExecutionResult result = f.run(false, Map.of());
+
+        assertThat(result.agentId()).isEqualTo("a");
+        assertThat(Files.readString(tempDir.resolve("a.prompt.2"))).doesNotContain("RESUMED RUN");
+    }
+
+    @Test
+    void timeoutIsRetriedBoundedThenFailsOver() throws Exception {
+        Path counter = tempDir.resolve("to.count");
+        Fixture f = fixture("""
+                #!/bin/sh
+                n=$(cat "%1$s" 2>/dev/null || echo 0)
+                echo $((n+1)) > "%1$s"
+                /bin/cat >/dev/null
+                sleep 5
+                """.formatted(counter), okScript("b-ok"), 1, Duration.ofSeconds(1));
+
+        ExecutionResult result = f.run(true, Map.of());
+
+        assertThat(result.agentId()).isEqualTo("b");
+        assertThat(Files.readString(counter).trim()).isEqualTo("2");
+        assertThat(result.failoverTrail()).containsExactly("a:retry1", "a:timeout", "b:ok");
+    }
+
+    @Test
+    void persistentTransientErrorStopsAfterMaxRetriesThenFailsOver() throws Exception {
+        Fixture f = fixture(modelScript("m1", "socket hang up"), okScript("b-ok"));
+
+        ExecutionResult result = f.run(false, Map.of("a", new ModelOptions("m1", null)));
+
+        assertThat(result.agentId()).isEqualTo("b");
+        assertThat(f.calls("a")).hasSize(3);
+    }
+
+    @Test
+    void nonTransientFailuresAreNeverRetriedOnTheSameModel() throws Exception {
+        for (String stderr : List.of("401 Unauthorized", "invalid model: nope", "HTTP 429 rate limit hit",
+                "quota exceeded")) {
+            Path dir = Files.createDirectories(tempDir.resolve("case-" + Math.abs(stderr.hashCode())));
+            Fixture f = new Fixture(dir, modelScript(dir, "m1", stderr), okScript(dir, "b-ok"), 2, Duration.ofSeconds(20));
+            ExecutionResult result = f.run(false, Map.of("a", new ModelOptions("m1", null)));
+            assertThat(f.calls("a")).as(stderr).containsExactly("m1");
+            assertThat(result.agentId()).as(stderr).isEqualTo("b");
+        }
+    }
+
+    @Test
+    void recordsWorkerCodeOutcomesInFailureStore() throws Exception {
+        Fixture f = fixture(modelScript("m1", "boom: build failed"), okScript("b-ok"));
+
+        ExecutionResult result = f.run(true, Map.of("a", new ModelOptions("m1", null)));
+
+        assertThat(result.agentId()).isEqualTo("b");
+        for (int i = 0; i < 2; i++) {
+            f.run(true, Map.of("a", new ModelOptions("m1", null)));
+        }
+        // a failed 3 times in a row on CODE, so it is demoted and b is tried first afterwards.
+        assertThat(f.failures.isDemoted("a")).isTrue();
+        assertThat(f.failures.isDemoted("b")).isFalse();
+        int callsBefore = f.calls("a").size();
+        ExecutionResult next = f.run(true, Map.of("a", new ModelOptions("m1", null)));
+        assertThat(next.agentId()).isEqualTo("b");
+        assertThat(f.calls("a")).hasSize(callsBefore);
+    }
+
+    @Test
+    void readOnlyPhasesDoNotAffectWorkerFailureHistory() throws Exception {
+        Fixture f = fixture(modelScript("m1", "boom: build failed"), okScript("b-ok"));
+        for (int i = 0; i < 4; i++) {
+            f.runPhase(TaskPhase.REVIEW, false, Map.of("a", new ModelOptions("m1", null)));
+        }
+        assertThat(f.failures.isDemoted("a")).isFalse();
+    }
+
+    // --- fixtures -------------------------------------------------------------------------
+
+    private Fixture fixture(String scriptA, String scriptB) throws Exception {
+        return fixture(scriptA, scriptB, 2, Duration.ofSeconds(20));
+    }
+
+    private Fixture fixture(String scriptA, String scriptB, int retries, Duration timeout) throws Exception {
+        return new Fixture(tempDir, scriptA, scriptB, retries, timeout);
+    }
+
+    private String modelScript(String failingModels, String stderr) {
+        return modelScript(tempDir, failingModels, stderr);
+    }
+
+    private static String modelScript(Path dir, String failingModels, String stderr) {
+        return """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$2" >> "%s/a.calls"
+                case ",%s," in
+                    *",$2,"*) echo '%s' >&2; exit 3;;
+                esac
+                echo "a-$2-ok"
+                """.formatted(dir, failingModels, stderr);
+    }
+
+    private String okScript(String out) {
+        return okScript(tempDir, out);
+    }
+
+    private static String okScript(Path dir, String out) {
+        return """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$2" >> "%s/b.calls"
+                echo '%s'
+                """.formatted(dir, out);
+    }
+
+    private static final class Fixture {
+        final Path dir;
+        final CooldownStore cooldowns;
+        final WorkerFailureStore failures;
+        final FailoverExecutor failover;
+
+        Fixture(Path dir, String scriptA, String scriptB, int retries, Duration timeout) throws Exception {
+            this.dir = dir;
+            Path binA = write(dir.resolve("a-cli"), scriptA);
+            Path binB = write(dir.resolve("b-cli"), scriptB);
+            AgentSpec a = spec("a", "vendor-a", binA, 100);
+            AgentSpec b = spec("b", "vendor-b", binB, 40);
+            this.cooldowns = new CooldownStore(dir.resolve("cooldowns.json"));
+            this.failures = new WorkerFailureStore(dir.resolve("worker-failures.json"), 5, 3, 600,
+                    () -> Instant.now().getEpochSecond());
+            AgentRegistry registry = new AgentRegistry(cooldowns, List.of(a, b), List.of(dir));
+            this.failover = new FailoverExecutor(
+                    new StrengthRouter(registry, failures),
+                    new CliRunner(registry),
+                    cooldowns,
+                    new ConsoleUi(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                            false, false, false),
+                    failures,
+                    retries,
+                    0L);
+            this.timeout = timeout;
+        }
+
+        private final Duration timeout;
+
+        ExecutionResult run(boolean write, Map<String, ModelOptions> options) {
+            return runPhase(TaskPhase.CODE, write, options);
+        }
+
+        ExecutionResult runPhase(TaskPhase phase, boolean write, Map<String, ModelOptions> options) {
+            return failover.executeWithFailover(
+                    new StrengthRouter.RoutingCriteria(phase, "", Set.of(), null, null, null),
+                    "implement the change", dir, write, timeout, options);
+        }
+
+        List<String> calls(String agent) throws Exception {
+            Path log = dir.resolve(agent + ".calls");
+            return Files.isRegularFile(log) ? Files.readAllLines(log) : List.of();
+        }
+
+        private static AgentSpec spec(String id, String vendor, Path bin, int codeStrength) {
+            return new AgentSpec(id, id, vendor, bin.toAbsolutePath().toString(), List.of(), List.of(),
+                    List.of("--version"), "--model", null, Map.of(TaskPhase.CODE, codeStrength,
+                    TaskPhase.REVIEW, codeStrength), List.of(), true);
+        }
+
+        private static Path write(Path path, String script) throws Exception {
+            Files.writeString(path, script.endsWith("\n") ? script : script + "\n");
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwxr-xr-x"));
+            return path;
+        }
+    }
+}

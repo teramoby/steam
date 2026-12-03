@@ -87,6 +87,7 @@ public final class SteamRepl {
     private final LinkedHashSet<String> workerAgents;
     private final Map<String, ModelOptions> coordinatorOptions;
     private final Map<String, ModelOptions> workerOptions;
+    private final Map<String, Integer> workerLimits;
 
     public SteamRepl(
             Path workspace,
@@ -191,6 +192,7 @@ public final class SteamRepl {
         this.maxParallelWorkers = Math.max(1, effective.maxParallelWorkers());
         this.coordinatorOptions = effective.coordinatorOptions();
         this.workerOptions = effective.workerOptions();
+        this.workerLimits = effective.workerLimits();
     }
 
     public int runLoop() {
@@ -587,7 +589,8 @@ public final class SteamRepl {
                 new LinkedHashSet<>(workerAgents),
                 List.copyOf(backupCoordinators),
                 coordinatorOptions,
-                workerOptions
+                workerOptions,
+                workerLimits
         );
     }
 
@@ -745,7 +748,8 @@ public final class SteamRepl {
                     workers != null ? workers : base.workers(),
                     base.maxParallelWorkers(),
                     base.coordinatorOptions(),
-                    base.workerOptions());
+                    base.workerOptions(),
+                    base.workerLimits());
             teamStore.saveProject(workspace, updated);
             return true;
         } catch (java.io.IOException | RuntimeException e) {

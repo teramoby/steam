@@ -63,6 +63,13 @@
 
 别名（`kiro-cli` -> `kiro`、`cursor-agent` / `cursor-cli` -> `cursor`、`claude-code` -> `claude`）会自动归一化为规范 ID。同一配置层内重复指定同一规范 ID 的同一字段会被拒绝。
 
+### 并发上限、模型备选链与失败降级
+
+- **Worker 并发上限**：`steam team --worker-limit AGENT=N`（可重复，`N >= 1`）把 `workerLimits` 写入 `team.json`。每个波次对该 Worker 的任务数不超过 `N`，总数也不超过 `maxParallelWorkers`。
+- **模型备选链**：在 `workerOptions` / `coordinatorOptions` 中设置 `fallbackModels`，或使用 `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models AGENT=M1,M2`。遇到限流或配额错误时，仅对该 `(agent, model)` 记录冷却，并在同一 CLI 内换用下一个模型；只有备选链全部耗尽才切换到其他 CLI。
+- **临时错误重试**：超时与网络错误会在同一 Agent 和模型上最多重试 2 次。`CODE` 重试时提示词会要求 Worker 先查看 `git status` 与 `git log`，从已有 Worktree 进度继续。鉴权、模型无效、限流与配额错误不会在同一模型上重试。
+- **失败降级**：某 Agent 最近 5 次 `CODE` 中失败 3 次，会写入 `worker-failures.json` 并降级 10 分钟（可用 `STEAM_WORKER_FAILURE_WINDOW`、`STEAM_WORKER_FAILURE_THRESHOLD`、`STEAM_WORKER_DEMOTION_SECONDS` 调整）。降级的 Worker 最后才被选用，`steam team` 会显示当前降级状态。
+
 ## 对话式入口（可选 DeepSeek）
 
 设置 `DEEPSEEK_API_KEY` 后，**仅 REPL 中的自然语言输入**会先发给 DeepSeek。单次命令（如 `steam "<目标>"`）不变，不会走该入口。结果是 `CHAT`（显示回复后本轮结束）或 `PLAN`（校验通过后先确认，再把整理好的目标交给 Coordinator）。提问、征求方案和含糊请求保持 `CHAT`。`/ask`、`/direct`、`/plan` 会跳过当次入口调用；`/run <目标>` 也不经 DeepSeek，直接进入同一确认后再交给 Coordinator。确认提示下的纯是/否仍不调用 DeepSeek。若在确认时明确追问（例如 `/run` 之后），会把当前待确认目标与该问题作为当次上下文发给 DeepSeek，以便回答或修订目标，但不会因此开工；只有明确确认后才会启动 Worker。普通自然语言输入都会立即打印并 flush 一条回执；仅在有密钥时才会流式显示模型回复。完整响应通过校验之前不会开始规划或启动 Worker。

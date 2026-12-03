@@ -341,6 +341,71 @@ class TeamModelOptionsCommandTest {
         assertThat(workspace.resolve(".steam/team.json")).doesNotExist();
     }
 
+    @Test
+    void workerLimitAndFallbackModelFlagsPersistAndDisplay() throws Exception {
+        CliResult saved = execute(
+                "team", "-C", workspace.toString(),
+                "--set-workers", "kiro-cli,codex",
+                "--worker-limit", "kiro-cli=1",
+                "--worker-limit", "codex=2",
+                "--worker-model", "codex=codex-main",
+                "--worker-fallback-models", "codex=codex-b, codex-c",
+                "--json");
+        assertThat(saved.exitCode()).as(saved.stderr()).isZero();
+        JsonNode json = JSON.readTree(saved.stdout());
+        assertThat(json.path("workerLimits").path("kiro").asInt()).isEqualTo(1);
+        assertThat(json.path("workerLimits").path("codex").asInt()).isEqualTo(2);
+        assertThat(findRow(json.path("workers"), "kiro").path("maxConcurrent").asInt()).isEqualTo(1);
+        assertThat(findRow(json.path("workers"), "codex").path("fallbackModels").get(1).asText())
+                .isEqualTo("codex-c");
+        assertThat(json.path("demotedWorkers")).isEmpty();
+
+        String stored = Files.readString(workspace.resolve(".steam/team.json"));
+        assertThat(stored).contains("workerLimits").contains("fallbackModels");
+
+        // A later partial update keeps previously saved limits and fallbacks.
+        CliResult updated = execute("team", "-C", workspace.toString(), "--worker-limit", "kiro=3", "--json");
+        JsonNode after = JSON.readTree(updated.stdout());
+        assertThat(after.path("workerLimits").path("kiro").asInt()).isEqualTo(3);
+        assertThat(after.path("workerLimits").path("codex").asInt()).isEqualTo(2);
+        assertThat(findRow(after.path("workers"), "codex").path("fallbackModels")).hasSize(2);
+
+        CliResult readable = execute("team", "-C", workspace.toString());
+        assertThat(readable.stdout()).contains("workerLimits: ").contains("max-concurrent=3")
+                .contains("fallback-models=codex-b,codex-c");
+    }
+
+    @Test
+    void invalidWorkerLimitsAreRejectedWithoutChangingTheSavedFile() throws Exception {
+        for (String bad : new String[] {"kiro=0", "kiro=-1", "kiro=abc", "kiro", "=1", "auto=1", "nope=1"}) {
+            CliResult result = execute("team", "-C", workspace.toString(), "--worker-limit", bad);
+            assertThat(result.exitCode()).as(bad).isNotZero();
+        }
+        assertThat(Files.exists(workspace.resolve(".steam/team.json"))).isFalse();
+        CliResult dup = execute("team", "-C", workspace.toString(),
+                "--worker-limit", "kiro=1", "--worker-limit", "kiro-cli=2");
+        assertThat(dup.exitCode()).isNotZero();
+        CliResult badFallback = execute("team", "-C", workspace.toString(),
+                "--worker-fallback-models", "codex=a,,b");
+        assertThat(badFallback.exitCode()).isNotZero();
+        assertThat(Files.exists(workspace.resolve(".steam/team.json"))).isFalse();
+    }
+
+    @Test
+    void teamShowsActiveDemotion() throws Exception {
+        Path config = Files.createDirectories(isolatedHome.resolve(".config/steam"));
+        long until = java.time.Instant.now().getEpochSecond() + 300;
+        Files.writeString(config.resolve("worker-failures.json"),
+                "{\"kiro\":{\"recent\":[],\"demotedUntilEpochSec\":" + until + ",\"demotionFailures\":3}}");
+        CliResult json = execute("team", "-C", workspace.toString(), "--json");
+        JsonNode rows = JSON.readTree(json.stdout()).path("demotedWorkers");
+        if (System.getenv("XDG_CONFIG_HOME") == null || System.getenv("XDG_CONFIG_HOME").isBlank()) {
+            assertThat(rows).hasSize(1);
+            assertThat(rows.get(0).path("id").asText()).isEqualTo("kiro");
+            assertThat(rows.get(0).path("failures").asInt()).isEqualTo(3);
+        }
+    }
+
     private static CliResult execute(String... args) {
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();

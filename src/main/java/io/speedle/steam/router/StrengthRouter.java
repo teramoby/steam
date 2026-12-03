@@ -1,6 +1,7 @@
 package io.speedle.steam.router;
 
 import io.speedle.steam.agent.AgentRegistry;
+import io.speedle.steam.agent.WorkerFailureStore;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.TaskPhase;
@@ -16,10 +17,19 @@ import java.util.Set;
  * specialty affinity, owner preferences, and heterogeneous cross-vendor diversity.
  */
 public final class StrengthRouter {
+    /** Larger than any preference bonus so a demoted worker ranks after every non-demoted one. */
+    static final int DEMOTION_PENALTY = 10_000;
+
     private final AgentRegistry registry;
+    private final WorkerFailureStore failureStore;
 
     public StrengthRouter(AgentRegistry registry) {
+        this(registry, null);
+    }
+
+    public StrengthRouter(AgentRegistry registry, WorkerFailureStore failureStore) {
         this.registry = registry;
+        this.failureStore = failureStore;
     }
 
     public record RoutingCriteria(
@@ -54,7 +64,11 @@ public final class StrengthRouter {
         }
     }
 
-    public record ScoredAgent(AgentSpec spec, int score, String reason) {}
+    public record ScoredAgent(AgentSpec spec, int score, String reason, boolean demoted) {
+        public ScoredAgent(AgentSpec spec, int score, String reason) {
+            this(spec, score, reason, false);
+        }
+    }
 
     public List<ScoredAgent> rankCandidates(RoutingCriteria criteria) {
         long now = Instant.now().getEpochSecond();
@@ -113,7 +127,15 @@ public final class StrengthRouter {
                 }
             }
 
-            healthy.add(new ScoredAgent(spec, score, String.join(", ", reasons)));
+            boolean demoted = criteria.phase() == TaskPhase.CODE
+                    && failureStore != null && failureStore.isDemoted(spec.id());
+            if (demoted) {
+                // Still eligible as a last resort when no other healthy worker remains.
+                score -= DEMOTION_PENALTY;
+                reasons.add("demoted");
+            }
+
+            healthy.add(new ScoredAgent(spec, score, String.join(", ", reasons), demoted));
         }
 
         healthy.sort(Comparator.comparingInt(ScoredAgent::score).reversed());

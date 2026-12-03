@@ -14,6 +14,7 @@ Two classes choose which agent CLI runs a phase and what happens when it fails. 
 | Each specialty keyword found in the task hint (case-insensitive) | +8 |
 | `REVIEW` or `JUDGE`, agent differs from the author | +30 |
 | `REVIEW` or `JUDGE`, vendor differs from the author's vendor | +20 |
+| `CODE`, agent is demoted in `WorkerFailureStore` | -10000 |
 
 `RoutingCriteria` carries `phase`, `taskHint`, `allowedAgentIds`, `preferredAgentId`, `excludeAuthorAgentId`, `excludeAuthorVendor` and `preferenceChain`. The 500-point steps of the chain are larger than typical strength and specialty differences, so failover follows the configured order. The score and its reasons appear in the step line for each attempt, for example `agy:plan: 路由评分 5094 (plan=94, preference-chain)`.
 
@@ -21,10 +22,22 @@ Two classes choose which agent CLI runs a phase and what happens when it fails. 
 
 `executeWithFailover` ranks the candidates and tries them in order. It throws an `IllegalStateException` that suggests `steam agents` or `steam cooldowns --clear` when no agent is healthy.
 
-1. The agent runs with its configured model and effort. Each agent uses its own options, so a failover target applies its own settings.
+1. The agent runs with its configured model and effort. When `fallbackModels` are configured, the chain is `[model, ...fallbackModels]` and cooled-down models are skipped. Each agent uses its own options, so a failover target applies its own settings.
 2. On success, the result is returned with a trail such as `[agy:rate_limited, claude:ok]`.
 3. On failure, the output is classified. A cooldown-eligible kind (`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `AUTH_REQUIRED`, `UNAVAILABLE`) is written to `CooldownStore`, and a warning names the next agent. A failover-eligible kind without a cooldown (`TIMEOUT`, `EXECUTION_ERROR`, `MODEL_UNAVAILABLE`) moves on to the next agent without a cooldown.
 4. When the candidates are exhausted, the last failure is returned.
+
+### Model fallback chains
+
+`ModelOptions.fallbackModels` (`team.json` `workerOptions` / `coordinatorOptions`, or `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models`) gives an ordered model chain per CLI. If a model fails with `RATE_LIMITED` or `QUOTA_EXHAUSTED`, a cooldown is stored for `(agent, model)` (key `agent::model` in `cooldowns.json`) and the next non-cooled model runs on the same CLI. The agent itself is not cooled down. Subsequent dispatches skip the cooled model until its reset window expires. Only when every model in the chain is exhausted does failover move to the next CLI. `AUTH_REQUIRED` and `UNAVAILABLE` still write an agent-level cooldown and fail over at once. Without `fallbackModels`, behavior is unchanged.
+
+### Transient retry
+
+`TIMEOUT` and transient network failures (for example `ECONNRESET`, `socket hang up`, unexpected `EOF`) are retried on the same agent and model up to `STEAM_MAX_TRANSIENT_RETRIES` times (default 2) with a linear backoff of `STEAM_TRANSIENT_RETRY_BACKOFF_MS` (default 2000 ms), before failing over. A retry in write mode (`CODE`) appends `RESUMED RUN: ...` to the prompt so the worker checks `git status` and `git log` and continues from the existing worktree. `AUTH_REQUIRED`, `MODEL_UNAVAILABLE`, `RATE_LIMITED` and `QUOTA_EXHAUSTED` are never retried on the same model.
+
+### Worker failure demotion (`WorkerFailureStore`)
+
+Each finished `CODE` run is recorded per agent in `$XDG_CONFIG_HOME/steam/worker-failures.json` (atomic write under a file lock). Failures that already trigger a cooldown (rate limit, quota, auth, unavailable) are not counted. An agent with at least `STEAM_WORKER_FAILURE_THRESHOLD` failures (default 3) within its last `STEAM_WORKER_FAILURE_WINDOW` runs (default 5) is demoted for `STEAM_WORKER_DEMOTION_SECONDS` (default 600). Demoted workers rank after every non-demoted worker for `CODE`, but stay eligible when no other healthy worker is left. A demotion ends on expiry or after a successful run. `steam team` shows active demotions.
 
 ## Role routing in `OrchestratorEngine`
 
@@ -41,7 +54,7 @@ The failover chain for a task is the preferred Worker followed by the pool in it
 
 **Review.** If a coordinator is configured and did not write the code, it is the preferred reviewer. Otherwise the author's ID and vendor are excluded through the +30 and +20 bonuses, which favor an agent from a different vendor. `--no-review` skips review. A review tool failure does not block the change; Steam logs a warning and continues.
 
-**Parallel waves.** Ready tasks are grouped so that tasks running together declare non-overlapping `targetFiles`, up to `--max-parallel` (default 3). A task without declared files runs alone. Approved branches are merged one at a time.
+**Parallel waves.** Ready tasks are grouped so that tasks running together declare non-overlapping `targetFiles`, up to `--max-parallel` (default 3). A wave also never routes more tasks to one worker than its `workerLimits` entry allows (`steam team --worker-limit AGENT=N`); tasks that do not fit wait for a later wave. A task without declared files runs alone. Approved branches are merged one at a time.
 
 **Race.** `steam race --top N` ranks agents for `CODE`, runs at least two of them (`max(2, N)`, limited by how many are healthy) in separate worktrees and asks a judge for a verdict `{winner, rationale, scores}`. With an explicit coordinator, the judge is chosen from the coordinator chain. Otherwise the highest-scoring healthy `JUDGE` agent is chosen, preferring one that differs from the contestants. The winner's branch is merged.
 

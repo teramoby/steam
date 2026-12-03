@@ -2,27 +2,48 @@ package io.speedle.steam.router;
 
 import io.speedle.steam.agent.CliRunner;
 import io.speedle.steam.agent.CooldownStore;
+import io.speedle.steam.agent.WorkerFailureStore;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
+import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Executes a logical phase across ranked CLI candidates with automatic circuit-breaking
  * and seamless failover on 429 rate-limits, quota exhaustion, auth issues, or timeouts.
  */
 public final class FailoverExecutor {
+    public static final int DEFAULT_MAX_TRANSIENT_RETRIES = 2;
+    public static final long DEFAULT_RETRY_BACKOFF_MILLIS = 2_000L;
+    static final String RESUME_NOTICE = "RESUMED RUN: An earlier attempt stopped on a transient error/timeout. "
+            + "Check git status and git log first and continue from existing worktree progress; do not start over.";
+
+    private static final Pattern TRANSIENT_PATTERN = Pattern.compile(
+            "(?i)(?:econnreset|etimedout|econnaborted|epipe|enetunreach|ehostunreach"
+                    + "|connection\\s+(?:reset|closed|aborted|timed\\s+out)"
+                    + "|socket\\s+hang\\s+up|unexpected\\s+eof|premature\\s+(?:close|eof)|\\beof\\b"
+                    + "|stream\\s+(?:disconnected|closed|error)|network\\s+(?:error|is\\s+unreachable)"
+                    + "|temporary\\s+failure\\s+in\\s+name\\s+resolution|\\b50[234]\\s+(?:bad\\s+gateway"
+                    + "|service\\s+unavailable|gateway\\s+time-?out))");
+
     private final StrengthRouter router;
     private final CliRunner runner;
     private final CooldownStore cooldownStore;
     private final ConsoleUi ui;
+    private final WorkerFailureStore failureStore;
+    private final int maxTransientRetries;
+    private final long retryBackoffMillis;
 
     public FailoverExecutor(
             StrengthRouter router,
@@ -30,10 +51,37 @@ public final class FailoverExecutor {
             CooldownStore cooldownStore,
             ConsoleUi ui
     ) {
+        this(router, runner, cooldownStore, ui, null);
+    }
+
+    public FailoverExecutor(
+            StrengthRouter router,
+            CliRunner runner,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            WorkerFailureStore failureStore
+    ) {
+        this(router, runner, cooldownStore, ui, failureStore,
+                envLong("STEAM_MAX_TRANSIENT_RETRIES", DEFAULT_MAX_TRANSIENT_RETRIES, 0L, 10L).intValue(),
+                envLong("STEAM_TRANSIENT_RETRY_BACKOFF_MS", DEFAULT_RETRY_BACKOFF_MILLIS, 0L, 60_000L));
+    }
+
+    public FailoverExecutor(
+            StrengthRouter router,
+            CliRunner runner,
+            CooldownStore cooldownStore,
+            ConsoleUi ui,
+            WorkerFailureStore failureStore,
+            int maxTransientRetries,
+            long retryBackoffMillis
+    ) {
         this.router = router;
         this.runner = runner;
         this.cooldownStore = cooldownStore;
         this.ui = ui;
+        this.failureStore = failureStore;
+        this.maxTransientRetries = Math.max(0, maxTransientRetries);
+        this.retryBackoffMillis = Math.max(0L, retryBackoffMillis);
     }
 
     public ExecutionResult executeWithFailover(
@@ -62,6 +110,7 @@ public final class FailoverExecutor {
         }
 
         Map<String, ModelOptions> optionsByAgent = modelOptionsByAgent == null ? Map.of() : modelOptionsByAgent;
+        boolean trackWorker = failureStore != null && criteria.phase() == TaskPhase.CODE && allowWrite;
         List<String> trail = new ArrayList<>();
         ExecutionResult lastFailure = null;
 
@@ -71,36 +120,84 @@ public final class FailoverExecutor {
             String badge = ConsoleUi.formatAgentPhase(spec.id(), criteria.phase());
             ui.step(badge, "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
 
-            ModelOptions modelOptions = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
-            String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
-            ExecutionResult res;
-            // The handle exists only while the CLI process runs, so queued or finished work never animates.
-            try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attempt)) {
-                res = runner.executeConfigured(
-                        spec,
-                        criteria.phase(),
-                        prompt,
-                        workingDir,
-                        allowWrite,
-                        modelOptions,
-                        timeout,
-                        ui.liveLineListener(spec.id(), progress)
-                );
+            ModelOptions configured = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
+            List<String> chain = modelChain(spec, configured);
+            boolean chained = chain.size() > 1;
+            boolean hasNext = i + 1 < ranked.size();
+            ExecutionResult res = null;
+            boolean modelsExhausted = false;
+
+            for (int m = 0; m < chain.size(); m++) {
+                String model = chain.get(m);
+                long now = Instant.now().getEpochSecond();
+                if (model != null && cooldownStore.isModelCoolingDown(spec.id(), model, now)) {
+                    trail.add(spec.id() + "/" + model + ":model_cooldown");
+                    ui.step(badge, "模型 " + model + " 仍在冷却中，已跳过");
+                    modelsExhausted = true;
+                    continue;
+                }
+                modelsExhausted = false;
+                String attempt = ranked.size() > 1 ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
+                res = runWithRetries(spec, criteria, prompt, workingDir, allowWrite,
+                        chained ? configured.forModel(model) : configured.withoutFallbacks(),
+                        timeout, badge, attempt, trail);
+                if (res.isSuccess()) {
+                    break;
+                }
+                FailureKind fk = res.failureKind();
+                boolean limited = fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED;
+                if (!(chained && limited)) {
+                    break;
+                }
+                CooldownEntry cd = cooldownStore.recordModel(
+                        spec.id(), model, fk, res.suggestedCooldownSec(), fk.name());
+                long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
+                trail.add(spec.id() + "/" + (model == null ? "default" : model) + ":" + fk.name().toLowerCase());
+                modelsExhausted = true;
+                if (m + 1 < chain.size()) {
+                    ui.warn(badge, "模型 " + (model == null ? "(default)" : model) + " 触发 " + fk
+                            + "（模型级冷却约 " + mins + "m）→ 同一 CLI 切换到下一个模型");
+                }
+            }
+
+            if (res == null) {
+                // Every model in the chain is cooling down: fall through to the next CLI.
+                if (hasNext) {
+                    ui.warn(badge, "所有模型均在冷却中 → 自动切换至 [" + ranked.get(i + 1).spec().id() + "] 接力执行");
+                } else {
+                    ui.error(badge, "所有模型均在冷却中，已无更多备用 CLI");
+                }
+                continue;
             }
 
             if (res.isSuccess()) {
                 trail.add(spec.id() + ":ok");
+                recordWorker(trackWorker, spec.id(), true);
                 return res.withFailoverTrail(trail);
             }
 
             FailureKind fk = res.failureKind();
-            trail.add(spec.id() + ":" + fk.name().toLowerCase());
+            if (!(chained && modelsExhausted)) {
+                trail.add(spec.id() + ":" + fk.name().toLowerCase());
+            }
             lastFailure = res.withFailoverTrail(trail);
+            if (!fk.isCooldownEligible()) {
+                recordWorker(trackWorker, spec.id(), false);
+            }
 
             boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
-            if (fk.isCooldownEligible()) {
+            boolean modelScopedCooldown = chained && modelsExhausted
+                    && (fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED);
+            if (modelScopedCooldown) {
+                String summary = "触发 " + fk + "，该 CLI 的全部备选模型均已耗尽";
+                if (hasNext) {
+                    ui.warn(badge, summary + " → 自动切换至 [" + ranked.get(i + 1).spec().id() + "] 接力执行");
+                } else {
+                    ui.error(badge, summary + "，已无更多备用 CLI");
+                }
+            } else if (fk.isCooldownEligible()) {
                 CooldownEntry cd = cooldownStore.record(
                         spec.id(),
                         fk,
@@ -109,13 +206,13 @@ public final class FailoverExecutor {
                 );
                 long mins = Math.max(1L, (cd.untilEpochSec() - cd.triggeredAtEpochSec()) / 60L);
                 String summary = "触发 " + fk;
-                if (i + 1 < ranked.size()) {
+                if (hasNext) {
                     String nextId = ranked.get(i + 1).spec().id();
                     ui.warn(badge, summary + "（熔断冷却约 " + mins + "m）→ 自动切换至 [" + nextId + "] 接力执行");
                 } else {
                     ui.error(badge, summary + "（熔断冷却约 " + mins + "m），已无更多备用 CLI");
                 }
-            } else if (fk.isFailoverEligible() && i + 1 < ranked.size()) {
+            } else if (fk.isFailoverEligible() && hasNext) {
                 String nextId = ranked.get(i + 1).spec().id();
                 String summary = modelDetail != null ? modelDetail : "执行异常 (" + fk + ", exit=" + res.exitCode() + ")";
                 ui.warn(badge, summary + " → 自动切换至 [" + nextId + "] 接力执行");
@@ -125,6 +222,119 @@ public final class FailoverExecutor {
             }
         }
 
+        if (lastFailure == null) {
+            throw new IllegalStateException(
+                    "所有候选 CLI 的可用模型均在冷却中（请运行 `steam cooldowns` 查看，或使用 `steam cooldowns --clear`）");
+        }
         return lastFailure;
+    }
+
+    private ExecutionResult runWithRetries(
+            AgentSpec spec,
+            StrengthRouter.RoutingCriteria criteria,
+            String prompt,
+            Path workingDir,
+            boolean allowWrite,
+            ModelOptions options,
+            Duration timeout,
+            String badge,
+            String attemptLabel,
+            List<String> trail
+    ) {
+        int retries = 0;
+        String effectivePrompt = prompt;
+        while (true) {
+            ExecutionResult res;
+            // The handle exists only while the CLI process runs, so queued or finished work never animates.
+            try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
+                res = runner.executeConfigured(
+                        spec,
+                        criteria.phase(),
+                        effectivePrompt,
+                        workingDir,
+                        allowWrite,
+                        options,
+                        timeout,
+                        ui.liveLineListener(spec.id(), progress)
+                );
+            }
+            if (res.isSuccess() || retries >= maxTransientRetries || !isTransient(res)) {
+                return res;
+            }
+            retries++;
+            trail.add(spec.id() + ":retry" + retries);
+            ui.warn(badge, "临时错误 (" + res.failureKind() + ")，同一 CLI 重试 " + retries + "/" + maxTransientRetries);
+            if (allowWrite && prompt != null) {
+                effectivePrompt = prompt + "\n\n" + RESUME_NOTICE;
+            }
+            if (!sleepBackoff(retries)) {
+                return res;
+            }
+        }
+    }
+
+    private boolean sleepBackoff(int retry) {
+        if (retryBackoffMillis <= 0L) {
+            return true;
+        }
+        try {
+            Thread.sleep(retryBackoffMillis * retry);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    static boolean isTransient(ExecutionResult res) {
+        FailureKind kind = res.failureKind();
+        if (kind == FailureKind.TIMEOUT) {
+            return true;
+        }
+        if (kind != FailureKind.EXECUTION_ERROR) {
+            return false;
+        }
+        String text = (res.stderr() == null ? "" : res.stderr()) + "\n" + (res.stdout() == null ? "" : res.stdout());
+        return TRANSIENT_PATTERN.matcher(text).find();
+    }
+
+    /**
+     * Effective ordered model chain: configured (or agent default) model first, then fallbacks.
+     * A {@code null} entry stands for the CLI's own default model.
+     */
+    static List<String> modelChain(AgentSpec spec, ModelOptions options) {
+        LinkedHashSet<String> chain = new LinkedHashSet<>();
+        String primary = options.model() != null ? options.model() : spec.defaultModel();
+        if (primary != null && primary.isBlank()) {
+            primary = null;
+        }
+        if (primary != null) {
+            chain.add(primary);
+        }
+        chain.addAll(options.fallbackModels());
+        List<String> out = new ArrayList<>(chain);
+        if (out.isEmpty() || (primary == null && !options.fallbackModels().isEmpty())) {
+            out.add(0, null);
+        }
+        return out;
+    }
+
+    private void recordWorker(boolean track, String agentId, boolean success) {
+        if (track) {
+            failureStore.recordOutcome(agentId, success);
+        }
+    }
+
+    private static Long envLong(String name, long fallback, long min, long max) {
+        String raw = System.getenv(name);
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            long v = Long.parseLong(raw.trim());
+            return Math.max(min, Math.min(max, v));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 }

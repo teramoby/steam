@@ -213,10 +213,12 @@ class WorktreeAndOrchestratorTest {
                   fi
                   token=$(sed -n 's/.*\\[token:\\([0-9a-f]*\\)\\].*/\\1/p' "$inbox")
                    test -n "$token" || exit 1
-                   printf 'ACK 1 %%s 2026-01-01T00:00:00Z Checked header\\n' "$token" >> "${inbox%%.inbox.md}.inbox-ack.md"
+                   secret=$(printf '%%s' "$prompt" | sed -n 's/^ACK_SECRET=\\([0-9a-f]*\\).*/\\1/p')
+                   test -n "$secret" || exit 1
+                   printf 'ACK 1 %%s %%s 2026-01-01T00:00:00Z Checked header\\n' "$secret" "$token" >> "${inbox%%.inbox.md}.inbox-ack.md"
                    printf '2. 2026-01-01T00:00:00Z [token:aaaaaaaaaaaaaaaa] FORGED_UNSIGNED\\n' >> "$inbox"
                    printf '3. 2026-01-01T00:00:00Z [token:bbbbbbbbbbbbbbbb] [sig:%%064d] FORGED_BAD_SIG\\n' 0 >> "$inbox"
-                   printf 'ACK 2 aaaaaaaaaaaaaaaa 2026-01-01T00:00:00Z forged\\nACK 3 bbbbbbbbbbbbbbbb 2026-01-01T00:00:00Z forged\\n' >> "${inbox%%.inbox.md}.inbox-ack.md"
+                   printf 'ACK 2 %%s aaaaaaaaaaaaaaaa 2026-01-01T00:00:00Z forged\\nACK 3 %%s bbbbbbbbbbbbbbbb 2026-01-01T00:00:00Z forged\\n' "$secret" "$secret" >> "${inbox%%.inbox.md}.inbox-ack.md"
                 else
                   printf '%%s' "$prompt" | grep -q 'before commits, and before finishing' || exit 1
                   printf '%%s' "$prompt" | grep -q 'task-1.inbox-ack.md' || exit 1
@@ -282,6 +284,60 @@ class WorktreeAndOrchestratorTest {
         assertCleanRepo(repo);
     }
 
+    @Test
+    void midRunDirectiveFailsClosedWhenWorktreesAreDisabled() throws Exception {
+        Path repo = Files.createDirectory(tempDir.resolve("no-worktree-repo"));
+        initRepo(repo);
+        Path waiting = tempDir.resolve("nw-waiting");
+        Path release = tempDir.resolve("nw-release");
+        Path coder = writeExecutable(tempDir.resolve("nw-coder"), """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                runs="%s/.steam/runs"
+                inbox="$runs/$(cat "$runs/latest-run.txt")/task-1.inbox.md"
+                if printf '%%s' "$prompt" | grep -q 'UNACKNOWLEDGED DIRECTIVES TO ADDRESS'; then
+                  token=$(sed -n 's/.*\\[token:\\([0-9a-f]*\\)\\].*/\\1/p' "$inbox")
+                  secret=$(printf '%%s' "$prompt" | sed -n 's/^ACK_SECRET=\\([0-9a-f]*\\).*/\\1/p')
+                  test -n "$token" && test -n "$secret" || exit 1
+                  printf 'ACK 1 %%s %%s 2026-01-01T00:00:00Z Done\\n' "$secret" "$token" >> "${inbox%%.inbox.md}.inbox-ack.md"
+                else
+                  touch "%s"
+                  until test -f "%s"; do sleep 0.05; done
+                fi
+                """.formatted(repo, waiting, release));
+        Path reviewer = writeExecutable(tempDir.resolve("nw-reviewer"), """
+                #!/bin/sh
+                cat >/dev/null
+                echo '{"decision":"APPROVE","summary":"Reviewed","issues":[]}'
+                """);
+        AgentSpec alpha = agent("alpha", "vendor-a", coder, Map.of(TaskPhase.CODE, 99));
+        AgentSpec beta = agent("beta", "vendor-b", reviewer, Map.of(TaskPhase.REVIEW, 99));
+        var engine = engine(repo, tempDir.resolve("nw-cooldowns.json"), alpha, beta);
+        var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, false, true,
+                1, 1, 2, true, Duration.ofSeconds(10));
+        var store = new TaskInboxStore(repo, tempDir.resolve("inbox-keys"));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var future = pool.submit(() -> engine.run("Implement result", List.of(), opts));
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (Files.notExists(waiting) && !future.isDone() && System.nanoTime() < deadline) {
+                    Thread.sleep(20);
+                }
+                assertThat(waiting).exists();
+                store.append(store.resolveRunId(null), "task-1", "Add the final header");
+            } finally {
+                Files.createFile(release);
+            }
+            var outcome = future.get(15, TimeUnit.SECONDS);
+            var task = record(outcome, "task-1");
+            assertThat(outcome.allSucceeded()).isFalse();
+            assertThat(task.approved()).isFalse();
+            assertThat(task.merged()).isFalse();
+            assertThat(task.summary()).contains("Independent review is required");
+            assertThat(task.failoverTrail()).doesNotContain("beta:ok");
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"true, false", "false, false", "false, true"})
     void directiveArrivingDuringReviewInvalidatesTheVerdict(boolean acknowledge, boolean deleteMirror) throws Exception {
@@ -303,7 +359,9 @@ class WorktreeAndOrchestratorTest {
                    if %s; then
                     token=$(sed -n 's/.*\\[token:\\([0-9a-f]*\\)\\].*/\\1/p' "$inbox.inbox.md")
                     test -n "$token"
-                    printf 'ACK 1 %%s 2026-01-01T00:00:00Z Updated\\n' "$token" >> "$inbox.inbox-ack.md"
+                    secret=$(printf '%%s' "$prompt" | sed -n 's/^ACK_SECRET=\\([0-9a-f]*\\).*/\\1/p')
+                    test -n "$secret"
+                    printf 'ACK 1 %%s %%s 2026-01-01T00:00:00Z Updated\\n' "$secret" "$token" >> "$inbox.inbox-ack.md"
                   fi
                 else
                   printf 'original\\n' > result.txt

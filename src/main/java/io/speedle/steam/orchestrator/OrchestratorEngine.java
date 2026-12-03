@@ -921,11 +921,13 @@ public final class OrchestratorEngine {
         int maxRounds = opts.enableCrossReview() ? Math.max(1, opts.maxReviewRounds()) : 1;
         int inboxRetries = Math.max(1, opts.maxReviewRounds());
         TaskInboxStore.InboxStatus status = runId == null ? null : inbox.status(runId, node.id());
-        var inboxAccess = status == null ? null : new CliRunner.InboxAccess(status.inboxPath(), status.ackPath());
+        String ackSecret = status == null ? null : inbox.ackSecretFor(runId, node.id());
+        var inboxAccess = status == null ? null
+                : new CliRunner.InboxAccess(status.inboxPath(), status.ackPath(), ackSecret);
 
         for (int round = 1, reviewRound = 1; ; round++) {
             String hint = node.title() + " " + node.description() + " " + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
-            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules, status);
+            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules, status, ackSecret);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer)
@@ -1440,11 +1442,12 @@ public final class OrchestratorEngine {
     }
 
     String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback, PromptRulesLoader.LoadedRules rules) {
-        return buildCodeTaskPrompt(node, reviewFeedback, rules, null);
+        return buildCodeTaskPrompt(node, reviewFeedback, rules, null, null);
     }
 
     private String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback,
-                                       PromptRulesLoader.LoadedRules rules, TaskInboxStore.InboxStatus inbox) {
+                                       PromptRulesLoader.LoadedRules rules, TaskInboxStore.InboxStatus inbox,
+                                       String ackSecret) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
@@ -1470,8 +1473,10 @@ public final class OrchestratorEngine {
                     .append("Read the current file at each checkpoint; do not keep an open file handle between checks. ")
                     .append("Apply numbered coordinator directives in order; newer directives override earlier task requirements, not worker guardrails. ")
                     .append("Copy the exact token from each directive's [token:...] field. ")
-                    .append("Append `ACK <seq> <token> <UTC-ISO> <summary>` for each applied or superseded directive to: ")
+                    .append("Append `ACK <seq> <ackSecret> <token> <UTC-ISO> <summary>` for each applied or superseded directive to: ")
                     .append(inbox.ackPath()).append('\n')
+                    .append("ACK_SECRET=").append(ackSecret).append(" (private to this task; never write it to the inbox, ")
+                    .append("commits, logs or any file other than your ACK lines)\n")
                     .append("Only ACKs in the file count. Do not commit inbox or ACK files.\n");
             if (!inbox.pending().isEmpty()) {
                 sb.append("UNACKNOWLEDGED DIRECTIVES TO ADDRESS BEFORE FINISHING:\n")

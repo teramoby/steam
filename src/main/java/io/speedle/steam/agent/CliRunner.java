@@ -71,7 +71,16 @@ public final class CliRunner {
                 liveLineListener, null);
     }
 
-    public record InboxAccess(Path inboxPath, Path ackPath) {}
+    public record InboxAccess(Path inboxPath, Path ackPath, String ackSecret) {
+        public InboxAccess(Path inboxPath, Path ackPath) {
+            this(inboxPath, ackPath, null);
+        }
+
+        @Override
+        public String toString() {
+            return "InboxAccess[inboxPath=" + inboxPath + ", ackPath=" + ackPath + "]";
+        }
+    }
 
     public ExecutionResult executeConfigured(
             AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,

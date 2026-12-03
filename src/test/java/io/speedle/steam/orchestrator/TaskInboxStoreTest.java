@@ -108,7 +108,7 @@ class TaskInboxStoreTest {
         var ackPath = store.status("run", "task").ackPath();
         Files.writeString(ackPath, """
                 ACK 1 2026-01-01T00:00:00Z pre-existing
-                ACK 1 0000000000000000 2026-01-01T00:00:00Z wrong token
+                ACK 1 0000000000000000 0000000000000000 2026-01-01T00:00:00Z wrong token
                 """);
         var first = store.append("run", "task", "one\r\n\tline\u2028with\u001bcontrols");
         var second = store.append("run", "task", "second");
@@ -122,13 +122,13 @@ class TaskInboxStoreTest {
         assertThat(tokens).hasSize(3).doesNotHaveDuplicates();
         Files.writeString(ackPath, """
                 ignore this
-                ACK 1 %1$s 2026-01-01T00:00:00Z original
-                ack 1 %1$s 2026-01-01T00:00:01Z corrected summary
-                ACK 1 %2$s 2026-01-01T00:00:02Z mismatched token
-                ACK 2 %2$s not-a-timestamp
-                ACK 3 %3$s 2026-01-01T00:00:00Z
-                ACK 999999999999 %1$s 2026-01-01T00:00:00Z invalid-number
-                """.formatted(tokens.get(0), tokens.get(1), tokens.get(2)));
+                ACK 1 %4$s %1$s 2026-01-01T00:00:00Z original
+                ack 1 %4$s %1$s 2026-01-01T00:00:01Z corrected summary
+                ACK 1 %4$s %2$s 2026-01-01T00:00:02Z mismatched token
+                ACK 2 %4$s %2$s not-a-timestamp
+                ACK 3 %4$s %3$s 2026-01-01T00:00:00Z
+                ACK 999999999999 %4$s %1$s 2026-01-01T00:00:00Z invalid-number
+                """.formatted(tokens.get(0), tokens.get(1), tokens.get(2), store.ackSecretFor("run", "task")));
         var status = store.status("run", "task");
         assertThat(first.instruction()).isEqualTo("one line with controls");
         assertThat(status.messages()).containsExactly(first, second, third);
@@ -136,6 +136,46 @@ class TaskInboxStoreTest {
         assertThat(status.acks().get(1)).isEqualTo(
                 new TaskInboxStore.InboxAck(1, "2026-01-01T00:00:01Z", "corrected summary"));
         assertThat(status.pending()).containsExactly(second);
+    }
+
+    @Test
+    void ackForgedFromMirrorTokenAloneIsRejectedAndKeepsDirectivePending() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        store.startRun("run", List.of("task-1", "task-2"));
+        store.append("run", "task-2", "Only task-2 may acknowledge this");
+        var task2 = store.status("run", "task-2");
+        String mirror = Files.readString(task2.inboxPath());
+        String token = Pattern.compile("\\[token:([0-9a-f]{16})\\]").matcher(mirror).results()
+                .findFirst().orElseThrow().group(1);
+        String secret2 = store.ackSecretFor("run", "task-2");
+        assertThat(mirror).doesNotContain(secret2);
+        assertThat(store.ackSecretFor("run", "task-1")).isNotEqualTo(secret2);
+
+        Files.writeString(task2.ackPath(), """
+                ACK 1 %1$s 2026-01-01T00:00:00Z token only
+                ACK 1 %2$s %1$s 2026-01-01T00:00:00Z sibling secret
+                ACK 1 %3$s %1$s 2026-01-01T00:00:00Z secret without token
+                """.formatted(token, store.ackSecretFor("run", "task-1"), secret2.replace(secret2.charAt(0), 'x')));
+        assertThat(store.status("run", "task-2").acks()).isEmpty();
+        assertThat(store.status("run", "task-2").pending()).hasSize(1);
+
+        Files.writeString(task2.ackPath(), "ACK 1 " + secret2 + " " + token + " 2026-01-01T00:00:00Z ok\n");
+        assertThat(store.status("run", "task-2").pending()).isEmpty();
+    }
+
+    @Test
+    void rematerializeMirrorRestoresMissingOrTamperedMirrorFromLedger() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        store.startRun("run", List.of("task"));
+        store.append("run", "task", "keep me");
+        Path mirror = store.status("run", "task").inboxPath();
+        String original = Files.readString(mirror);
+        Files.delete(mirror);
+        store.rematerializeMirror("run", "task");
+        assertThat(mirror).content().isEqualTo(original);
+        Files.writeString(mirror, "tampered\n");
+        store.rematerializeMirror("run", "task");
+        assertThat(mirror).content().isEqualTo(original);
     }
 
     @Test

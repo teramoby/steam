@@ -42,7 +42,7 @@ public final class TaskInboxStore {
     private static final Pattern ID = Pattern.compile("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}");
     private static final Pattern MESSAGE = Pattern.compile(
             "^([1-9][0-9]*)\\. (\\S+) \\[token:([0-9a-f]{16})\\] \\[sig:([0-9a-f]{64})\\] (.+)$");
-    private static final Pattern ACK = Pattern.compile("^ACK\\s+(\\d+)\\s+([0-9a-f]{16})\\s+(\\S+)(?:\\s+(.*))?$",
+    private static final Pattern ACK = Pattern.compile("^ACK\\s+(\\d+)\\s+([0-9a-f]{16})\\s+([0-9a-f]{16})\\s+(\\S+)(?:\\s+(.*))?$",
             Pattern.CASE_INSENSITIVE);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final HexFormat HEX = HexFormat.of();
@@ -159,6 +159,20 @@ public final class TaskInboxStore {
         });
     }
 
+    /** Rewrite the workspace mirror from the authoritative ledger when it is missing or out of sync. */
+    public void rematerializeMirror(String runId, String taskId) throws IOException {
+        inboxPath(runId, taskId);
+        Path ledger = ledgerDirectory(runId);
+        Path records = ledger.resolve(taskId + LEDGER_SUFFIX);
+        lockTask(ledger, taskId, () -> {
+            String content = readRequiredFile(records);
+            parseMessages(content, runMac(runId), runId, taskId);
+            Path mirror = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
+            if (!content.equals(readFile(mirror))) atomicWrite(mirror, content);
+            return null;
+        });
+    }
+
     public InboxStatus status(String runId, String taskId) throws IOException {
         return readStatus(inboxPath(runId, taskId), runId, taskId);
     }
@@ -213,7 +227,7 @@ public final class TaskInboxStore {
         Map<Integer, String> tokens = new LinkedHashMap<>();
         entries.forEach(entry -> tokens.put(entry.message().sequence(), entry.token()));
         List<InboxMessage> messages = entries.stream().map(StoredMessage::message).toList();
-        Map<Integer, InboxAck> acks = Map.copyOf(parseAcks(readFile(ack), tokens));
+        Map<Integer, InboxAck> acks = Map.copyOf(parseAcks(readFile(ack), tokens, ackSecret(mac, runId, taskId)));
         return new InboxStatus(runId, taskId, inbox, ack, messages, acks,
                 messages.stream().filter(message -> !acks.containsKey(message.sequence())).toList());
     }
@@ -326,14 +340,33 @@ public final class TaskInboxStore {
         return bytes;
     }
 
-    private static Map<Integer, InboxAck> parseAcks(String content, Map<Integer, String> tokens) {
+    /**
+     * Per-task ACK credential derived from the per-run key. It is disclosed only in that task's CODE worker
+     * prompt and never written to the workspace mirror, so sibling workers cannot forge ACKs for it.
+     */
+    public String ackSecretFor(String runId, String taskId) throws IOException {
+        validateId(taskId, "taskId");
+        return ackSecret(runMac(runId), runId, taskId);
+    }
+
+    private static String ackSecret(Mac mac, String runId, String taskId) {
+        byte[] digest = mac.doFinal(("ack-secret:" + runId + ":" + taskId).getBytes(StandardCharsets.UTF_8));
+        return HEX.formatHex(digest, 0, 8);
+    }
+
+    private static boolean constantTimeEquals(String actual, String expected) {
+        return expected != null && MessageDigest.isEqual(
+                actual.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Map<Integer, InboxAck> parseAcks(String content, Map<Integer, String> tokens, String ackSecret) {
         Map<Integer, InboxAck> acks = new LinkedHashMap<>();
         content.lines().map(ACK::matcher).filter(m -> m.matches()).forEach(m -> {
             try {
                 int sequence = Integer.parseInt(m.group(1));
-                if (m.group(2).equals(tokens.get(sequence))) {
-                    Instant.parse(m.group(3));
-                    acks.put(sequence, new InboxAck(sequence, m.group(3), m.group(4) == null ? "" : m.group(4)));
+                if (constantTimeEquals(m.group(2), ackSecret) && constantTimeEquals(m.group(3), tokens.get(sequence))) {
+                    Instant.parse(m.group(4));
+                    acks.put(sequence, new InboxAck(sequence, m.group(4), m.group(5) == null ? "" : m.group(5)));
                 }
             } catch (NumberFormatException | DateTimeParseException ignored) {
                 // Ignore malformed ACKs.

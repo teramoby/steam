@@ -777,7 +777,7 @@ public final class SteamCommand implements Callable<Integer> {
         List<String> message;
 
         @Override
-        public Integer call() throws IOException {
+        public Integer call() {
             var store = options.store(spec);
             String runId;
             Path path;
@@ -788,12 +788,23 @@ public final class SteamCommand implements Callable<Integer> {
                 sent = store.append(runId, taskId, String.join(" ", message));
             } catch (IllegalArgumentException e) {
                 return inboxInputError(spec, e);
+            } catch (IOException e) {
+                var err = spec.commandLine().getErr();
+                err.println(TerminalText.sanitize("Could not deliver the directive: " + e.getMessage()
+                        + ". If it was recorded in the ledger, `steam inbox " + taskId
+                        + "` re-creates the task inbox mirror."));
+                err.flush();
+                return CommandLine.ExitCode.SOFTWARE;
             }
             var out = spec.commandLine().getOut();
-            out.println(options.json(spec) ? JSON.writeValueAsString(Map.of(
-                    "runId", runId, "taskId", taskId, "sequence", sent.sequence(),
-                    "timestampUtc", sent.timestampUtc().toString(), "inboxPath", path.toString()))
-                    : TaskInboxText.sent(sent.sequence(), path));
+            try {
+                out.println(options.json(spec) ? JSON.writeValueAsString(Map.of(
+                        "runId", runId, "taskId", taskId, "sequence", sent.sequence(),
+                        "timestampUtc", sent.timestampUtc().toString(), "inboxPath", path.toString()))
+                        : TaskInboxText.sent(sent.sequence(), path));
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
             out.flush();
             return 0;
         }
@@ -814,6 +825,16 @@ public final class SteamCommand implements Callable<Integer> {
             try {
                 runId = store.resolveRunId(options.runId);
                 statuses = taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
+                for (var status : statuses) {
+                    try {
+                        store.rematerializeMirror(runId, status.taskId());
+                    } catch (IOException | IllegalArgumentException e) {
+                        var err = spec.commandLine().getErr();
+                        err.println(TerminalText.sanitize("Could not refresh the inbox mirror for "
+                                + status.taskId() + ": " + e.getMessage()));
+                        err.flush();
+                    }
+                }
             } catch (IllegalArgumentException e) {
                 return inboxInputError(spec, e);
             }

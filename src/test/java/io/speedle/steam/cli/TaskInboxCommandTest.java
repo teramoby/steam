@@ -43,7 +43,7 @@ class TaskInboxCommandTest {
         var status = store.status("first-run", "task-1");
         String token = Pattern.compile("\\[token:([0-9a-f]{16})\\]")
                 .matcher(Files.readString(status.inboxPath())).results().findFirst().orElseThrow().group(1);
-        Files.writeString(status.ackPath(), "ACK 1 " + token + " 2026-01-01T00:00:00Z added \u001b[2Jheader\n");
+        Files.writeString(status.ackPath(), "ACK 1 " + store.ackSecretFor("first-run", "task-1") + " " + token + " 2026-01-01T00:00:00Z added \u001b[2Jheader\n");
         assertThat(run("inbox")).contains("Run first-run", "task-1 (0 pending)", "task-2 (0 pending)",
                 "Add a header", "ACK 2026-01-01T00:00:00Z added \\u{1B}[2Jheader").doesNotContain("\u001b");
 
@@ -58,6 +58,23 @@ class TaskInboxCommandTest {
         assertThat(task.path("messages").get(1).path("instruction").asText()).isEqualTo("Also add a footer");
         assertThat(task.path("acks").get(0).path("summary").asText()).isEqualTo("added \\u{1B}[2Jheader");
         assertThat(run("inbox", "task-1")).contains("second-run", "0 pending").doesNotContain("footer");
+    }
+
+    @Test
+    void tellReportsMirrorFailureCleanlyAndInboxRematerializesFromLedger() throws Exception {
+        var store = new TaskInboxStore(workspace);
+        store.startRun("run-1", List.of("task-1"));
+        Path mirror = store.status("run-1", "task-1").inboxPath();
+        Files.delete(mirror);
+        Files.createDirectory(mirror);
+        String error = execute(1, "tell", "task-1", "Keep going");
+        assertThat(error).contains("Could not deliver the directive", "recorded", "steam inbox task-1")
+                .doesNotContain("\tat ", "Exception");
+        assertThat(store.status("run-1", "task-1").messages()).hasSize(1);
+        Files.delete(mirror);
+        assertThat(run("inbox", "task-1")).contains("Keep going", "1 pending");
+        assertThat(mirror).isRegularFile().content().contains("Keep going");
+        assertThat(run("tell", "task-1", "Second")).contains("Sent directive #2");
     }
 
     @Test

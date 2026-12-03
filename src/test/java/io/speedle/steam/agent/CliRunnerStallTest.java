@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -135,6 +136,107 @@ class CliRunnerStallTest {
         assertThat(completed.exitCode()).isEqualTo(expectedExitCode);
         assertThat(completed.failureKind()).isEqualTo(kind);
         assertThat(completed.suggestedCooldownSec()).isEqualTo(kind.defaultCooldownSeconds());
+        assertThat(interruptedAfterReturn).isTrue();
+    }
+
+    @Test
+    void interruptedDrainKeepsStderrDiagnosticsCapturedBeforeEof() throws Exception {
+        // Neither reader reaches EOF: both joins must fall back to what has been captured.
+        var stdoutReader = new CompletableFuture<String>();
+        var stderrReader = new CompletableFuture<String>();
+        var stdoutCapture = new CliRunner.StreamCapture();
+        var stderrCapture = new CliRunner.StreamCapture();
+        stdoutCapture.appendLine("done");
+        stderrCapture.appendLine("rate limit exceeded");
+        var rawOut = new AtomicReference<String>();
+        var rawErr = new AtomicReference<String>();
+        var interruptedAfterJoins = new AtomicBoolean();
+        Thread thread = Thread.ofVirtual().start(() -> {
+            rawOut.set(CliRunner.awaitReader(stdoutReader, stdoutCapture, 15));
+            rawErr.set(CliRunner.awaitReader(stderrReader, stderrCapture, 15));
+            interruptedAfterJoins.set(Thread.currentThread().isInterrupted());
+        });
+
+        awaitPipeDrain(thread);
+        thread.interrupt();
+        thread.join(Duration.ofSeconds(10));
+
+        assertThat(thread.isAlive()).isFalse();
+        assertThat(interruptedAfterJoins).isTrue();
+        assertThat(stdoutReader.isCancelled()).isTrue();
+        assertThat(stderrReader.isCancelled()).isTrue();
+        assertThat(rawOut.get()).isEqualTo("done\n");
+        assertThat(rawErr.get()).isEqualTo("rate limit exceeded\n");
+        var cls = FailureClassifier.classify(1, rawOut.get(), rawErr.get(), false);
+        assertThat(cls.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(cls.kind().isCooldownEligible()).isTrue();
+    }
+
+    @Test
+    void completedReaderValueWinsOverCaptureEvenWhenInterrupted() {
+        var capture = new CliRunner.StreamCapture();
+        capture.appendLine("partial");
+        Thread.currentThread().interrupt();
+        try {
+            assertThat(CliRunner.awaitReader(CompletableFuture.completedFuture("full\n"), capture, 15))
+                    .isEqualTo("full\n");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void pipeDrainInterruptionKeepsRateLimitWhileStderrIsStillOpen() throws Exception {
+        // A background child keeps stderr open after the shell exits, so the stderr reader has
+        // captured the provider diagnostic but is still waiting for EOF when the drain is interrupted.
+        var agent = new AgentSpec("shell", "Shell", "local", "/bin/sh",
+                List.of("-c", """
+                        echo 'rate limit exceeded' >&2
+                        sleep 30 </dev/null >/dev/null &
+                        echo $! > "$PWD/stderr-holder.pid"
+                        sleep 0.3
+                        echo done
+                        exit 1
+                        """),
+                List.of(), List.of(), null, null, Map.of(), List.of(), true);
+        var registry = new AgentRegistry(new CooldownStore(workspace.resolve("cooldowns.json")),
+                List.of(agent), List.of());
+        var result = new AtomicReference<ExecutionResult>();
+        var interruptedAfterReturn = new AtomicBoolean();
+        var releaseStdout = new CountDownLatch(1);
+        Thread thread = Thread.ofVirtual().start(() -> {
+            result.set(new CliRunner(registry).execute(agent, TaskPhase.EXPLORE, null, workspace,
+                    false, null, Duration.ofSeconds(30), null, line -> {
+                        try {
+                            releaseStdout.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }));
+            interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
+        });
+
+        long holderPid = -1;
+        try {
+            holderPid = awaitPid(workspace.resolve("stderr-holder.pid"));
+            awaitPipeDrain(thread);
+            thread.interrupt();
+            thread.join(Duration.ofSeconds(10));
+        } finally {
+            releaseStdout.countDown();
+            if (holderPid > 0) {
+                ProcessHandle.of(holderPid).ifPresent(ProcessHandle::destroyForcibly);
+            }
+        }
+
+        assertThat(thread.isAlive()).isFalse();
+        ExecutionResult completed = result.get();
+        assertThat(completed.exitCode()).isEqualTo(1);
+        assertThat(completed.failureKind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(completed.stderr()).contains("rate limit exceeded");
+        assertThat(completed.suggestedCooldownSec())
+                .isEqualTo(FailureKind.RATE_LIMITED.defaultCooldownSeconds());
         assertThat(interruptedAfterReturn).isTrue();
     }
 

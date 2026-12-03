@@ -952,7 +952,11 @@ public final class SteamCommand implements Callable<Integer> {
                 store.clearAll();
                 if (!json) System.out.println("已清空所有熔断冷却记录。");
             } else if (clearAgent != null && !clearAgent.isBlank()) {
-                store.clear(clearAgent.trim().toLowerCase(Locale.ROOT));
+                String requested = clearAgent.trim();
+                String resolved = new AgentRegistry(store, null).findSpec(requested)
+                        .map(AgentSpec::id)
+                        .orElse(requested.toLowerCase(Locale.ROOT));
+                store.clear(resolved);
                 if (!json) System.out.println("已解除 [" + clearAgent + "] 的熔断冷却。");
             }
 

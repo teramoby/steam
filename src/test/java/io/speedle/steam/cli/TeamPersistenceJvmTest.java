@@ -348,6 +348,22 @@ class TeamPersistenceJvmTest {
         assertThat(persistedLimits.has("MyAgent")).isFalse();
     }
 
+    @Test
+    void cooldownsClearAgentResolvesAliasAndRetainsUnrelatedEntries() throws Exception {
+        io.speedle.steam.agent.CooldownStore store =
+                new io.speedle.steam.agent.CooldownStore(xdg.resolve("steam/cooldowns.json"));
+        store.record("kiro", io.speedle.steam.model.FailureKind.RATE_LIMITED, 600L, "429 agent");
+        store.recordModel("kiro", "claude-sonnet-4", io.speedle.steam.model.FailureKind.RATE_LIMITED, 600L, "429 model");
+        store.record("codex", io.speedle.steam.model.FailureKind.RATE_LIMITED, 600L, "429 codex");
+
+        Result res = steam(null, "cooldowns", "--clear-agent", "kiro-cli", "--json");
+        assertThat(res.exit()).isZero();
+        var active = JSON.readTree(res.output());
+        assertThat(active.isArray()).isTrue();
+        assertThat(active.size()).isEqualTo(1);
+        assertThat(active.get(0).get("agentId").asText()).isEqualTo("codex");
+    }
+
     private Path repo(String name) throws Exception {
         Path dir = Files.createDirectories(tmp.resolve(name));
         git(dir, "init", "-b", "main");

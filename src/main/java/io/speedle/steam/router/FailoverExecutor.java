@@ -105,6 +105,13 @@ public final class FailoverExecutor {
             trail.add(spec.id() + ":" + fk.name().toLowerCase());
             lastFailure = res.withFailoverTrail(trail);
 
+            if (fk == FailureKind.CANCELLED || Thread.currentThread().isInterrupted()) {
+                // The caller is shutting down. Trying another candidate would abort immediately,
+                // log a fake failover and cool down an agent that never actually ran.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
+            }
+
             boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;

@@ -256,7 +256,8 @@ public final class PatrolInspector {
         return Path.of(result.replaceFirst("\n$", "")).normalize();
     }
 
-    private static String runReadCommand(Path cwd, Duration timeout, List<String> argv)
+    /** Package-private so tests can exercise the bounded reader and its post-exit grace window. */
+    static String runReadCommand(Path cwd, Duration timeout, List<String> argv)
             throws IOException, InterruptedException {
         ProcessBuilder builder = ChildEnvironment.scrub(new ProcessBuilder(argv)).directory(cwd.toFile())
                 .redirectError(ProcessBuilder.Redirect.DISCARD);
@@ -277,7 +278,11 @@ public final class PatrolInspector {
             if (!process.waitFor(timeout.toNanos(), TimeUnit.NANOSECONDS) || process.exitValue() != 0) {
                 throw new IOException("Read-only command failed or timed out");
             }
-            byte[] bytes = output.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            // The process already exited successfully, so the remaining budget may be zero. Give
+            // the reader a grace floor: draining a buffered pipe must never turn a completed
+            // command into a spurious timeout that downgrades a CRITICAL queue-head finding.
+            long readerWait = Math.max(deadline - System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(500));
+            byte[] bytes = output.get(readerWait, TimeUnit.NANOSECONDS);
             if (bytes.length > OUTPUT_LIMIT) throw new IOException("Read-only command output too large");
             return new String(bytes, StandardCharsets.UTF_8);
         } catch (ExecutionException | TimeoutException e) {

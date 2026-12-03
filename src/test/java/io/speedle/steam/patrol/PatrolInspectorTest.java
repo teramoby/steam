@@ -1,8 +1,11 @@
 package io.speedle.steam.patrol;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.merge.MergeQueueItem;
 import io.speedle.steam.merge.MergeQueueStore;
@@ -19,6 +22,7 @@ import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -174,6 +178,58 @@ class PatrolInspectorTest {
             assertThat(f.severity()).isEqualTo(PatrolFinding.Severity.WARN);
             assertThat(f.message()).isEqualTo("Open PR check unavailable");
         });
+    }
+
+    @Test
+    void readCommandDrainsOutputThatClosesJustAfterTheProcessExits() throws Exception {
+        // The shell exits immediately but a background child keeps stdout open past the command
+        // deadline; the post-exit grace window must still deliver the buffered output.
+        String output = PatrolInspector.runReadCommand(repo, Duration.ofMillis(200),
+                List.of("/bin/sh", "-c", "printf hello; ( sleep 0.3 ) &"));
+        assertThat(output).isEqualTo("hello");
+    }
+
+    @Test
+    void readCommandStillFailsAndKillsACommandThatOutlivesItsTimeout() {
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> PatrolInspector.runReadCommand(repo, Duration.ofMillis(150),
+                List.of("/bin/sh", "-c", "sleep 5")))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("failed or timed out");
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(3));
+    }
+
+    @Test
+    void githubTitlesLoseBidiAndZeroWidthCharactersInReportAndJson() throws Exception {
+        var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK, (cwd, timeout, argv) -> {
+            if (argv.getFirst().equals("git")) return argv.get(2).equals("rev-parse") ? repo.toString() : "";
+            return """
+                    [{"number":7,"title":"evil\\u202Etitle\\u200B\\uFEFFx","mergeable":"CONFLICTING",
+                      "isDraft":false,"statusCheckRollup":[]}]
+                    """;
+        });
+        var report = inspector.inspect(true);
+        assertThat(report.findings()).singleElement().satisfies(finding ->
+                assertThat(finding.subject()).isEqualTo("#7 eviltitlex"));
+        String json = new ObjectMapper().registerModule(new JavaTimeModule())
+                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+                .writeValueAsString(report);
+        assertThat(json).contains("#7 eviltitlex")
+                .doesNotContain(new String(Character.toChars(0x202E)),
+                        new String(Character.toChars(0x200B)),
+                        new String(Character.toChars(0xFEFF)));
+    }
+
+    @Test
+    void findingFieldsAreLengthCappedWithoutSplittingSurrogatePairs() {
+        PatrolFinding ascii = new PatrolFinding(PatrolFinding.Severity.WARN, "github",
+                "#1 " + "a".repeat(400), "message", "action");
+        assertThat(ascii.subject()).hasSize(160).endsWith("...");
+
+        String emoji = new String(Character.toChars(0x1F600)).repeat(400);
+        PatrolFinding unicode = new PatrolFinding(PatrolFinding.Severity.WARN, "github", emoji, "message", "action");
+        assertThat(unicode.subject().codePointCount(0, unicode.subject().length())).isEqualTo(160);
+        assertThat(unicode.subject()).endsWith("...");
     }
 
     @Test

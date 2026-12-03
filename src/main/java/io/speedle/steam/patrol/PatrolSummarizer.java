@@ -19,6 +19,8 @@ public final class PatrolSummarizer {
             List.of(), List.of("--version"), "--model", "haiku", Map.of(), List.of(), true);
 
     public String summarize(PatrolReport report) {
+        // The explicit-spec constructor reads neither ~/.config/steam/agents.json nor a workspace
+        // agents.json, so user overrides cannot re-enable tools or replace this hardened spec.
         var registry = new AgentRegistry(new CooldownStore(), List.of(AGENT), AgentRegistry.defaultSearchDirs());
         // Run outside the inspected workspace, with tools, MCP and session persistence disabled.
         var result = new CliRunner(registry).execute(AGENT, TaskPhase.EXPLORE, prompt(report),

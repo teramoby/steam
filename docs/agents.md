@@ -146,6 +146,7 @@ Every worker prompt starts with the same guardrail text. These measures reduce r
 | `MODEL_UNAVAILABLE` | unknown or unsupported model or effort | none | no |
 | `TIMEOUT` | step timeout | none | no |
 | `EXECUTION_ERROR` | other non-zero exits, or an `Error:` banner on exit 0 | none | no |
+| `CANCELLED` | the calling thread was interrupted, so the run was cancelled | none | no |
 
 If an error message contains a reset window such as `Resets in 1h36m25s` or `retry after 45s`, that window is used as the cooldown, limited to between 15 seconds and 4 hours. A 429 with a window of 10 minutes or more is treated as `QUOTA_EXHAUSTED`. `CooldownStore` keeps cooldowns in `$XDG_CONFIG_HOME/steam/cooldowns.json` (default `~/.config/steam/cooldowns.json`), written to a temporary file and moved into place atomically. `steam cooldowns` lists them and `steam cooldowns --clear` removes them.
 

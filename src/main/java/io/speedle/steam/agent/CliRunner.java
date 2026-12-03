@@ -184,6 +184,9 @@ public final class CliRunner {
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
             String rawOut = stripAnsi(awaitReader(stdoutReader, 15));
             String rawErr = stripAnsi(awaitReader(stderrReader, 15));
+            if (Thread.currentThread().isInterrupted()) {
+                return cancelled(spec, phase, startNanos, "Interrupted");
+            }
             if (outcome == WaitOutcome.STALLED) {
                 rawErr += "Subprocess stalled (no output for " + stallTimeout.toMillis() + " ms)\n";
             }
@@ -211,7 +214,10 @@ public final class CliRunner {
                 killProcessTree(process);
             }
             if (e instanceof InterruptedException) {
+                // Cancellation is not a provider outage: it must never enter failover or
+                // write a cooldown for an agent that was interrupted before it could run.
                 Thread.currentThread().interrupt();
+                return cancelled(spec, phase, startNanos, "Interrupted");
             }
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             return new ExecutionResult(
@@ -454,10 +460,24 @@ public final class CliRunner {
         try {
             String value = future.get(seconds, TimeUnit.SECONDS);
             return value == null ? "" : value;
+        } catch (InterruptedException e) {
+            // Future.get clears the flag; restore it so the caller still sees the cancellation.
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            return "";
         } catch (Exception e) {
             future.cancel(true);
             return "";
         }
+    }
+
+    /** Result for a caller-driven cancellation; never failover- or cooldown-eligible. */
+    private static ExecutionResult cancelled(AgentSpec spec, TaskPhase phase, long startNanos, String message) {
+        return new ExecutionResult(
+                spec.id(), spec.vendor(), phase, 130, "", message,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos),
+                FailureKind.CANCELLED, 0L, List.of()
+        );
     }
 
     private static void killProcessTree(Process process) {

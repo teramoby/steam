@@ -87,7 +87,7 @@ class TaskInboxBrokerTest {
                 assertThatThrownBy(() -> TaskInboxBroker.request(broker.port(), otherRun, OP,
                         new Request(Operation.APPEND, TASK, 0, "cross-run directive")))
                         .isInstanceOf(IllegalArgumentException.class)
-                        .hasMessageContaining("different run");
+                        .hasMessageContaining("rejected the request as invalid");
             }
 
             assertThat(handled).isEmpty();

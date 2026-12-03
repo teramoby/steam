@@ -716,7 +716,7 @@ class TaskInboxStoreTest {
         unsigned.startRun("no-operator", List.of("task"));
         assertThat(external.status("no-operator", "task").messages()).isEmpty();
         assertThatThrownBy(() -> external.append("no-operator", "task", "x", OP))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not enabled");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Operator authorization failed");
         assertThat(external.status("no-operator", "task").messages()).isEmpty();
     }
 

@@ -6,7 +6,9 @@ import java.nio.channels.Channels;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -37,6 +39,8 @@ public record WorkerReport(
     public static final int MAX_REPORT_BYTES = 64 * 1024;
     /** Max chars of {@link #body()} embedded into Coordinator recovery/clarification prompts. */
     public static final int MAX_PROMPT_BODY_CHARS = 8_000;
+    /** Max chars of {@link #headline()} inserted into Coordinator prompts. */
+    public static final int MAX_HEADLINE_CHARS = 1_024;
 
     private static final Pattern STATUS_PREFIX = Pattern.compile(
             "^(READY|QUESTION|BLOCKED|FAILED)\\s*:\\s*(.*)$",
@@ -52,8 +56,22 @@ public record WorkerReport(
 
     public WorkerReport {
         status = status == null ? Status.FAILED : status;
-        headline = TerminalText.sanitize(headline == null ? "" : headline);
+        headline = boundHeadline(TerminalText.sanitize(headline == null ? "" : headline));
         body = TerminalText.sanitize(body == null ? "" : body);
+    }
+
+    /** Truncates oversized headlines so a single-line status cannot bloat Coordinator prompts. */
+    private static String boundHeadline(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        if (text.length() <= MAX_HEADLINE_CHARS) {
+            return text;
+        }
+        if (MAX_HEADLINE_CHARS <= 3) {
+            return text.substring(0, MAX_HEADLINE_CHARS);
+        }
+        return text.substring(0, MAX_HEADLINE_CHARS - 3) + "...";
     }
 
     /**
@@ -165,10 +183,18 @@ public record WorkerReport(
     }
 
     private static WorkerReport readReportFile(Path reportFile, int exitCode) {
-        if (reportFile == null || !Files.isRegularFile(reportFile)) {
+        if (reportFile == null) {
             return null;
         }
-        try (SeekableByteChannel channel = Files.newByteChannel(reportFile)) {
+        WorkerReport unsafe = rejectUnsafeReportPath(reportFile);
+        if (unsafe != null) {
+            return unsafe;
+        }
+        if (!Files.isRegularFile(reportFile, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        try (SeekableByteChannel channel = Files.newByteChannel(
+                reportFile, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             var in = Channels.newInputStream(channel);
             long size = channel.size();
             if (size <= MAX_REPORT_BYTES) {
@@ -200,6 +226,63 @@ public record WorkerReport(
     }
 
     /**
+     * Fail closed when the report path is a symlink or sits under a symlinked {@code .steam}/
+     * {@code runs}/{@code <runId>} ancestor. Never follows the link target (which could leak host
+     * secrets into Coordinator prompts) and never falls through to a silent {@code READY}.
+     *
+     * @return a {@link Status#FAILED} report when unsafe, or {@code null} when the path is safe to
+     *     open (or simply missing)
+     */
+    private static WorkerReport rejectUnsafeReportPath(Path reportFile) {
+        Path absolute = reportFile.toAbsolutePath().normalize();
+        try {
+            if (Files.isSymbolicLink(absolute)) {
+                return unsafeSymlinkReport();
+            }
+            Path runDir = absolute.getParent();
+            if (runDir == null) {
+                return unsafeSymlinkReport();
+            }
+            // Walk .steam/runs/<runId> ancestors only — not all the way to filesystem root
+            // (macOS /tmp → /private/tmp would otherwise reject every temp-dir test).
+            Path cursor = runDir;
+            for (int depth = 0; cursor != null && depth < 3; depth++) {
+                if (Files.isSymbolicLink(cursor)) {
+                    return unsafeSymlinkReport();
+                }
+                String name = cursor.getFileName() == null ? "" : cursor.getFileName().toString();
+                cursor = cursor.getParent();
+                if (".steam".equals(name)) {
+                    break;
+                }
+            }
+            if (!Files.exists(absolute, LinkOption.NOFOLLOW_LINKS)) {
+                return null;
+            }
+            if (!Files.isRegularFile(absolute, LinkOption.NOFOLLOW_LINKS)) {
+                return unsafeSymlinkReport();
+            }
+            Path realFile = absolute.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            Path realRunDir = runDir.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            if (!realFile.startsWith(realRunDir)) {
+                return unsafeSymlinkReport();
+            }
+            return null;
+        } catch (IOException | SecurityException ex) {
+            return unsafeSymlinkReport();
+        }
+    }
+
+    private static WorkerReport unsafeSymlinkReport() {
+        return new WorkerReport(
+                Status.FAILED,
+                "Unsafe symlink report path",
+                "",
+                false
+        );
+    }
+
+    /**
      * Report-file rules: inspect only the first non-blank line, and if that is not a status
      * header, the final non-blank line. Interior log lines containing {@code READY:} /
      * {@code FAILED:} etc. are ignored.
@@ -221,24 +304,35 @@ public record WorkerReport(
     }
 
     /**
-     * Stdout fallback rules: a bare header is only trusted as the first non-blank line; a final
-     * non-blank line must carry the explicit {@code STEAM_STATUS:} protocol marker. This keeps
-     * legacy exit-0 output ending in status-like prose classified as {@code READY}.
+     * Stdout fallback rules: a bare header is only trusted as the first non-blank line; later lines
+     * must carry the explicit {@code STEAM_STATUS:} protocol marker. When multiple markers appear,
+     * the last one wins so trailing cleanup logs cannot mask an explicit question/block. Incidental
+     * plain {@code FAILED:}/{@code QUESTION:} prose later in stdout is ignored.
      */
     private static StatusLine findStdoutStatusLine(String trimmed) {
         if (trimmed.isEmpty()) {
             return null;
         }
         String first = firstNonBlankLine(trimmed);
-        StatusLine fromFirst = parseStatusLine(first);
-        if (fromFirst != null) {
-            return fromFirst;
+        // Bare first-line headers stay authoritative. Explicit STEAM_STATUS markers are scanned
+        // across all lines (last wins) so a first-line marker cannot mask a later one.
+        if (parseProtocolStatusLine(first) == null) {
+            StatusLine fromFirstBare = parseStatusLine(first);
+            if (fromFirstBare != null) {
+                return fromFirstBare;
+            }
         }
-        String last = lastNonBlankLine(trimmed);
-        if (last.isEmpty() || last.equals(first)) {
-            return null;
+        StatusLine lastProtocol = null;
+        for (String line : trimmed.split("\\R")) {
+            if (line == null || line.isBlank()) {
+                continue;
+            }
+            StatusLine protocol = parseProtocolStatusLine(line.strip());
+            if (protocol != null) {
+                lastProtocol = protocol;
+            }
         }
-        return parseProtocolStatusLine(last);
+        return lastProtocol;
     }
 
     private static StatusLine parseStatusLine(String line) {

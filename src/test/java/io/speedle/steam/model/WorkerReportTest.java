@@ -1,7 +1,9 @@
 package io.speedle.steam.model;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -196,6 +198,103 @@ class WorkerReportTest {
         assertThat(markedTail.status()).isEqualTo(WorkerReport.Status.BLOCKED);
         assertThat(markedTail.headline()).isEqualTo("need a fixture");
         assertThat(markedTail.explicitHeader()).isTrue();
+    }
+
+    @Test
+    void stdoutFallbackHonorsLastSteamStatusMarkerEvenWithTrailingLogs() {
+        WorkerReport question = WorkerReport.parseStdoutFallback("""
+                working...
+                STEAM_STATUS: QUESTION: need DB schema
+                cleanup: removing temp files
+                Exception in thread "main" java.lang.RuntimeException: noisy stack
+                \tat demo.Main.main(Main.java:1)
+                """, 0);
+        assertThat(question.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(question.headline()).isEqualTo("need DB schema");
+        assertThat(question.explicitHeader()).isTrue();
+
+        WorkerReport blocked = WorkerReport.parseStdoutFallback("""
+                ran suites
+                STEAM_STATUS: BLOCKED: missing fixture
+                more compiler noise
+                DONE
+                """, 0);
+        assertThat(blocked.status()).isEqualTo(WorkerReport.Status.BLOCKED);
+        assertThat(blocked.headline()).isEqualTo("missing fixture");
+        assertThat(blocked.explicitHeader()).isTrue();
+
+        // Last explicit marker wins; unmarked trailing FAILED: prose still ignored.
+        WorkerReport lastWins = WorkerReport.parseStdoutFallback("""
+                STEAM_STATUS: READY: almost
+                STEAM_STATUS: QUESTION: pick a store
+                FAILED: 2 tests (fixed in a1b2c3d)
+                """, 0);
+        assertThat(lastWins.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(lastWins.headline()).isEqualTo("pick a store");
+    }
+
+    @Test
+    void capsOversizedHeadlineFromSingleLineStatus() {
+        String huge = "x".repeat(10_000);
+        WorkerReport question = WorkerReport.parse("QUESTION: " + huge + "\n", 0);
+        assertThat(question.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(question.headline().length()).isLessThanOrEqualTo(WorkerReport.MAX_HEADLINE_CHARS);
+        assertThat(question.headline()).endsWith("...");
+
+        WorkerReport blocked = WorkerReport.parseStdoutFallback(
+                "STEAM_STATUS: BLOCKED: " + huge + "\n", 0);
+        assertThat(blocked.status()).isEqualTo(WorkerReport.Status.BLOCKED);
+        assertThat(blocked.headline().length()).isLessThanOrEqualTo(WorkerReport.MAX_HEADLINE_CHARS);
+        assertThat(blocked.headline()).endsWith("...");
+    }
+
+    @Test
+    void rejectsSymlinkedReportFileWithoutReadingTarget() throws Exception {
+        Path secret = tempDir.resolve("host-secret.env");
+        Files.writeString(secret, "DEEPSEEK_API_KEY=should-never-leak\nREADY: forged\n",
+                StandardCharsets.UTF_8);
+
+        Path report = WorkerReport.reportPath(tempDir, "run1", "task-a");
+        Files.createDirectories(report.getParent());
+        try {
+            Files.createSymbolicLink(report, secret);
+        } catch (UnsupportedOperationException | SecurityException | IOException ex) {
+            assumeTrue(false, "symlinks unsupported: " + ex);
+        }
+
+        WorkerReport parsed = WorkerReport.parse(report, "READY: from stdout fallback\n", 0);
+        assertThat(parsed.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(parsed.headline()).containsIgnoringCase("symlink");
+        assertThat(parsed.body()).doesNotContain("DEEPSEEK_API_KEY");
+        assertThat(parsed.body()).doesNotContain("should-never-leak");
+        assertThat(parsed.headline()).doesNotContain("DEEPSEEK_API_KEY");
+    }
+
+    @Test
+    void rejectsSymlinkedRunsAncestorWithoutReadingOutside() throws Exception {
+        Path outsideRuns = tempDir.resolve("outside-runs");
+        Path planted = outsideRuns.resolve("run1").resolve("task-b.last.md");
+        Files.createDirectories(planted.getParent());
+        Files.writeString(planted, "READY: planted outside runs\nSECRET=exfil\n",
+                StandardCharsets.UTF_8);
+
+        Path workspace = tempDir.resolve("ws");
+        Path steam = workspace.resolve(".steam");
+        Files.createDirectories(steam);
+        Path runsLink = steam.resolve("runs");
+        try {
+            Files.createSymbolicLink(runsLink, outsideRuns);
+        } catch (UnsupportedOperationException | SecurityException | IOException ex) {
+            assumeTrue(false, "symlinks unsupported: " + ex);
+        }
+
+        Path report = WorkerReport.reportPath(workspace, "run1", "task-b");
+        WorkerReport parsed = WorkerReport.parse(report, "READY: from stdout fallback\n", 0);
+        assertThat(parsed.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(parsed.headline()).containsIgnoringCase("symlink");
+        assertThat(parsed.body()).doesNotContain("SECRET=exfil");
+        assertThat(parsed.body()).doesNotContain("planted outside");
+        assertThat(parsed.headline()).doesNotContain("planted outside");
     }
 
     @Test

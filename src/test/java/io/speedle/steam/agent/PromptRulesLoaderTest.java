@@ -122,6 +122,58 @@ class PromptRulesLoaderTest {
     }
 
     @Test
+    void alwaysEmitsTruncationMarkerOrSkipsSourceWhenBudgetIsTight() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        write(configHome.resolve("steam/rules.md"), "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        write(workspace.resolve(".steam/rules.md"), "PROJECT_EXTRA");
+
+        // After global consumes most of the budget, project should either include the marker or be
+        // listed as truncated without a silent raw prefix.
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome, 40).load(workspace);
+
+        assertThat(loaded.truncated()).isTrue();
+        assertThat(loaded.combinedText()).doesNotContain("PROJECT_EXTRA");
+        if (loaded.combinedText().contains("PROJECT RULES:")) {
+            assertThat(loaded.combinedText()).contains(PromptRulesLoader.TRUNCATION_MARKER);
+        } else {
+            assertThat(loaded.sources()).anyMatch(s ->
+                    PromptRulesLoader.SCOPE_PROJECT.equals(s.scope()) && s.truncated());
+        }
+        assertThat(loaded.combinedText().length()).isLessThanOrEqualTo(40);
+    }
+
+    @Test
+    void reportsCharCountBeyondAssemblyBudget() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        write(configHome.resolve("steam/rules.md"), "X".repeat(50_000));
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome, 100).load(workspace);
+
+        assertThat(loaded.truncated()).isTrue();
+        assertThat(loaded.sources()).hasSize(1);
+        assertThat(loaded.sources().getFirst().charCount()).isEqualTo(50_000);
+        assertThat(loaded.combinedText()).contains(PromptRulesLoader.TRUNCATION_MARKER);
+    }
+
+    @Test
+    void followsSymlinkedGlobalRulesFile() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        Path real = tempDir.resolve("dotfiles/rules.md");
+        write(real, "from-symlink");
+        Path link = configHome.resolve("steam/rules.md");
+        Files.createDirectories(link.getParent());
+        Files.createSymbolicLink(link, real);
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.sources()).hasSize(1);
+        assertThat(loaded.combinedText()).contains("from-symlink");
+    }
+
+    @Test
     void doesNotExpandEnvironmentVariablesOrInterpolateSecrets() throws Exception {
         Path configHome = tempDir.resolve("config");
         Path workspace = Files.createDirectories(tempDir.resolve("ws"));
@@ -151,6 +203,57 @@ class PromptRulesLoaderTest {
         assertThat(loaded.sources()).hasSize(1);
         assertThat(loaded.sources().getFirst().scope()).isEqualTo(PromptRulesLoader.SCOPE_PROJECT);
         assertThat(loaded.combinedText()).contains("project-only");
+    }
+
+    @Test
+    void followsProjectSymlinkWhenTargetStaysInsideWorkspace() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        Path real = workspace.resolve("docs/team-rules.md");
+        write(real, "in-workspace-link");
+        Path link = workspace.resolve(".steam/rules.md");
+        Files.createDirectories(link.getParent());
+        Files.createSymbolicLink(link, real);
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.sources()).hasSize(1);
+        assertThat(loaded.sources().getFirst().scope()).isEqualTo(PromptRulesLoader.SCOPE_PROJECT);
+        assertThat(loaded.combinedText()).contains("in-workspace-link");
+    }
+
+    @Test
+    void ignoresProjectSymlinkThatEscapesWorkspace() throws Exception {
+        Path configHome = tempDir.resolve("config");
+        Path workspace = Files.createDirectories(tempDir.resolve("ws"));
+        Path outside = tempDir.resolve("outside/secret-rules.md");
+        write(outside, "escaped");
+        Path link = workspace.resolve(".steam/rules.md");
+        Files.createDirectories(link.getParent());
+        Files.createSymbolicLink(link, outside);
+
+        PromptRulesLoader.LoadedRules loaded = new PromptRulesLoader(configHome).load(workspace);
+
+        assertThat(loaded.sources()).isEmpty();
+        assertThat(loaded.combinedText()).isEmpty();
+    }
+
+    @Test
+    void steamConfigHomePropertyOverridesDefaultLookup() {
+        String previous = System.getProperty("steam.config.home");
+        Path override = tempDir.resolve("override-xdg");
+        try {
+            System.setProperty("steam.config.home", override.toString());
+            assertThat(PromptRulesLoader.defaultConfigHome()).isEqualTo(override);
+            assertThat(new PromptRulesLoader().globalFile())
+                    .isEqualTo(override.resolve("steam").resolve("rules.md"));
+        } finally {
+            if (previous != null) {
+                System.setProperty("steam.config.home", previous);
+            } else {
+                System.clearProperty("steam.config.home");
+            }
+        }
     }
 
     private static void write(Path path, String content) throws Exception {

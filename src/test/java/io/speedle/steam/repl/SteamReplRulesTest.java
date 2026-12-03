@@ -90,6 +90,17 @@ class SteamReplRulesTest {
         assertThat(out).contains("/rules");
     }
 
+    @Test
+    void rulesCommandSanitizesTerminalControls() throws Exception {
+        Path configHome = tmp.resolve("config");
+        Files.createDirectories(tmp.resolve(".steam"));
+        Files.writeString(tmp.resolve(".steam/rules.md"), "x\u001b[2Jy", StandardCharsets.UTF_8);
+
+        String out = drive(repl(new PromptRulesLoader(configHome)), "/rules\n");
+
+        assertThat(out).contains("x\\u{1B}[2Jy").doesNotContain("\u001b[2J");
+    }
+
     private SteamRepl repl(PromptRulesLoader loader) {
         ConsoleUi ui = new ConsoleUi(new PrintStream(new ByteArrayOutputStream()), false, false, false);
         return new SteamRepl(

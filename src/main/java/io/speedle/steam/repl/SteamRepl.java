@@ -6,6 +6,7 @@ import io.speedle.steam.agent.DeepSeekClient;
 import io.speedle.steam.agent.IntakeAgent;
 import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.agent.TeamConfigStore;
+import io.speedle.steam.agent.TerminalText;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.CooldownEntry;
@@ -659,7 +660,7 @@ public final class SteamRepl {
         }
         System.out.println();
         System.out.println("Effective assembled rules:");
-        System.out.println(loaded.combinedText());
+        System.out.println(TerminalText.sanitize(loaded.combinedText()));
     }
 
     private String coordinatorLabel() {

@@ -90,6 +90,19 @@ class RulesCommandTest {
                 .isEqualTo(global.toAbsolutePath().normalize().toString());
     }
 
+    @Test
+    void textOutputSanitizesTerminalControlSequences() throws Exception {
+        Path project = workspace.resolve(".steam/rules.md");
+        Files.createDirectories(project.getParent());
+        Files.writeString(project, "safe\u001b[31mALERT\u001b[0m\n", StandardCharsets.UTF_8);
+
+        CliResult text = execute("rules", "-C", workspace.toString());
+        assertThat(text.exitCode()).isZero();
+        assertThat(text.stdout())
+                .contains("safe\\u{1B}[31mALERT\\u{1B}[0m")
+                .doesNotContain("\u001b[31m");
+    }
+
     private static CliResult execute(String... args) {
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();

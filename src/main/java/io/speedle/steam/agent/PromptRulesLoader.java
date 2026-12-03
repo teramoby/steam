@@ -25,6 +25,9 @@ public final class PromptRulesLoader {
     public static final String SCOPE_GLOBAL = "global";
     public static final String SCOPE_PROJECT = "project";
 
+    /** Cap for counting characters in oversized files without loading the whole file into memory. */
+    private static final int CHAR_COUNT_SCAN_LIMIT = 1_000_000;
+
     private final Path configHome;
     private final int maxTotalChars;
 
@@ -80,12 +83,13 @@ public final class PromptRulesLoader {
      */
     public LoadedRules load(Path workspace) {
         Objects.requireNonNull(workspace, "workspace");
+        Path normalizedWorkspace = workspace.toAbsolutePath().normalize();
         List<RuleSource> sources = new ArrayList<>(2);
         StringBuilder combined = new StringBuilder();
         boolean truncated = false;
 
-        truncated |= appendSource(sources, combined, SCOPE_GLOBAL, globalFile());
-        truncated |= appendSource(sources, combined, SCOPE_PROJECT, projectFile(workspace));
+        truncated |= appendSource(sources, combined, SCOPE_GLOBAL, globalFile(), null);
+        truncated |= appendSource(sources, combined, SCOPE_PROJECT, projectFile(normalizedWorkspace), normalizedWorkspace);
 
         return new LoadedRules(List.copyOf(sources), combined.toString(), truncated);
     }
@@ -94,40 +98,88 @@ public final class PromptRulesLoader {
             List<RuleSource> sources,
             StringBuilder combined,
             String scope,
-            Path path
+            Path path,
+            Path workspaceRoot
     ) {
-        // Read one past the total budget so oversized files are detected without loading everything.
-        String body = readLiteral(path, maxTotalChars + 1);
-        if (body == null) {
+        ResolvedRulesFile resolved = resolveReadableRulesFile(path, workspaceRoot);
+        if (resolved == null) {
             return false;
         }
+
+        ReadResult read = readLiteral(resolved.readablePath(), Math.max(1, maxTotalChars + 1));
+        if (read == null || read.prefix().isBlank()) {
+            return false;
+        }
+
+        String body = stripTrailingNewlines(read.prefix());
+        if (body.isBlank()) {
+            return false;
+        }
+        int charCount = Math.max(read.totalChars(), body.length());
 
         Path absolute = path.toAbsolutePath().normalize();
         String header = combined.isEmpty()
                 ? scopeHeader(scope)
                 : "\n\n" + scopeHeader(scope);
         int remaining = maxTotalChars - combined.length();
-        if (remaining <= header.length()) {
-            sources.add(new RuleSource(scope, absolute, body.length(), true));
+
+        // Prefer an explicit truncation marker over a silent raw prefix. If the budget cannot hold
+        // header + marker, skip including this source's text but still report it as truncated.
+        int minimumWithMarker = header.length() + TRUNCATION_MARKER.length();
+        if (remaining < minimumWithMarker) {
+            sources.add(new RuleSource(scope, absolute, charCount, true));
             return true;
         }
 
         int availableForBody = remaining - header.length();
-        boolean sourceTruncated = body.length() > availableForBody;
+        boolean sourceTruncated = body.length() > availableForBody || read.hitScanLimit();
         String included;
-        if (!sourceTruncated) {
+        if (!sourceTruncated && body.length() <= availableForBody) {
             included = body;
-        } else if (availableForBody <= TRUNCATION_MARKER.length()) {
-            // Not enough room for a full marker; keep a raw prefix within budget.
-            included = body.substring(0, availableForBody);
         } else {
-            int keep = availableForBody - TRUNCATION_MARKER.length();
-            included = body.substring(0, keep) + TRUNCATION_MARKER;
+            sourceTruncated = true;
+            if (availableForBody <= TRUNCATION_MARKER.length()) {
+                included = TRUNCATION_MARKER;
+            } else {
+                int keep = availableForBody - TRUNCATION_MARKER.length();
+                included = body.substring(0, keep) + TRUNCATION_MARKER;
+            }
         }
 
         combined.append(header).append(included);
-        sources.add(new RuleSource(scope, absolute, body.length(), sourceTruncated));
+        sources.add(new RuleSource(scope, absolute, charCount, sourceTruncated));
         return sourceTruncated;
+    }
+
+    /**
+     * Resolves a rules file path for reading. Global rules may follow symlinks. Project rules may
+     * follow symlinks only when the real path stays inside the workspace.
+     */
+    private static ResolvedRulesFile resolveReadableRulesFile(Path path, Path workspaceRoot) {
+        if (path == null) {
+            return null;
+        }
+        try {
+            if (Files.isSymbolicLink(path)) {
+                Path real = path.toRealPath();
+                if (workspaceRoot != null) {
+                    Path workspaceReal = workspaceRoot.toRealPath();
+                    if (!real.startsWith(workspaceReal)) {
+                        return null;
+                    }
+                }
+                if (!Files.isRegularFile(real)) {
+                    return null;
+                }
+                return new ResolvedRulesFile(real);
+            }
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                return null;
+            }
+            return new ResolvedRulesFile(path);
+        } catch (IOException | SecurityException ignored) {
+            return null;
+        }
     }
 
     private static String scopeHeader(String scope) {
@@ -141,37 +193,44 @@ public final class PromptRulesLoader {
     }
 
     /**
-     * Reads a UTF-8 rules file literally up to {@code maxChars}. Returns {@code null} when the
-     * file is missing, not a regular file, blank after trim, or unreadable. Does not expand
-     * environment variables.
+     * Reads a UTF-8 rules file literally. Keeps at most {@code maxKeep} characters in memory while
+     * scanning up to {@link #CHAR_COUNT_SCAN_LIMIT} characters so {@code charCount} reflects the
+     * real size of moderately large files. Does not expand environment variables.
      */
-    private static String readLiteral(Path path, int maxChars) {
-        if (path == null || maxChars <= 0 || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+    private static ReadResult readLiteral(Path path, int maxKeep) {
+        if (path == null || maxKeep <= 0) {
             return null;
         }
-        try {
-            String raw = readPrefix(path, maxChars);
-            if (raw == null || raw.isBlank()) {
+        try (Reader reader = new InputStreamReader(
+                Files.newInputStream(path),
+                StandardCharsets.UTF_8.newDecoder())) {
+            StringBuilder kept = new StringBuilder(Math.min(maxKeep, 4096));
+            char[] buffer = new char[4096];
+            int total = 0;
+            boolean hitScanLimit = false;
+            int count;
+            while ((count = reader.read(buffer)) != -1) {
+                for (int i = 0; i < count; i++) {
+                    total++;
+                    if (kept.length() < maxKeep) {
+                        kept.append(buffer[i]);
+                    }
+                    if (total >= CHAR_COUNT_SCAN_LIMIT) {
+                        hitScanLimit = true;
+                        break;
+                    }
+                }
+                if (hitScanLimit) {
+                    break;
+                }
+            }
+            String raw = kept.toString();
+            if (raw.isBlank()) {
                 return null;
             }
-            return stripTrailingNewlines(raw);
+            return new ReadResult(raw, total, hitScanLimit || total > maxKeep);
         } catch (IOException | SecurityException ignored) {
             return null;
-        }
-    }
-
-    private static String readPrefix(Path file, int maxChars) throws IOException {
-        try (Reader reader = new InputStreamReader(
-                Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS),
-                StandardCharsets.UTF_8.newDecoder())) {
-            StringBuilder content = new StringBuilder(Math.min(maxChars, 4096));
-            char[] buffer = new char[4096];
-            int count;
-            while (content.length() < maxChars && (count = reader.read(buffer)) != -1) {
-                int allowed = Math.min(count, maxChars - content.length());
-                content.append(buffer, 0, allowed);
-            }
-            return content.toString();
         }
     }
 
@@ -187,12 +246,16 @@ public final class PromptRulesLoader {
         return raw.substring(0, end);
     }
 
+    private record ResolvedRulesFile(Path readablePath) {}
+
+    private record ReadResult(String prefix, int totalChars, boolean hitScanLimit) {}
+
     /**
      * One loaded rules file that contributed to the assembled prompt text.
      *
      * @param scope     {@link #SCOPE_GLOBAL} or {@link #SCOPE_PROJECT}
-     * @param path      absolute path of the rules file
-     * @param charCount character count of the file body observed before assembly truncation
+     * @param path      absolute path of the rules file (as configured, before symlink resolution)
+     * @param charCount character count observed for the file body (scanned up to 1,000,000)
      * @param truncated whether this source was truncated to fit the bound
      */
     public record RuleSource(String scope, Path path, int charCount, boolean truncated) {

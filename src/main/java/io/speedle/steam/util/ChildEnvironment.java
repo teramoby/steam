@@ -15,6 +15,24 @@ public final class ChildEnvironment {
     /** Comma-separated names or {@code PREFIX*} globs that worker processes may keep. */
     public static final String PASS_ENV_VARIABLE = "STEAM_PASS_ENV";
 
+    /**
+     * Legacy operator-token variable. It no longer grants any authority (a same-UID worker may be able
+     * to read the parent's initial environment), but it stays reserved: it is still scrubbed from every
+     * child process and no profile or pass-through rule may supply it.
+     */
+    public static final String INBOX_OPERATOR_TOKEN = "STEAM_INBOX_OPERATOR_TOKEN";
+
+    /**
+     * Reserved worker variable carrying the task-specific inbox ACK capability. Steam sets it only for
+     * the CODE worker of the owning task, after scrubbing and profile injection; inherited or
+     * profile-provided values are always removed.
+     */
+    public static final String INBOX_ACK_SECRET = "STEAM_INBOX_ACK_SECRET";
+
+    /** Variables no child process may inherit and no profile or pass-through rule may supply. */
+    public static final List<String> RESERVED_NAMES = List.of(
+            DEEPSEEK_API_KEY, INBOX_OPERATOR_TOKEN, INBOX_ACK_SECRET);
+
     private static final Set<String> DENIED_NAMES = Set.of(
             DEEPSEEK_API_KEY, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
             "GITHUB_ENTERPRISE_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN", "ARK_API_KEY",
@@ -36,10 +54,26 @@ public final class ChildEnvironment {
     private ChildEnvironment() {
     }
 
-    /** Removes the intake credential from {@code env}; all other entries are kept. */
+    /**
+     * Removes the intake credential and Steam's reserved inbox credentials from {@code env}; all
+     * other entries are kept.
+     */
     public static void scrub(Map<String, String> env) {
         // Case-insensitive so the removal also holds on Windows.
-        env.keySet().removeIf(k -> k.equalsIgnoreCase(DEEPSEEK_API_KEY));
+        env.keySet().removeIf(ChildEnvironment::isReserved);
+    }
+
+    /** Whether {@code name} is a reserved Steam credential variable (case-insensitive). */
+    public static boolean isReserved(String name) {
+        if (name == null) {
+            return false;
+        }
+        for (String reserved : RESERVED_NAMES) {
+            if (reserved.equalsIgnoreCase(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Scrubs the environment of {@code pb} and returns it. */
@@ -91,7 +125,7 @@ public final class ChildEnvironment {
     }
 
     private static boolean allowed(String name, List<String> pass) {
-        if (name.equalsIgnoreCase(DEEPSEEK_API_KEY)) {
+        if (isReserved(name)) {
             return false;
         }
         for (String rule : pass) {

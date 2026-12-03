@@ -282,7 +282,8 @@ class WorkerIsolationArgvTest {
     @Test
     void claudeAddsXdgConfigRulesAndOtherCliTranslationsKeepInteriorWildcards() {
         String token = IsolationPolicy.claudeDisallowedTools(List.of(), IsolationPolicy.DEFAULT_DENIED_TOOLS, "/x/cfg");
-        assertThat(token).contains("Read(//x/cfg/gh/**)", "Read(//x/cfg/gcloud/**)", "Edit(//x/cfg/**)");
+        assertThat(token).contains("Read(//x/cfg/gh/**)", "Read(//x/cfg/gcloud/**)",
+                "Read(//x/cfg/steam/inbox-keys/**)", "Edit(//x/cfg/**)");
         assertThat(IsolationPolicy.agySettingsJson(IsolationPolicy.DEFAULT_DENY_COMMANDS, List.of(), "/h", null))
                 .contains("command(git push * main)", "command(gh auth*)");
         assertThat(IsolationPolicy.geminiPolicyToml(IsolationPolicy.DEFAULT_DENY_COMMANDS,
@@ -336,5 +337,109 @@ class WorkerIsolationArgvTest {
         assertThat(claude.id()).isEqualTo("claude");
         assertThat(claude.executable()).isEqualTo("my-claude");
         assertThat(claude.passEnv()).containsExactly("ANTHROPIC_*", "CLAUDE_*");
+    }
+
+    private static String stdinOf(String stdout) {
+        return stdout.substring(stdout.indexOf("STDIN_BEGIN"), stdout.indexOf("STDIN_END"));
+    }
+
+    @Test
+    void ackCapabilityReachesOnlyTheOwningCodeWorkerThroughItsReservedEnvironment() throws Exception {
+        Path binDir = Files.createDirectories(tempDir.resolve("ack-env-bin"));
+        Path script = binDir.resolve("claude");
+        Files.writeString(script, """
+                #!/bin/sh
+                for arg in "$@"; do
+                  printf 'ARG:%s\\n' "$arg"
+                done
+                printf 'STDIN_BEGIN\\n'
+                cat
+                printf '\\nSTDIN_END\\n'
+                printf 'ENV_ACK:%s\\n' "${STEAM_INBOX_ACK_SECRET:-missing}"
+                printf 'ENV_OP:%s\\n' "${STEAM_INBOX_OPERATOR_TOKEN:-missing}"
+                printf 'ENV_SEED_MARKER:%s\\n' "${STEAM_ISOLATION_SEED_MARKER:-missing}"
+                """, StandardCharsets.UTF_8);
+        assertThat(script.toFile().setExecutable(true, false)).isTrue();
+        AgentRegistry ackRegistry = new AgentRegistry(new CooldownStore(tempDir.resolve("ack-env-cd.json")),
+                BuiltInAgents.defaults(), List.of(binDir));
+        // Synthetic values only. The pass-through rule tries to keep the reserved names.
+        CliRunner ackRunner = new CliRunner(ackRegistry, java.util.Map.of(
+                "STEAM_INBOX_OPERATOR_TOKEN", "synthetic-operator-value",
+                "STEAM_INBOX_ACK_SECRET", "inherited-spoof-value",
+                "STEAM_PASS_ENV", "STEAM_INBOX_*,STEAM_ISOLATION_SEED_MARKER",
+                "STEAM_ISOLATION_SEED_MARKER", "seed-marker-visible"));
+        String secret = "0123456789abcdef";
+        var inbox = new CliRunner.InboxAccess(tempDir.resolve("task.inbox.md"), tempDir.resolve("task.inbox-ack.md"),
+                secret);
+        assertThat(inbox.toString()).doesNotContain(secret);
+
+        AgentSpec claude = ackRegistry.findSpec("claude").orElseThrow();
+        ExecutionResult code = ackRunner.executeConfigured(claude, TaskPhase.CODE, "do the task", workDir, true,
+                ModelOptions.EMPTY, TIMEOUT, null, null, inbox);
+        assertThat(code.isSuccess()).as("stderr=%s", code.stderr()).isTrue();
+        assertThat(code.stdout()).contains("ENV_ACK:" + secret, "ENV_OP:missing",
+                        "ENV_SEED_MARKER:seed-marker-visible")
+                .doesNotContain("inherited-spoof-value", "synthetic-operator-value");
+        assertThat(stdinOf(code.stdout())).contains("STEAM_INBOX_ACK_SECRET", "task.inbox-ack.md")
+                .doesNotContain(secret);
+        assertThat(args(code.stdout())).noneMatch(arg -> arg.contains(secret));
+
+        // envScrub=OFF and pass-through rules still cannot keep reserved names.
+        AgentSpec scrubOff = new AgentSpec("claude", "C", "v", "claude", List.of(), List.of("-p"), null, null,
+                null, null, null, true, null, null, null, List.of("STEAM_INBOX_*"), AgentSpec.EnvScrub.OFF);
+        java.util.Map<String, String> offEnv = new java.util.HashMap<>(java.util.Map.of(
+                "STEAM_INBOX_ACK_SECRET", "synthetic", "STEAM_INBOX_OPERATOR_TOKEN", "synthetic",
+                "STEAM_PASS_ENV", "STEAM_INBOX_*"));
+        CliRunner.prepareEnvironment(offEnv, scrubOff, scrubOff, "/h");
+        assertThat(offEnv).doesNotContainKeys("STEAM_INBOX_ACK_SECRET", "STEAM_INBOX_OPERATOR_TOKEN");
+
+        // Other phases, and CODE without inbox access, never receive the capability or the operator token.
+        for (TaskPhase phase : List.of(TaskPhase.DESIGN, TaskPhase.REVIEW, TaskPhase.PLAN, TaskPhase.EXPLORE)) {
+            ExecutionResult other = ackRunner.executeConfigured(claude, phase, "x", workDir, false,
+                    ModelOptions.EMPTY, TIMEOUT, null, null, inbox);
+            assertThat(other.stdout()).as(phase.name()).contains("ENV_ACK:missing", "ENV_OP:missing")
+                    .doesNotContain(secret, "task.inbox-ack.md");
+        }
+        ExecutionResult noInbox = ackRunner.executeConfigured(claude, TaskPhase.CODE, "x", workDir, true,
+                ModelOptions.EMPTY, TIMEOUT, null);
+        assertThat(noInbox.stdout()).contains("ENV_ACK:missing", "ENV_OP:missing");
+    }
+
+    @Test
+    void profilesCannotSetReservedInboxVariablesAndScrubAlwaysRemovesThem() {
+        for (String reserved : List.of("STEAM_INBOX_ACK_SECRET", "steam_inbox_operator_token", "DEEPSEEK_API_KEY")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AgentSpec("p", "P", "v", "claude",
+                            List.of(), List.of(), null, null, null, null, null, true, null, null, null, null, null,
+                            java.util.Map.of(reserved, "synthetic"), null))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("env must not set");
+        }
+        java.util.Map<String, String> env = new java.util.HashMap<>(java.util.Map.of(
+                "STEAM_INBOX_ACK_SECRET", "synthetic", "Steam_Inbox_Operator_Token", "synthetic", "KEEP_ME", "1"));
+        io.speedle.steam.util.ChildEnvironment.scrub(env);
+        assertThat(env).containsOnlyKeys("KEEP_ME");
+        java.util.Map<String, String> worker = new java.util.HashMap<>(java.util.Map.of(
+                "STEAM_INBOX_ACK_SECRET", "synthetic", "STEAM_INBOX_OPERATOR_TOKEN", "synthetic"));
+        io.speedle.steam.util.ChildEnvironment.scrubForWorker(worker, List.of("STEAM_*"));
+        assertThat(worker).isEmpty();
+    }
+
+    @Test
+    void workerDenyRulesUseTheTrustedInboxConfigHome() {
+        String previous = System.setProperty("steam.config.home", tempDir.resolve("trusted-cfg").toString());
+        try {
+            String trusted = IsolationPolicy.trustedConfigHome();
+            assertThat(trusted).isEqualTo(io.speedle.steam.orchestrator.TaskInboxStore.defaultConfigHome()
+                    .toAbsolutePath().normalize().toString());
+            assertThat(io.speedle.steam.orchestrator.TaskInboxStore.defaultKeyDirectory().toAbsolutePath().normalize()
+                    .toString()).startsWith(trusted);
+            String token = CliRunner.nativeDenyArguments(spec("claude"), "/h", trusted).getFirst();
+            assertThat(token).contains("Read(/" + trusted.replace('\\', '/') + "/steam/inbox-keys/**)");
+            List<String> args = args(run(spec("claude"), TaskPhase.CODE, true).stdout());
+            assertThat(args.stream().filter(a -> a.startsWith("--disallowedTools=")).findFirst().orElseThrow())
+                    .contains("Read(/" + trusted.replace('\\', '/') + "/steam/inbox-keys/**)");
+        } finally {
+            if (previous == null) System.clearProperty("steam.config.home");
+            else System.setProperty("steam.config.home", previous);
+        }
     }
 }

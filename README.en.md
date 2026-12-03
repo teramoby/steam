@@ -84,7 +84,7 @@ export DEEPSEEK_API_KEY
 steam
 ```
 
-**Child processes do not receive the key.** Steam removes `DEEPSEEK_API_KEY` (and only that variable) from the environment of every process it starts that can run an agent or repository code: coordinator and worker CLIs, agent version probes and Git. Other variables, including provider settings, are passed on unchanged. If an agent CLI itself uses DeepSeek (for example `dsh` with a `deepseek-official/...` model), it needs its own login or provider configuration, such as its own config file or a differently named variable. It will not pick the intake key up from Steam's environment.
+**Child processes do not receive the key.** Steam removes `DEEPSEEK_API_KEY` and Steam's reserved inbox credentials (`STEAM_INBOX_OPERATOR_TOKEN`, `STEAM_INBOX_ACK_SECRET`), and only those variables, from the environment of every process it starts that can run an agent or repository code: coordinator and worker CLIs, agent version probes and Git. Other variables, including provider settings, are passed on unchanged. If an agent CLI itself uses DeepSeek (for example `dsh` with a `deepseek-official/...` model), it needs its own login or provider configuration, such as its own config file or a differently named variable. It will not pick the intake key up from Steam's environment.
 
 
 To keep it across sessions, put the `export` in a startup file that only you can read (for example `chmod 600`), or use your operating system's secret store. Do not paste the key into a conversation with Steam or any assistant, and do not commit it.
@@ -102,7 +102,7 @@ Details: [architecture](docs/architecture.md), [agents](docs/agents.md), [router
 
 ## Worker isolation
 
-Workers (the `CODE` and read-only `DESIGN` phases) do not inherit host credentials such as `GH_TOKEN`, `AWS_*`, `NPM_TOKEN` or `SSH_AUTH_SOCK`, and run under a deny list for destructive Git/GitHub actions, nested agent CLIs and edits to host configuration files. `DESIGN` still uses `readOnlyArgs` so the worker cannot edit files, while the same credential scrub and deny/guardrails apply. `DEEPSEEK_API_KEY` is removed for every child process. Each built-in CLI keeps its own authentication variables (`claude` also keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy); add more with `passEnv` in `agents.json` or `STEAM_PASS_ENV=NAME,PREFIX_*`, or set `"envScrub": "OFF"` for one agent. Native deny arguments are used for `claude`, `agy` and `gemini`, the sandbox for `codex`, and prompt guardrails for the rest. The project-level `.steam/agents.json` can only add deny rules; its `envScrub`, `passEnv` and empty deny lists are ignored. For built-in agent ids, the project file also cannot change the executable, argument templates or strengths. Shell commands that read their own stored credentials (for example `gh`) are covered only as far as the listed prefixes go. Shell reads of credential directories (`cat ~/.ssh*` and similar) are denied on a best-effort basis for `claude`, `agy` and `gemini` (other agents receive only the prompt guardrail, and `codex` relies on its sandbox for writes); quoting or `$HOME` spellings can evade them. These are defence in depth, not a security boundary. `steam agents` shows each agent's isolation posture. See [docs/agents.md](docs/agents.md#isolation).
+Workers (the `CODE` and read-only `DESIGN` phases) do not inherit host credentials such as `GH_TOKEN`, `AWS_*`, `NPM_TOKEN` or `SSH_AUTH_SOCK`, and run under a deny list for destructive Git/GitHub actions, nested agent CLIs and edits to host configuration files. `DESIGN` still uses `readOnlyArgs` so the worker cannot edit files, while the same credential scrub and deny/guardrails apply. `DEEPSEEK_API_KEY`, `STEAM_INBOX_OPERATOR_TOKEN` and `STEAM_INBOX_ACK_SECRET` are removed for every child process (the owning task's CODE worker receives only the ACK capability Steam sets for it). Each built-in CLI keeps its own authentication variables (`claude` also keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy); add more with `passEnv` in `agents.json` or `STEAM_PASS_ENV=NAME,PREFIX_*`, or set `"envScrub": "OFF"` for one agent. Native deny arguments are used for `claude`, `agy` and `gemini`, the sandbox for `codex`, and prompt guardrails for the rest. The project-level `.steam/agents.json` can only add deny rules; its `envScrub`, `passEnv` and empty deny lists are ignored. For built-in agent ids, the project file also cannot change the executable, argument templates or strengths. Shell commands that read their own stored credentials (for example `gh`) are covered only as far as the listed prefixes go. Shell reads of credential directories (`cat ~/.ssh*` and similar) are denied on a best-effort basis for `claude`, `agy` and `gemini` (other agents receive only the prompt guardrail, and `codex` relies on its sandbox for writes); quoting or `$HOME` spellings can evade them. These are defence in depth, not a security boundary. `steam agents` shows each agent's isolation posture. See [docs/agents.md](docs/agents.md#isolation).
 
 ## Features
 
@@ -239,7 +239,15 @@ steam rules --json
 steam cooldowns
 steam cooldowns --clear
 
-# Start an interactive session: /team /coordinator /workers /rules /race /review /prefer
+# During a run, send or withdraw a task directive from another terminal and check ACKs
+# (signing needs the operator token piped on stdin; see "Task inbox and operator token" below)
+your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<goal>"
+your-secret-tool read steam-operator-token | steam tell --operator-token-stdin task-1 "Keep the old configuration format compatible"
+your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
+steam inbox
+steam inbox task-1 --run RUN_ID --json
+
+# Start an interactive session: /team /coordinator /workers /rules /tell /withdraw /inbox /race /review /prefer
 steam
 
 # Enable bash/zsh completion
@@ -247,6 +255,40 @@ source <(steam completion)
 ```
 
 If Cursor CLI reports `Error: Authentication required. Please run 'cursor agent login' first.`, Steam records `AUTH_REQUIRED` and tries the next healthy CLI.
+
+## Task inbox and operator token
+
+`steam tell`, `steam inbox --withdraw <taskId> <seq>` and the REPL's `/tell` and `/withdraw` sign entries into a task inbox and require operator proof. `steam inbox` and `/inbox` are read-only and need no proof.
+
+From another terminal, `steam inbox` asks the live run through its loopback broker and needs no token. The running coordinator computes ACK state, may refresh the inbox mirror, and returns the status; this path cannot sign anything. When the live broker is unavailable, there is no supported way to read status from another terminal, and the inbox files under `.steam/runs/` are a reference only.
+
+1. By default (`steam "<goal>"`, `steam run` without `--operator-token-stdin`, and every REPL run), Steam generates a per-run credential that exists only in that process's memory. Only the REPL session that started the run can sign for it with `/tell` and `/withdraw`, using the registration it holds in process; other terminals and other REPLs cannot.
+2. To let other terminals sign, pass a token explicitly on stdin when you start the run. The token is 32 to 1024 visible ASCII characters. Generate it from a secure random source straight into a secret store you trust, then pipe it from there. Do not put it in the repository, a chat, command-line arguments, environment variables or logs:
+
+   ```sh
+   openssl rand -hex 32 | your-secret-tool store steam-operator-token
+   your-secret-tool read steam-operator-token | steam run --operator-token-stdin "<goal>"
+   ```
+
+   `your-secret-tool` stands for your own secret-store command. Steam reads only the first, length-bounded line of stdin and closes stdin before it loads the team or starts any coordinator or worker process. A short, oversized or malformed token is a usage error: Steam exits before orchestrating, and the error never contains the token. The run keeps the operator identity only in the coordinator's memory. Steam writes no token, verifier or key file for it. With `--operator-token-stdin`, a run that cannot bind its loopback broker fails before any worker executes. The default in-process REPL can still run without the broker; only that REPL session can then sign for the run, and other terminals cannot read its status.
+3. To sign from another terminal, pipe the same token on stdin. Steam never accepts the token as a command-line argument:
+
+   ```sh
+   your-secret-tool read steam-operator-token | steam tell --operator-token-stdin task-1 "Keep the old format"
+   your-secret-tool read steam-operator-token | steam inbox --operator-token-stdin --withdraw task-1 2
+   ```
+
+   The command reaches the running coordinator through a broker that listens only on the loopback interface and exists only while the run is live. It answers a challenge bound to the request and sends only the resulting proof, so the token itself is never transmitted. A missing or mismatched token is rejected, and so is any signing request after the run has exited.
+
+   If the connection drops after the command has sent its request, the run may already have recorded it. Do not retry blindly: check `steam inbox` first and resend only if the directive or withdrawal is absent.
+4. While a task is still running, withdraw a directive its worker cannot ACK (as above). A withdrawal is a signed journal record. Repeating it is harmless, sequence numbers are never reused, and ACKed directives cannot be withdrawn. An authorized repeat signs nothing new but regenerates an inbox mirror that an earlier attempt failed to write. If a directive or withdrawal is recorded but its mirror write fails, the error names the persisted sequence; do not resend it. `steam inbox` shows `WITHDRAWN`, withdrawal counts and the `closed` state.
+5. Only the running Steam process owns the signed task journal, and a per-task lock in that process serializes journal reads and writes with integration. Before integrating a task, Steam checks under that lock that nothing is pending and that the signed task journal still matches the digest the run pinned in memory, durably closes that task's inbox, and only then merges. If the journal record is missing or changed, or the close fails, Steam does not merge and keeps the branch and worktree. Appends and withdrawals after the close are rejected.
+
+**Scope of the protection:** the run's signing and ACK root key and the operator identity exist only in the coordinator's memory. A process running as the same user therefore cannot obtain them by reading a key file, because there is none. This does not protect against a process that can trace or inspect the coordinator's memory. On hosts that allow same-user process tracing, run workers under real OS isolation, such as a separate user account, container or VM. When the run exits, Steam retires the broker and the in-memory state, and nobody can sign for that run or query its status any more. The inbox files left under `.steam/runs/` remain as a reference only; Steam does not verify them offline or recover a run from them.
+
+**Migration:** the `STEAM_INBOX_OPERATOR_TOKEN` environment variable no longer grants any authority. On Linux and similar platforms, a worker running as the same user may be able to read the parent process's initial environment, so removing the variable from child environments is not enough to protect it. Steam no longer reads it when a run starts, and `steam tell`, `steam inbox --withdraw` and the REPL never sign with it. Remove it from your shell startup files and environment, and switch to `steam run --operator-token-stdin` and the `--operator-token-stdin` pipes above. Steam still treats the name as reserved: it is removed from every child process, and profiles and pass-through rules cannot set it.
+
+The worker ACK capability (`STEAM_INBOX_ACK_SECRET`) reaches only the owning task's CODE worker, through that environment variable; the prompt contains only the variable name. Workers record ACKs with the hidden helper `steam ack --inbox <inboxPath> <seq> <summary>`. It reads the owning task's capability from that variable and, under the ACK file's own file lock, writes a per-message HMAC proof bound to the run, task, sequence, directive token, timestamp and summary; the capability itself is never written to the ACK file. Hand-written lines, lines that copy a raw capability and lines signed with another task's capability do not count. See [architecture](docs/architecture.md#mid-run-task-inbox).
 
 ## Serial merge queue
 
@@ -268,7 +310,7 @@ See the [custom CLI registration example](CONTRIBUTING.md#add-a-custom-cli-worke
 
 ### Multiple accounts and profiles
 
-Register several entries that share one `executable` in the user-level `~/.config/steam/agents.json`. Each entry has its own `id` and its own quota cooldown, and appears separately in `steam agents` and `steam team`. The optional `env` field (environment variables for that agent's process; values starting with `~/` expand to the home directory; `DEEPSEEK_API_KEY` is rejected) and `extraArgs` field (inserted after the subcommand and before the model and template arguments, for example `["--settings", "~/.claude/settings.json.alt"]`) select the profile. When `env` sets `CLAUDE_CONFIG_DIR`, inherited Claude login-token variables are removed first. Steam never reads those settings files or prints `env` values, and `env` and `extraArgs` in the project-level `.steam/agents.json` are ignored.
+Register several entries that share one `executable` in the user-level `~/.config/steam/agents.json`. Each entry has its own `id` and its own quota cooldown, and appears separately in `steam agents` and `steam team`. The optional `env` field (environment variables for that agent's process; values starting with `~/` expand to the home directory; `DEEPSEEK_API_KEY`, `STEAM_INBOX_OPERATOR_TOKEN` and `STEAM_INBOX_ACK_SECRET` are rejected) and `extraArgs` field (inserted after the subcommand and before the model and template arguments, for example `["--settings", "~/.claude/settings.json.alt"]`) select the profile. When `env` sets `CLAUDE_CONFIG_DIR`, inherited Claude login-token variables are removed first. Steam never reads those settings files or prints `env` values, and `env` and `extraArgs` in the project-level `.steam/agents.json` are ignored.
 
 ```json
 [

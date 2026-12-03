@@ -71,6 +71,15 @@ public final class ConsoleUi {
     private final IntSupplier termRows;
     private final Runnable refreshSize;
     private final long pageTicks;
+    private final long heartbeatNanos;
+    /**
+     * Optional line sink owned by a live line editor (the REPL's JLine reader). While attached,
+     * telemetry is delivered as whole lines and progress as periodic heartbeats, because the
+     * animated block cannot share cursor ownership with the editor. Invoked outside this UI's
+     * monitor so it may take the editor's own lock without risking a lock-order cycle.
+     */
+    private volatile Consumer<String> lineSink;
+    private long lastHeartbeat;
     // This UI's monitor protects the handles, timer registration, and all stderr writes.
     private final LinkedHashSet<ActiveProgress> active = new LinkedHashSet<>();
     private ScheduledFuture<?> ticker;
@@ -104,6 +113,7 @@ public final class ConsoleUi {
             this.refreshSize = () -> {};
         }
         this.pageTicks = Math.max(1L, PAGE_MILLIS / this.intervalMs);
+        this.heartbeatNanos = TimeUnit.MILLISECONDS.toNanos(heartbeatIntervalMs);
     }
 
     /** Test hook with fixed terminal dimensions and a custom number of ticks per overflow page. */
@@ -125,6 +135,7 @@ public final class ConsoleUi {
         this.termRows = termRows;
         this.refreshSize = () -> {};
         this.pageTicks = Math.max(1L, pageTicks);
+        this.heartbeatNanos = TimeUnit.SECONDS.toNanos(10);
     }
 
     private int paintColumns() {
@@ -174,14 +185,49 @@ public final class ConsoleUi {
         log(style(DIM, "    " + line));
     }
 
-    private synchronized void log(String line) {
-        boolean repaint = interactive && !active.isEmpty();
-        StringBuilder out = new StringBuilder();
-        if (repaint) out.append(eraseBlock());
-        out.append(line).append(System.lineSeparator());
-        if (repaint) out.append(renderBlock());
-        err.print(out);
-        err.flush();
+    private void log(String line) {
+        Consumer<String> sink = lineSink;
+        if (sink != null) {
+            sink.accept(line);
+            return;
+        }
+        synchronized (this) {
+            boolean repaint = animating() && !active.isEmpty();
+            StringBuilder out = new StringBuilder();
+            if (repaint) out.append(eraseBlock());
+            out.append(line).append(System.lineSeparator());
+            if (repaint) out.append(renderBlock());
+            err.print(out);
+            err.flush();
+        }
+    }
+
+    /** True when progress rows are animated in place on {@link #err}. Caller holds the monitor. */
+    private boolean animating() {
+        return interactive && lineSink == null;
+    }
+
+    /**
+     * Routes telemetry lines to {@code sink} (for example JLine's {@code LineReader::printAbove})
+     * instead of {@link #err}, and switches progress to line-based heartbeats at the heartbeat
+     * interval. Any painted progress block is erased first. Intended only while a line editor owns
+     * the terminal; pair with {@link #detachLineSink()}.
+     */
+    public synchronized void attachLineSink(Consumer<String> sink) {
+        Objects.requireNonNull(sink, "sink");
+        if (paintedWidths.length > 0) {
+            err.print(eraseBlock());
+            err.flush();
+        }
+        lastHeartbeat = System.nanoTime();
+        lineSink = sink;
+    }
+
+    /** Restores direct {@link #err} output, repainting any still-active progress rows. */
+    public synchronized void detachLineSink() {
+        if (lineSink == null) return;
+        lineSink = null;
+        if (interactive && !active.isEmpty()) repaint();
     }
 
     /**
@@ -191,8 +237,9 @@ public final class ConsoleUi {
     public synchronized ProgressHandle startProgress(String badge, String message) {
         if (quiet) return SILENT;
         ActiveProgress handle = new ActiveProgress(singleLine(badge), singleLine(message));
+        if (active.isEmpty()) lastHeartbeat = System.nanoTime();
         active.add(handle);
-        if (interactive) repaint();
+        if (animating()) repaint();
         if (ticker == null) {
             ticker = TIMER.scheduleWithFixedDelay(this::tick, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
         }
@@ -209,22 +256,38 @@ public final class ConsoleUi {
         };
     }
 
-    private synchronized void tick() {
-        if (active.isEmpty()) return;
-        if (interactive) {
-            refreshSize.run();
-            for (ActiveProgress p : active) p.frame = (p.frame + 1) % FRAMES.length();
-            ticks++;
-            repaint();
-        } else {
-            long now = System.nanoTime();
-            StringBuilder out = new StringBuilder();
-            for (ActiveProgress p : active) {
-                out.append(fit("… 仍在执行中 " + describe(p, now), paintColumns())).append(System.lineSeparator());
+    private void tick() {
+        Consumer<String> sink;
+        StringBuilder out = new StringBuilder();
+        synchronized (this) {
+            if (active.isEmpty()) return;
+            sink = lineSink;
+            if (sink == null && interactive) {
+                refreshSize.run();
+                for (ActiveProgress p : active) p.frame = (p.frame + 1) % FRAMES.length();
+                ticks++;
+                repaint();
+                return;
             }
-            err.print(out);
-            err.flush();
+            long now = System.nanoTime();
+            if (sink != null) {
+                // The ticker may run at the spinner rate; keep heartbeats at the heartbeat interval.
+                if (now - lastHeartbeat < heartbeatNanos) return;
+                lastHeartbeat = now;
+            }
+            String separator = sink == null ? System.lineSeparator() : "\n";
+            for (ActiveProgress p : active) {
+                if (sink != null && !out.isEmpty()) out.append(separator);
+                out.append(fit("… 仍在执行中 " + describe(p, now), paintColumns()));
+                if (sink == null) out.append(separator);
+            }
+            if (sink == null) {
+                err.print(out);
+                err.flush();
+                return;
+            }
         }
+        sink.accept(out.toString());
     }
 
     private void repaint() {
@@ -337,7 +400,7 @@ public final class ConsoleUi {
             synchronized (ConsoleUi.this) {
                 if (!active.contains(this)) return;
                 preview = next;
-                if (interactive) repaint();
+                if (animating()) repaint();
             }
         }
 
@@ -349,7 +412,7 @@ public final class ConsoleUi {
                     ticker.cancel(false);
                     ticker = null;
                 }
-                if (interactive) repaint();
+                if (animating()) repaint();
             }
         }
     }

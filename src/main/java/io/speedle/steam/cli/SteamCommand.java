@@ -22,8 +22,11 @@ import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.orchestrator.TaskInboxStore;
 import io.speedle.steam.repl.SteamRepl;
 import io.speedle.steam.util.ConsoleUi;
+import io.speedle.steam.util.TaskInboxText;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -65,6 +68,9 @@ import picocli.CommandLine.Spec;
                 SteamCommand.RaceSubcommand.class,
                 SteamCommand.TeamSubcommand.class,
                 SteamCommand.RulesSubcommand.class,
+                SteamCommand.TellSubcommand.class,
+                SteamCommand.InboxSubcommand.class,
+                SteamCommand.AckSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
                 QueueCommand.class,
                 PatrolCommand.class,
@@ -533,6 +539,15 @@ public final class SteamCommand implements Callable<Integer> {
     @Mixin
     CommonOptions common = new CommonOptions();
 
+    /**
+     * Environment lookup for the worker ACK helper's {@code STEAM_INBOX_ACK_SECRET}; replaceable in
+     * tests (never logged). Operator authority is never taken from the environment.
+     */
+    java.util.function.Function<String, String> environment = System::getenv;
+
+    /** Source for {@code --operator-token-stdin} (tell, inbox --withdraw, run); replaceable in tests. */
+    java.util.function.Supplier<java.io.InputStream> stdin = () -> System.in;
+
     @Parameters(arity = "0..*", description = "直接输入自然语言任务（留空则进入交互式 REPL 会话）")
     List<String> promptWords;
 
@@ -698,12 +713,25 @@ public final class SteamCommand implements Callable<Integer> {
         @Mixin
         CommonOptions common = new CommonOptions();
 
+        @Spec
+        CommandSpec spec;
+
+        @Option(names = "--operator-token-stdin",
+                description = "Read this run's task-inbox operator token from the first line of stdin "
+                        + "(32-1024 visible ASCII characters), so other terminals can sign `steam tell` and "
+                        + "`steam inbox --withdraw` by piping the same token. Pipe it from a trusted secret "
+                        + "store; never pass it in argv. Stdin is consumed and closed before any agent starts. "
+                        + "Without this flag the run uses a fresh in-memory credential.")
+        boolean operatorTokenStdin;
+
         @Parameters(arity = "1..*", description = "任务目标描述")
         List<String> words;
 
         @Override
         public Integer call() throws Exception {
             common.validateDesignGateFlags();
+            // Read and close stdin before loading the team or starting any coordinator/worker process.
+            TaskInboxStore.OperatorCredential operator = operatorTokenStdin ? readRunOperator() : null;
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
             EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
@@ -711,13 +739,41 @@ public final class SteamCommand implements Callable<Integer> {
             OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             String goal = String.join(" ", words).trim();
             OrchestratorEngine.RunOutcome out = engine.run(
-                    goal, List.of(), common.toEngineOptions(team, 2, true));
+                    goal, List.of(), common.toEngineOptions(team, 2, true), null, operator);
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(out));
             } else {
                 System.out.println(out.finalAnswer());
             }
             return out.allSucceeded() ? 0 : 1;
+        }
+
+        /**
+         * Reads one bounded token line from stdin and closes stdin. An invalid, short or oversized
+         * token is a usage error raised before any orchestration; messages never contain the value.
+         */
+        TaskInboxStore.OperatorCredential readRunOperator() {
+            java.io.InputStream in = spec != null && spec.root().userObject() instanceof SteamCommand root
+                    ? root.stdin.get() : System.in;
+            try {
+                try {
+                    return TaskInboxStore.OperatorCredential.of(readTokenLine(in));
+                } finally {
+                    if (in != null) {
+                        in.close();
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                throw runUsageError(e.getMessage());
+            } catch (IOException e) {
+                throw runUsageError("Could not read the operator token from stdin.");
+            }
+        }
+
+        private RuntimeException runUsageError(String message) {
+            return spec != null && spec.commandLine() != null
+                    ? new CommandLine.ParameterException(spec.commandLine(), message)
+                    : new IllegalArgumentException(message);
         }
     }
 
@@ -931,6 +987,283 @@ public final class SteamCommand implements Callable<Integer> {
             System.out.println(TerminalText.sanitize(loaded.combinedText()));
             return 0;
         }
+    }
+
+    public static final class InboxOptions {
+        @Option(names = {"-C", "--cwd"}, description = "Workspace directory")
+        Path cwd;
+
+        @Option(names = "--run", description = "Run ID (defaults to the latest run)")
+        String runId;
+
+        @Option(names = "--json", description = "Output JSON")
+        boolean json;
+
+        @Option(names = "--operator-token-stdin",
+                description = "Read the operator token from the first line of stdin (required to sign: "
+                        + "tell and --withdraw). Pipe it from a trusted secret store; never pass it in argv. "
+                        + "STEAM_INBOX_OPERATOR_TOKEN is no longer accepted.")
+        boolean operatorTokenStdin;
+
+        TaskInboxStore store(CommandSpec spec) {
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            return new TaskInboxStore(cwd != null ? cwd : root.common.resolvedWorkspace());
+        }
+
+        boolean json(CommandSpec spec) {
+            return json || ((SteamCommand) spec.root().userObject()).common.json;
+        }
+
+        /**
+         * Operator proof for signing, only from stdin when {@code --operator-token-stdin} is given.
+         * Returns {@code null} otherwise; the store then fails closed. The environment is never read
+         * and the value is never echoed.
+         */
+        TaskInboxStore.OperatorCredential operator(CommandSpec spec) throws IOException {
+            if (!operatorTokenStdin) {
+                return null;
+            }
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            return TaskInboxStore.OperatorCredential.of(readTokenLine(root.stdin.get()));
+        }
+    }
+
+    /** Reads one bounded line (without echo or logging) for {@code --operator-token-stdin}. */
+    static String readTokenLine(java.io.InputStream in) throws IOException {
+        if (in == null) {
+            throw new IllegalArgumentException("No stdin available for --operator-token-stdin.");
+        }
+        int limit = TaskInboxStore.OperatorCredential.MAX_LENGTH + 2;
+        java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1 && b != '\n') {
+            if (line.size() >= limit) {
+                throw new IllegalArgumentException("Operator token on stdin is too long.");
+            }
+            line.write(b);
+        }
+        return line.toString(java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    /** Bounded, terminal-safe description of an I/O failure; never includes a stack trace. */
+    static String boundedError(String prefix, Exception e) {
+        String detail = e.getMessage() == null || e.getMessage().isBlank()
+                ? e.getClass().getSimpleName() : e.getMessage();
+        String text = TerminalText.sanitize(prefix + ": " + detail);
+        return text.length() > 400 ? text.substring(0, 397) + "..." : text;
+    }
+
+    private static int inboxIoError(CommandSpec spec, String prefix, Exception e) {
+        var err = spec.commandLine().getErr();
+        err.println(boundedError(prefix, e));
+        err.flush();
+        return CommandLine.ExitCode.SOFTWARE;
+    }
+
+    @Command(name = "tell", mixinStandardHelpOptions = true, description = "Send a directive to a task inbox")
+    public static final class TellSubcommand implements Callable<Integer> {
+        @Mixin InboxOptions options;
+        @Spec CommandSpec spec;
+        @Parameters(index = "0", paramLabel = "<taskId>")
+        String taskId;
+        @Parameters(index = "1..*", arity = "1..*", paramLabel = "<message>")
+        List<String> message;
+
+        @Override
+        public Integer call() {
+            var store = options.store(spec);
+            String runId;
+            Path path;
+            TaskInboxStore.InboxMessage sent;
+            try {
+                runId = store.resolveRunId(options.runId);
+                path = store.inboxPath(runId, taskId);
+                sent = store.append(runId, taskId, String.join(" ", message), options.operator(spec));
+            } catch (IllegalArgumentException e) {
+                return inboxInputError(spec, e);
+            } catch (IOException | RuntimeException e) {
+                return inboxIoError(spec, "Could not deliver the directive (if it was recorded in the ledger, `steam inbox "
+                        + taskId + "` re-creates the task inbox mirror)", e);
+            }
+            var out = spec.commandLine().getOut();
+            try {
+                out.println(options.json(spec) ? JSON.writeValueAsString(Map.of(
+                        "runId", runId, "taskId", taskId, "sequence", sent.sequence(),
+                        "timestampUtc", sent.timestampUtc().toString(), "inboxPath", path.toString()))
+                        : TaskInboxText.sent(sent.sequence(), path));
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                return inboxIoError(spec, "Directive #" + sent.sequence() + " was sent but could not be printed", e);
+            }
+            out.flush();
+            return 0;
+        }
+    }
+
+    @Command(name = "inbox", mixinStandardHelpOptions = true,
+            description = "Show task directives, ACKs and pending counts, or withdraw a pending directive")
+    public static final class InboxSubcommand implements Callable<Integer> {
+        @Mixin InboxOptions options;
+        @Spec CommandSpec spec;
+        @Parameters(index = "0", arity = "0..1", paramLabel = "<taskId>")
+        String taskId;
+
+        @Option(names = "--withdraw", arity = "2", paramLabel = "<taskId> <seq>",
+                description = "Withdraw a pending, unacknowledged directive (signed; requires operator proof)")
+        List<String> withdraw;
+
+        @Override
+        public Integer call() {
+            var store = options.store(spec);
+            try {
+                if (withdraw != null && !withdraw.isEmpty()) {
+                    return withdraw(store);
+                }
+                return show(store);
+            } catch (IllegalArgumentException e) {
+                return inboxInputError(spec, e);
+            } catch (IOException | RuntimeException e) {
+                return inboxIoError(spec, "Could not read the task inbox", e);
+            }
+        }
+
+        private int withdraw(TaskInboxStore store) throws IOException {
+            if (taskId != null) {
+                throw new IllegalArgumentException("Use either `steam inbox [taskId]` or `steam inbox --withdraw <taskId> <seq>`.");
+            }
+            String target = withdraw.get(0);
+            int sequence;
+            try {
+                sequence = Integer.parseInt(withdraw.get(1).strip());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Directive sequence must be a positive number.");
+            }
+            String runId = store.resolveRunId(options.runId);
+            store.inboxPath(runId, target);
+            TaskInboxStore.WithdrawResult result;
+            try {
+                result = store.withdraw(runId, target, sequence, options.operator(spec));
+            } catch (IOException e) {
+                return inboxIoError(spec, "Could not withdraw the directive (if it was recorded in the ledger, `steam inbox "
+                        + target + "` re-creates the task inbox mirror)", e);
+            }
+            var out = spec.commandLine().getOut();
+            if (options.json(spec)) {
+                out.println(JSON.writeValueAsString(Map.of("runId", runId, "taskId", target,
+                        "sequence", result.sequence(), "withdrawn", true,
+                        "alreadyWithdrawn", result.alreadyWithdrawn(),
+                        "timestampUtc", result.timestampUtc().toString())));
+            } else {
+                out.println(TaskInboxText.withdrawn(target, result.sequence(), result.alreadyWithdrawn()));
+            }
+            out.flush();
+            return 0;
+        }
+
+        private int show(TaskInboxStore store) throws IOException {
+            String runId = store.resolveRunId(options.runId);
+            List<TaskInboxStore.InboxStatus> statuses =
+                    taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
+            for (var status : statuses) {
+                try {
+                    store.rematerializeMirror(runId, status.taskId());
+                } catch (IOException | IllegalArgumentException e) {
+                    var err = spec.commandLine().getErr();
+                    err.println(boundedError("Could not refresh the inbox mirror for " + status.taskId(), e));
+                    err.flush();
+                }
+            }
+            var out = spec.commandLine().getOut();
+            if (options.json(spec)) {
+                var tasks = statuses.stream().map(status -> Map.of(
+                        "taskId", status.taskId(),
+                        "inboxPath", TerminalText.sanitize(status.inboxPath().toString()),
+                        "ackPath", TerminalText.sanitize(status.ackPath().toString()),
+                        "messages", status.messages().stream().map(message -> Map.of(
+                                "sequence", message.sequence(), "timestampUtc", message.timestampUtc().toString(),
+                                "instruction", TerminalText.sanitize(message.instruction()),
+                                "withdrawn", status.isWithdrawn(message.sequence()))).toList(),
+                        "acks", status.acks().values().stream()
+                                .sorted(Comparator.comparingInt(TaskInboxStore.InboxAck::sequence))
+                                .map(ack -> Map.of("sequence", ack.sequence(),
+                                        "timestampText", TerminalText.sanitize(ack.timestampText()),
+                                        "summary", TerminalText.sanitize(ack.summary()))).toList(),
+                        "pendingCount", status.pending().size(),
+                        "withdrawnCount", status.withdrawn().size(),
+                        "closed", status.closed())).toList();
+                out.println(JSON.writeValueAsString(Map.of("runId", runId, "tasks", tasks,
+                        "pendingCount", statuses.stream().mapToInt(s -> s.pending().size()).sum())));
+            } else {
+                out.print(TaskInboxText.format(runId, statuses));
+            }
+            out.flush();
+            return 0;
+        }
+    }
+
+    /**
+     * Hidden worker helper: signs and appends an ACK for the owning task's directive. The ACK
+     * capability is read only from the worker environment; no operator token, run key or ledger is
+     * used, and the capability is never accepted from argv or echoed.
+     */
+    @Command(name = "ack", hidden = true, mixinStandardHelpOptions = true,
+            description = "Worker helper: record a signed ACK for a directive in this task's inbox")
+    public static final class AckSubcommand implements Callable<Integer> {
+        private static final int MAX_PATH_CHARS = 4096;
+        private static final int MAX_SUMMARY_ARG_CHARS = 8192;
+
+        @Spec CommandSpec spec;
+
+        @Option(names = "--inbox", required = true, paramLabel = "<inboxPath>",
+                description = "Task inbox path shown in the worker prompt")
+        String inbox;
+
+        @Parameters(index = "0", paramLabel = "<seq>")
+        String sequence;
+
+        @Parameters(index = "1..*", arity = "0..*", paramLabel = "<summary>")
+        List<String> summary = new ArrayList<>();
+
+        @Override
+        public Integer call() {
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            try {
+                if (inbox == null || inbox.isBlank() || inbox.length() > MAX_PATH_CHARS) {
+                    throw new IllegalArgumentException("--inbox must be a task inbox path of at most "
+                            + MAX_PATH_CHARS + " characters.");
+                }
+                int seq;
+                try {
+                    seq = Integer.parseInt(sequence.strip());
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("Directive sequence must be a positive number.");
+                }
+                String text = String.join(" ", summary);
+                if (text.length() > MAX_SUMMARY_ARG_CHARS) text = text.substring(0, MAX_SUMMARY_ARG_CHARS);
+                Path path;
+                try {
+                    path = Path.of(inbox);
+                } catch (java.nio.file.InvalidPathException e) {
+                    throw new IllegalArgumentException("--inbox is not a valid path.");
+                }
+                var ack = TaskInboxStore.writeWorkerAck(path, seq, text,
+                        root.environment.apply(io.speedle.steam.util.ChildEnvironment.INBOX_ACK_SECRET));
+                var out = spec.commandLine().getOut();
+                out.println(TerminalText.sanitize("ACKed directive #" + ack.sequence() + " for " + ack.taskId()));
+                out.flush();
+                return 0;
+            } catch (IllegalArgumentException e) {
+                return inboxInputError(spec, e);
+            } catch (IOException | RuntimeException e) {
+                return inboxIoError(spec, "Could not record the ACK", e);
+            }
+        }
+    }
+
+    private static int inboxInputError(CommandSpec spec, IllegalArgumentException e) {
+        var err = spec.commandLine().getErr();
+        err.println(TerminalText.sanitize(e.getMessage()));
+        err.flush();
+        return CommandLine.ExitCode.USAGE;
     }
 
     @Command(name = "cooldowns", mixinStandardHelpOptions = true,

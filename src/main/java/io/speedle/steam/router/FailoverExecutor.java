@@ -142,6 +142,20 @@ public final class FailoverExecutor {
             Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent,
             Map<String, Integer> workerLimits
     ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, stallTimeout,
+                modelOptionsByAgent, workerLimits, null);
+    }
+
+    /**
+     * Full form. {@code inbox} is forwarded unchanged to every candidate attempt; {@link CliRunner}
+     * exposes its ACK capability only to a writeable CODE worker, and only through its reserved
+     * environment variable.
+     */
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, boolean allowWrite,
+            Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent,
+            Map<String, Integer> workerLimits, CliRunner.InboxAccess inbox
+    ) {
         Map<String, Integer> limits = workerLimits == null ? Map.of() : workerLimits;
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
@@ -194,7 +208,7 @@ public final class FailoverExecutor {
                         ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
                 Attempt attempt = runWithRetries(spec, criteria, prompt, workingDir, allowWrite, model, chained,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
-                        timeout, stallTimeout, badge, attemptLabel, trail, limits);
+                        timeout, stallTimeout, badge, attemptLabel, trail, limits, inbox);
                 if (attempt.agentCooldown() != null) {
                     // Another task cooled the whole CLI while this one was queued: skip it without recording.
                     agentSkip = attempt.agentCooldown();
@@ -407,7 +421,8 @@ public final class FailoverExecutor {
             String badge,
             String attemptLabel,
             List<String> trail,
-            Map<String, Integer> limits
+            Map<String, Integer> limits,
+            CliRunner.InboxAccess inbox
     ) {
         int retries = 0;
         String effectivePrompt = prompt;
@@ -450,7 +465,8 @@ public final class FailoverExecutor {
                             options,
                             timeout,
                             stallTimeout,
-                            ui.liveLineListener(spec.id(), progress)
+                            ui.liveLineListener(spec.id(), progress),
+                            inbox
                     );
                 }
                 if (res.failureKind() == FailureKind.CANCELLED || res.isSuccess()) {

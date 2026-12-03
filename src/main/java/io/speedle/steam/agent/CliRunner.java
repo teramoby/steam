@@ -37,6 +37,7 @@ import java.util.stream.Collectors;
 public class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final String PROMPT_TOKEN = "{prompt}";
+    private static final ThreadLocal<InboxAccess> PENDING_INBOX = new ThreadLocal<>();
 
     private final AgentRegistry registry;
     private final Map<String, String> extraBaseEnv;
@@ -101,9 +102,59 @@ public class CliRunner {
                 liveLineListener);
     }
 
+    /**
+     * Task inbox access for one CODE worker. The {@code ackSecret} is the task-specific ACK capability;
+     * it is delivered only through the reserved {@link ChildEnvironment#INBOX_ACK_SECRET} variable of
+     * the owning task's CODE worker and never appears in argv, prompts, logs or {@link #toString()}.
+     */
+    public record InboxAccess(Path inboxPath, Path ackPath, String ackSecret) {
+        public InboxAccess(Path inboxPath, Path ackPath) {
+            this(inboxPath, ackPath, null);
+        }
+
+        @Override
+        public String toString() {
+            return "InboxAccess[inboxPath=" + inboxPath + ", ackPath=" + ackPath + "]";
+        }
+    }
+
     public ExecutionResult executeConfigured(
             AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
             ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener
+    ) {
+        // Consume (never inherit) inbox access handed over by the overload below.
+        InboxAccess inbox = PENDING_INBOX.get();
+        PENDING_INBOX.remove();
+        return executeResolved(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                stallTimeout, liveLineListener, inbox);
+    }
+
+    /**
+     * Same as above with task inbox access. Dispatches through the overridable overload above so
+     * deterministic test runners keep intercepting every execution.
+     */
+    public ExecutionResult executeConfigured(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener,
+            InboxAccess inbox
+    ) {
+        if (inbox == null) {
+            return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                    stallTimeout, liveLineListener);
+        }
+        PENDING_INBOX.set(inbox);
+        try {
+            return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                    stallTimeout, liveLineListener);
+        } finally {
+            PENDING_INBOX.remove();
+        }
+    }
+
+    private ExecutionResult executeResolved(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener,
+            InboxAccess inbox
     ) {
         ProviderArguments selection = ProviderArguments.forOptions(spec, options);
         List<String> template = ProviderArguments.forTemplate(spec,
@@ -125,11 +176,14 @@ public class CliRunner {
         }
 
         boolean worker = IsolationPolicy.isWorker(phase, allowWrite);
+        // The ACK capability belongs only to the owning task's writeable CODE worker.
+        InboxAccess taskInbox = worker && allowWrite && phase == TaskPhase.CODE ? inbox : null;
         String effectivePrompt = prompt;
         if (worker && prompt != null) {
-            effectivePrompt = IsolationPolicy.guardrailPreamble(spec) + prompt;
+            effectivePrompt = IsolationPolicy.guardrailPreamble(spec, taskInbox) + prompt;
         }
-        String xdg = System.getenv("XDG_CONFIG_HOME");
+        // Same resolver as TaskInboxStore (steam.config.home, then XDG_CONFIG_HOME, then ~/.config).
+        String xdg = IsolationPolicy.trustedConfigHome();
         List<String> nativeDeny = worker ? nativeDenyArguments(spec, home, xdg) : List.of();
         boolean geminiPolicy = worker && "gemini".equals(IsolationPolicy.key(spec));
         String policyToml = geminiPolicy ? IsolationPolicy.geminiPolicyToml(
@@ -168,7 +222,11 @@ public class CliRunner {
                 pb.environment().putAll(extraBaseEnv);
             }
             prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
-
+            String ackSecret = taskInbox == null ? null : taskInbox.ackSecret();
+            if (ackSecret != null && !ackSecret.isBlank()) {
+                // Set last, after scrubbing and profile injection removed every reserved name.
+                pb.environment().put(ChildEnvironment.INBOX_ACK_SECRET, ackSecret);
+            }
             process = pb.start();
             final Process procRef = process;
             AtomicLong lastActivityNanos = stallTimeout == null || stallTimeout.isZero() || stallTimeout.isNegative()
@@ -434,6 +492,10 @@ public class CliRunner {
                 env.keySet().removeIf(k -> CLAUDE_PARENT_AUTH_MARKERS.stream().anyMatch(k::equalsIgnoreCase));
             }
             for (Map.Entry<String, String> e : profileSpec.env().entrySet()) {
+                if (ChildEnvironment.isReserved(e.getKey())) {
+                    // Profiles cannot supply or spoof the intake key or Steam's inbox credentials.
+                    continue;
+                }
                 if ("PATH".equalsIgnoreCase(e.getKey())) {
                     List<String> dirs = absolutePathEntries(e.getValue(), home);
                     if (!dirs.isEmpty()) {
@@ -447,7 +509,8 @@ public class CliRunner {
                 env.put(e.getKey(), expandHome(e.getValue(), home));
             }
         }
-        env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));
+        // Unconditional: no pass-through rule, envScrub=OFF or profile entry keeps a reserved name.
+        env.keySet().removeIf(ChildEnvironment::isReserved);
     }
 
     /**

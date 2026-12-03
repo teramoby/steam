@@ -563,8 +563,14 @@ class WorkerExitProtocolTest {
         assertThat(t1.merged()).isTrue();
         assertThat(t1.summary()).isEqualTo("nothing to change");
         assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
-        // No report-file channel: the engine never creates per-run report state for CODE.
-        assertThat(repo.resolve(".steam/runs")).doesNotExist();
+        // No report-file channel: the engine never creates per-run CODE report artifacts.
+        var runsDir = repo.resolve(".steam/runs");
+        if (Files.exists(runsDir)) {
+            try (var paths = Files.walk(runsDir)) {
+                assertThat(paths.map(p -> p.getFileName().toString()))
+                        .noneMatch(name -> name.endsWith(".last.md"));
+            }
+        }
         assertThat(git(repo, "status", "--porcelain")).isBlank();
     }
 

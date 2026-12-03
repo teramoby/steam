@@ -525,7 +525,13 @@ class DesignPhaseGateTest {
         assertDesignGateStatus(outcome, DesignGateStatus.NOT_REQUIRED);
         assertThat(Files.readString(designLog, StandardCharsets.UTF_8)).isBlank();
         assertThat(repo.resolve("hello.txt")).content(StandardCharsets.UTF_8).isEqualTo("hello\n");
-        assertThat(Files.exists(repo.resolve(".steam/runs"))).isFalse();
+        var runsDir = repo.resolve(".steam/runs");
+        if (Files.exists(runsDir)) {
+            try (var paths = Files.walk(runsDir)) {
+                assertThat(paths.map(p -> p.getFileName().toString()))
+                        .noneMatch(name -> name.endsWith(".design.md"));
+            }
+        }
     }
 
     @Test
@@ -802,7 +808,13 @@ class DesignPhaseGateTest {
         assertThat(rec.summary()).contains("设计输出为空");
         assertThat(Files.readString(codeLog, StandardCharsets.UTF_8)).isBlank();
         assertThat(repo.resolve("blank.txt")).doesNotExist();
-        assertThat(Files.exists(repo.resolve(".steam/runs"))).isFalse();
+        var runsDir = repo.resolve(".steam/runs");
+        if (Files.exists(runsDir)) {
+            try (var paths = Files.walk(runsDir)) {
+                assertThat(paths.map(p -> p.getFileName().toString()))
+                        .noneMatch(name -> name.endsWith(".design.md"));
+            }
+        }
         assertThat(git(repo, "branch", "--list", "steam/*")).isBlank();
     }
 

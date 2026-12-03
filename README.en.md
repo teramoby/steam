@@ -255,6 +255,44 @@ Register a local CLI, or override built-in arguments, in `~/.config/steam/agents
 
 See the [custom CLI registration example](CONTRIBUTING.md#add-a-custom-cli-worker).
 
+### Multiple accounts and profiles
+
+Register several entries that share one `executable` in the user-level `~/.config/steam/agents.json`. Each entry has its own `id` and its own quota cooldown, and appears separately in `steam agents` and `steam team`. The optional `env` field (environment variables for that agent's process; values starting with `~/` expand to the home directory; `DEEPSEEK_API_KEY` is rejected) and `extraArgs` field (inserted after the subcommand and before the model and template arguments, for example `["--settings", "~/.claude/settings.json.alt"]`) select the profile. When `env` sets `CLAUDE_CONFIG_DIR`, inherited Claude login-token variables are removed first. Steam never reads those settings files or prints `env` values, and `env` and `extraArgs` in the project-level `.steam/agents.json` are ignored.
+
+```json
+[
+  {
+    "id": "claude-a",
+    "enabled": true,
+    "displayName": "Claude Code (account A)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-a"}
+  },
+  {
+    "id": "claude-b",
+    "enabled": true,
+    "displayName": "Claude Code (account B)",
+    "vendor": "anthropic",
+    "executable": "claude",
+    "readOnlyArgs": ["--permission-mode", "plan", "-p"],
+    "writeArgs": ["--allowedTools", "Read,Edit,Write,Glob,Grep,Bash", "-p"],
+    "modelFlag": "--model",
+    "env": {"CLAUDE_CONFIG_DIR": "~/.claude-b"}
+  }
+]
+```
+
+
+When `claude-a` hits a 429 or `usage_limit_reached`, only `claude-a` cools down and failover moves to `claude-b` with the same prompt:
+
+```bash
+steam team --set-coordinator claude-a --set-backups claude-b
+```
+
 ## Pull-request review
 
 ReviewBot is configured to review non-draft pull requests from this repository. Codex automatic reviews are configured for all pull requests on every push. See [automated review configuration and commands](.github/REVIEWBOT.md) for the supported triggers and review boundaries.

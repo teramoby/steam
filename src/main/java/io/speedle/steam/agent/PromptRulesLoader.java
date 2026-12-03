@@ -42,6 +42,11 @@ public final class PromptRulesLoader {
     }
 
     public static Path defaultConfigHome() {
+        // Optional override for in-process tests that cannot mutate XDG_CONFIG_HOME.
+        String override = System.getProperty("steam.config.home");
+        if (override != null && !override.isBlank()) {
+            return Path.of(override);
+        }
         String xdg = System.getenv("XDG_CONFIG_HOME");
         if (xdg != null && !xdg.isBlank()) {
             return Path.of(xdg);

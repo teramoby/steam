@@ -17,28 +17,29 @@ import picocli.CommandLine;
 
 class RulesCommandTest {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String CONFIG_HOME_PROPERTY = "steam.config.home";
 
     @TempDir
     Path tempDir;
 
     private Path workspace;
-    private Path isolatedHome;
-    private String originalUserHome;
+    private Path isolatedConfigHome;
+    private String originalConfigHome;
 
     @BeforeEach
     void setUp() throws Exception {
         workspace = Files.createDirectories(tempDir.resolve("workspace"));
-        isolatedHome = Files.createDirectories(tempDir.resolve("home"));
-        originalUserHome = System.getProperty("user.home");
-        System.setProperty("user.home", isolatedHome.toString());
+        isolatedConfigHome = Files.createDirectories(tempDir.resolve("xdg"));
+        originalConfigHome = System.getProperty(CONFIG_HOME_PROPERTY);
+        System.setProperty(CONFIG_HOME_PROPERTY, isolatedConfigHome.toString());
     }
 
     @AfterEach
     void tearDown() {
-        if (originalUserHome != null) {
-            System.setProperty("user.home", originalUserHome);
+        if (originalConfigHome != null) {
+            System.setProperty(CONFIG_HOME_PROPERTY, originalConfigHome);
         } else {
-            System.clearProperty("user.home");
+            System.clearProperty(CONFIG_HOME_PROPERTY);
         }
     }
 
@@ -56,7 +57,7 @@ class RulesCommandTest {
 
     @Test
     void textAndJsonShowLayeredRules() throws Exception {
-        Path global = isolatedHome.resolve(".config/steam/rules.md");
+        Path global = isolatedConfigHome.resolve("steam/rules.md");
         Files.createDirectories(global.getParent());
         Files.writeString(global, "prefer-assertj", StandardCharsets.UTF_8);
         Path project = workspace.resolve(".steam/rules.md");
@@ -64,7 +65,7 @@ class RulesCommandTest {
         Files.writeString(project, "no-force-push", StandardCharsets.UTF_8);
 
         CliResult text = execute("rules", "-C", workspace.toString());
-        assertThat(text.exitCode()).isZero();
+        assertThat(text.exitCode()).as("stderr: %s", text.stderr()).isZero();
         assertThat(text.stdout())
                 .contains("Active rule sources")
                 .contains("global")
@@ -74,7 +75,7 @@ class RulesCommandTest {
                 .contains("Effective assembled rules:");
 
         CliResult jsonResult = execute("rules", "-C", workspace.toString(), "--json");
-        assertThat(jsonResult.exitCode()).isZero();
+        assertThat(jsonResult.exitCode()).as("stderr: %s", jsonResult.stderr()).isZero();
         JsonNode json = JSON.readTree(jsonResult.stdout());
         assertThat(json.path("truncated").asBoolean()).isFalse();
         assertThat(json.path("sources")).hasSize(2);
@@ -85,6 +86,8 @@ class RulesCommandTest {
                 .contains("no-force-push");
         assertThat(json.path("projectPath").asText())
                 .isEqualTo(workspace.resolve(".steam/rules.md").toAbsolutePath().normalize().toString());
+        assertThat(json.path("globalPath").asText())
+                .isEqualTo(global.toAbsolutePath().normalize().toString());
     }
 
     private static CliResult execute(String... args) {

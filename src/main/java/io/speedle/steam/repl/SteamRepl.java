@@ -86,8 +86,11 @@ public final class SteamRepl {
     private static final class ActiveRun {
         final String goal;
         final CompletableFuture<OrchestratorEngine.RunOutcome> done = new CompletableFuture<>();
-        /** Set once by the run thread when the engine has registered this run's task inbox. */
-        volatile Registration registration;
+        /**
+         * One-shot: completed by the run thread with this run's inbox registration, or with null when
+         * the run ends (normally, by failure, or without starting) before registering one.
+         */
+        final CompletableFuture<Registration> registered = new CompletableFuture<>();
 
         ActiveRun(String goal) {
             this.goal = goal;
@@ -118,6 +121,11 @@ public final class SteamRepl {
     private boolean serialInput;
     /** At most one active run; read and replaced only on the input thread. */
     private ActiveRun activeRun;
+    /**
+     * Set only while the JLine reader is live: the run thread prints its final answer through it
+     * ({@code LineReader::printAbove}) so a line being typed at the prompt is redrawn, not overwritten.
+     */
+    private volatile Consumer<String> resultSink;
     private final Path workspace;
     private final TeamConfigStore teamStore = new TeamConfigStore();
     private final PromptRulesLoader rulesLoader;
@@ -404,6 +412,9 @@ public final class SteamRepl {
                 }
             };
             serialInput = false;
+            // Background telemetry and the final answer go above the live prompt while it is editable.
+            ui.attachLineSink(reader::printAbove);
+            resultSink = reader::printAbove;
             try {
                 while (true) {
                     String promptLabel = preferredAgent == null ? "steam> " : "steam[" + preferredAgent + "]> ";
@@ -420,7 +431,12 @@ public final class SteamRepl {
                     }
                 }
             } finally {
-                awaitActiveRun(history);
+                try {
+                    awaitActiveRun(history);
+                } finally {
+                    resultSink = null;
+                    ui.detachLineSink();
+                }
             }
             return 0;
         } catch (Exception e) {
@@ -481,17 +497,31 @@ public final class SteamRepl {
         ActiveRun run = new ActiveRun(goal);
         Runnable body = () -> {
             try {
-                OrchestratorEngine.RunOutcome out = runStep.run(goal, snapshot, opts, (runId, operator) -> {
-                    if (runId != null && operator != null && run.registration == null) {
-                        run.registration = new Registration(runId, operator);
-                    }
-                });
-                System.out.println(out.finalAnswer());
-                System.out.flush();
+                OrchestratorEngine.RunOutcome out;
+                try {
+                    out = runStep.run(goal, snapshot, opts, (runId, operator) -> {
+                        if (runId != null && operator != null) {
+                            run.registered.complete(new Registration(runId, operator));
+                        }
+                    });
+                } finally {
+                    // Every exit of the run step releases inbox commands waiting for a registration.
+                    run.registered.complete(null);
+                }
+                Consumer<String> sink = resultSink;
+                if (sink != null) {
+                    sink.accept(String.valueOf(out.finalAnswer()));
+                } else {
+                    System.out.println(out.finalAnswer());
+                    System.out.flush();
+                }
                 run.done.complete(out);
             } catch (Throwable e) {
-                ui.error("steam", e.getMessage());
-                run.done.completeExceptionally(e);
+                try {
+                    ui.error("steam", e.getMessage());
+                } finally {
+                    run.done.completeExceptionally(e);
+                }
             }
         };
         activeRun = run;
@@ -499,6 +529,8 @@ public final class SteamRepl {
             Thread.ofPlatform().name("steam-repl-run").daemon(true).start(body);
         } catch (RuntimeException | Error e) {
             activeRun = null;
+            run.registered.complete(null);
+            run.done.completeExceptionally(e);
             ui.error("steam", "Could not start the run: " + e.getMessage());
         }
     }
@@ -1068,14 +1100,29 @@ public final class SteamRepl {
                     : withdraw ? "Usage: /withdraw <taskId> <seq>" : "Usage: /inbox [taskId]");
             return;
         }
+        // Validate arguments before any wait so a malformed command never blocks on the run.
+        int sequence = 0;
+        if (withdraw) {
+            try {
+                sequence = Integer.parseInt(parts[2].strip());
+            } catch (NumberFormatException e) {
+                ui.error("inbox", "Directive sequence must be a positive number.");
+                return;
+            }
+        }
         // While this REPL's run is active, address exactly that run, never whichever run is latest.
         Registration active = null;
         if (dispatchRun != null) {
-            active = dispatchRun.registration;
+            active = serialInput ? awaitRegistration(dispatchRun) : dispatchRun.registered.getNow(null);
             if (active == null) {
-                System.out.println("当前运行尚未就绪（任务收件箱未注册），请在运行就绪后重试 " + parts[0]
-                        + "。 / The active run is not ready yet (its task inbox is not registered); retry "
-                        + parts[0] + " when the run is ready.");
+                if (serialInput) {
+                    System.out.println("当前运行已结束且未注册任务收件箱，" + parts[0] + " 未执行。 / The active run "
+                            + "ended without registering a task inbox; " + parts[0] + " was not applied.");
+                } else {
+                    System.out.println("当前运行尚未就绪（任务收件箱未注册），请在运行就绪后重试 " + parts[0]
+                            + "。 / The active run is not ready yet (its task inbox is not registered); retry "
+                            + parts[0] + " when the run is ready.");
+                }
                 return;
             }
         }
@@ -1087,12 +1134,6 @@ public final class SteamRepl {
                 var message = store.append(runId, parts[1], parts[2], operatorFor(runId, active));
                 System.out.println(TaskInboxText.sent(message.sequence(), path));
             } else if (withdraw) {
-                int sequence;
-                try {
-                    sequence = Integer.parseInt(parts[2].strip());
-                } catch (NumberFormatException e) {
-                    throw new IllegalArgumentException("Directive sequence must be a positive number.");
-                }
                 store.inboxPath(runId, parts[1]);
                 var result = store.withdraw(runId, parts[1], sequence, operatorFor(runId, active));
                 System.out.println(TaskInboxText.withdrawn(parts[1], result.sequence(), result.alreadyWithdrawn()));
@@ -1106,6 +1147,18 @@ public final class SteamRepl {
             String text = TerminalText.sanitize(detail);
             ui.error("inbox", text.length() > 400 ? text.substring(0, 397) + "..." : text);
         }
+    }
+
+    /**
+     * Piped input only: blocks the input thread until {@code run} registers its task inbox or ends
+     * without one (null). Never re-resolves the latest run on disk.
+     */
+    private static Registration awaitRegistration(ActiveRun run) {
+        if (!run.registered.isDone()) {
+            System.out.println("等待当前运行注册任务收件箱… / Waiting for the active run to register its task inbox...");
+            System.out.flush();
+        }
+        return run.registered.join();
     }
 
     /**

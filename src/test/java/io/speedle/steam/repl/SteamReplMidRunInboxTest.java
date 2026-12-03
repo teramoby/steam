@@ -97,6 +97,8 @@ class SteamReplMidRunInboxTest {
             entered.countDown();
             allowRegistration.await(WAIT_SECONDS, TimeUnit.SECONDS);
             store.startRun(runId, List.of("task-1"), inProcess);
+            // Another run becomes latest on disk; the REPL must still address its own active run.
+            store.startRun(otherRun, List.of("task-1"), otherOperator);
             onRegistered.registered(runId, inProcess);
             registered.countDown();
             release.await(WAIT_SECONDS, TimeUnit.SECONDS);
@@ -116,17 +118,18 @@ class SteamReplMidRunInboxTest {
             send(in, "/run ship it\ny\n");
             assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).as("run started").isTrue();
 
-            send(in, "/tell task-1 Too early\n");
-            awaitShown("retry /tell when the run is ready");
+            // Piped input: the early /tell is consumed and waits for this run's registration.
+            send(in, "/tell task-1 Keep local changes\n");
+            awaitShown("Waiting for the active run to register its task inbox");
+            assertThat(shown()).doesNotContain("Sent directive", "retry /tell");
 
             allowRegistration.countDown();
             assertThat(registered.await(WAIT_SECONDS, TimeUnit.SECONDS)).as("run registered").isTrue();
-            // Another run becomes latest on disk; the REPL must still address its own active run.
-            store.startRun(otherRun, List.of("task-1"), otherOperator);
+            awaitShown("Sent directive #1");
 
-            send(in, "/tell task-1 Keep local changes\n/inbox task-1\n");
+            send(in, "/inbox task-1\n");
             awaitShown("Keep local changes [PENDING]");
-            assertThat(shown()).contains("Sent directive #1", "Run " + runId, "task-1 (1 pending)");
+            assertThat(shown()).contains("Run " + runId, "task-1 (1 pending)");
             assertThat(returned).as("run still blocked").isFalse();
             assertThat(release.getCount()).isEqualTo(1);
 
@@ -170,6 +173,36 @@ class SteamReplMidRunInboxTest {
         assertThat(shown()).contains("finished ship it");
         assertThat(history).hasSize(1);
         assertThat(history.get(0)).contains("ship it").contains("finished ship it");
+    }
+
+    @Test
+    void pipedInboxCommandReportsRunThatEndsWithoutInboxAndNeverAddressesAnotherRun() throws Exception {
+        var store = new TaskInboxStore(tmp);
+        String token = "o".repeat(40);
+        // A token that would authorize the latest run on disk if the REPL ever fell back to it.
+        store.startRun("other-run", List.of("task-1"), TaskInboxStore.OperatorCredential.of(token));
+        CountDownLatch release = new CountDownLatch(1);
+        SteamRepl repl = new SteamRepl(tmp, new ConsoleUi(new PrintStream(uiErr, true, StandardCharsets.UTF_8),
+                false, false, false), new PromptRulesLoader(tmp.resolve("rules-home")),
+                (goal, history, opts, onRegistered) -> {
+                    release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+                    return new OrchestratorEngine.RunOutcome("EXECUTE", "claude", "no inbox", List.of(), true);
+                });
+        repl.environment = name -> "STEAM_INBOX_OPERATOR_TOKEN".equals(name) ? token : null;
+        Thread input = Thread.ofPlatform().start(() -> repl.runLines(new BufferedReader(
+                new StringReader("/run ship it\ny\n/tell task-1 Lost\n")), new ArrayList<>()));
+        try {
+            awaitShown("Waiting for the active run to register its task inbox");
+            release.countDown();
+            input.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+            assertThat(input.isAlive()).isFalse();
+            assertThat(shown()).contains("ended without registering a task inbox; /tell was not applied")
+                    .doesNotContain("Sent directive");
+            assertThat(store.status("other-run", "task-1").messages()).isEmpty();
+        } finally {
+            release.countDown();
+            store.finishRun("other-run");
+        }
     }
 
     private static void send(PipedWriter in, String text) throws IOException {

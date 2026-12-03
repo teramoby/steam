@@ -270,6 +270,36 @@ class ConsoleUiTest {
         assertThat(size.columns).isEqualTo(100);
     }
 
+    @Test
+    void attachedLineSinkReceivesWholeLinesAndHeartbeatsInsteadOfAnimatingOnTheStream() throws Exception {
+        ConsoleUi ui = new ConsoleUi(err, false, false, false, true, 5, 80);
+        var lines = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var heartbeatWithPreview = new java.util.concurrent.CountDownLatch(1);
+        ui.attachLineSink(line -> {
+            lines.add(line);
+            if (line.startsWith("… 仍在执行中 [codex:code] work (") && line.contains("editing files")) {
+                heartbeatWithPreview.countDown();
+            }
+        });
+        try (var a = ui.startProgress("codex:code", "work")) {
+            ui.step("x", "hello");
+            a.update("editing files");
+            assertThat(heartbeatWithPreview.await(5, TimeUnit.SECONDS))
+                    .as("heartbeat carrying the preview reaches the sink").isTrue();
+            // Nothing (no CR, ESC[2K or spinner frame) reaches the stream the editor's prompt lives on.
+            assertThat(output()).isEmpty();
+            assertThat(lines).contains("▸ [x] hello");
+            ui.detachLineSink();
+            // Detaching restores the animated row on the stream; heartbeats never go there.
+            assertThat(output()).contains("[codex:code] work").doesNotContain("仍在执行中");
+        }
+        // A heartbeat captured before detaching may still land in the sink, so only the explicit
+        // post-detach line is checked: it goes to the stream and never to the sink.
+        ui.step("y", "after");
+        assertThat(lines).noneMatch(l -> l.contains("after"));
+        assertThat(output()).contains("▸ [y] after" + NL);
+    }
+
     private String output() {
         return bytes.toString(StandardCharsets.UTF_8);
     }

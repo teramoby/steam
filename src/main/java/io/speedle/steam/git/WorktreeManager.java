@@ -256,13 +256,14 @@ public final class WorktreeManager {
                                     + "; the base worktree has unexpected tracked modifications and was not reset;"
                                     + " inspect " + baseWorktree + " manually");
                         }
-                        // reset --hard would overwrite untracked files at paths the base commit tracks.
+                        // Restoring the base tree would overwrite untracked files at paths it tracks.
                         if (!hasNoUntrackedFiles(baseWorktree)) {
                             return new MergeResult(false, held
                                     + "; the base worktree has untracked files and was not reset;"
                                     + " inspect " + baseWorktree + " manually");
                         }
-                        if (!restoreBaseWorktree(baseWorktree, baseRef, baseSha)) {
+                        if (!baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))
+                                || !restoreBaseWorktree(baseWorktree, baseRef, baseSha)) {
                             return new MergeResult(false, held
                                     + "; automatic restoration of the base worktree failed; inspect "
                                     + baseWorktree + " manually");
@@ -292,7 +293,7 @@ public final class WorktreeManager {
     private boolean restoreBaseWorktree(Path baseWorktree, String baseRef, String baseSha) {
         try {
             if (runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef)).exitCode != 0) return false;
-            return runGit(baseWorktree, List.of("reset", "--hard", baseSha)).exitCode == 0;
+            return runGit(baseWorktree, List.of("read-tree", "--reset", "-u", baseSha)).exitCode == 0;
         } catch (RuntimeException e) {
             return false;
         }

@@ -67,9 +67,10 @@ public final class TeamConfigStore {
 
     /**
      * Returns the config a project-level edit should start from. An existing project file wins as a
-     * unit. Otherwise the user-level roster (coordinator, backups, workers, concurrency) seeds the
-     * new project file so an edit to one field does not reset the inherited roster. Model options
-     * are never copied from the user level; they keep inheriting at load time.
+     * unit. Otherwise the user-level roster and concurrency settings (coordinator, backups, workers,
+     * maxParallelWorkers, workerLimits) seed the new project file so an edit to one field does not
+     * reset the inherited roster or limits. Model options are never copied from the user level;
+     * they keep inheriting at load time.
      */
     public TeamConfig loadProjectEditBase(Path workspace) {
         TeamConfig project = loadProject(workspace).orElse(null);

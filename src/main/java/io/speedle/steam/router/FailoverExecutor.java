@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,7 +37,7 @@ public final class FailoverExecutor {
     private static final Pattern TRANSIENT_PATTERN = Pattern.compile(
             "(?i)(?:econnreset|etimedout|econnaborted|epipe|enetunreach|ehostunreach"
                     + "|connection\\s+(?:reset|closed|aborted|timed\\s+out)"
-                    + "|socket\\s+hang\\s+up|unexpected\\s+eof|premature\\s+(?:close|eof)|\\beof\\b"
+                    + "|socket\\s+hang\\s+up|unexpected\\s+eof|premature\\s+(?:close|eof)"
                     + "|stream\\s+(?:disconnected|closed|error)|network\\s+(?:error|is\\s+unreachable)"
                     + "|temporary\\s+failure\\s+in\\s+name\\s+resolution|\\b50[234]\\s+(?:bad\\s+gateway"
                     + "|service\\s+unavailable|gateway\\s+time-?out))");
@@ -381,14 +382,24 @@ public final class FailoverExecutor {
     }
 
     private Semaphore permitFor(Map<String, Integer> limits, String agentId, TaskPhase phase, boolean allowWrite) {
-        if (!allowWrite || phase != TaskPhase.CODE) {
+        if (!allowWrite || phase != TaskPhase.CODE || agentId == null || agentId.isBlank() || limits.isEmpty()) {
             return null;
         }
-        Integer limit = limits.get(agentId);
+        String key = agentId.trim().toLowerCase(Locale.ROOT);
+        Integer limit = limits.get(key);
+        if (limit == null) {
+            for (Map.Entry<String, Integer> entry : limits.entrySet()) {
+                if (entry.getKey() != null && entry.getKey().trim().equalsIgnoreCase(key)) {
+                    limit = entry.getValue();
+                    break;
+                }
+            }
+        }
         if (limit == null || limit < 1) {
             return null;
         }
-        return workerPermits.computeIfAbsent(agentId + "#" + limit, k -> new Semaphore(limit, true));
+        int permits = limit;
+        return workerPermits.computeIfAbsent(key + "#" + permits, k -> new Semaphore(permits, true));
     }
 
     private boolean sleepBackoff(int retry) {

@@ -172,6 +172,40 @@ class WorkerFailureStoreTest {
         assertThat(router.rankCandidates(code)).extracting(s -> s.spec().id()).containsExactly("strong", "weak");
     }
 
+    @Test
+    void concurrentInstancesSharingFileDoNotThrowOverlappingFileLockException() throws Exception {
+        Path sub = Files.createDirectories(tempDir.resolve("sub"));
+        Path canonical = tempDir.resolve("shared.json");
+        Path dotDot = sub.resolve("../shared.json");
+        int threads = 4;
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                final int idx = t;
+                WorkerFailureStore instance = store(idx % 2 == 0 ? canonical : dotDot);
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < 15; i++) {
+                        instance.recordOutcome("worker-" + idx, false);
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (var fut : futures) {
+                fut.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        WorkerFailureStore reader = store(canonical);
+        for (int t = 0; t < threads; t++) {
+            assertThat(reader.isDemoted("worker-" + t)).isTrue();
+        }
+    }
+
     private static AgentSpec spec(String id, Path bin, int strength) {
         return new AgentSpec(id, id, "vendor-" + id, bin.toAbsolutePath().toString(), List.of(), List.of(),
                 List.of("--version"), null, null,

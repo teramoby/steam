@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 /**
@@ -35,6 +37,7 @@ public final class WorkerFailureStore {
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .enable(SerializationFeature.INDENT_OUTPUT);
+    private static final ConcurrentHashMap<Path, Object> JVM_LOCKS = new ConcurrentHashMap<>();
 
     /** Persisted state of one agent. {@code recent} holds outcomes oldest first ({@code true} = success). */
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -188,31 +191,48 @@ public final class WorkerFailureStore {
         }
     }
 
-    /** Serializes read-modify-write cycles across processes via an advisory lock file. */
+    /** Serializes read-modify-write cycles across threads and processes via an advisory lock file. */
     private void locked(Runnable action) {
         Path lockFile = storePath.resolveSibling(storePath.getFileName() + ".lock");
-        FileChannel channel = null;
-        FileLock lock = null;
-        try {
-            Path parent = lockFile.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
+        Path canonicalLock = canonicalLockKey(lockFile);
+        synchronized (JVM_LOCKS.computeIfAbsent(canonicalLock, ignored -> new Object())) {
+            FileChannel channel = null;
+            FileLock lock = null;
+            try {
+                Path parent = lockFile.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                lock = channel.lock();
+            } catch (IOException | OverlappingFileLockException e) {
+                // Best-effort: never fail a user task over cache I/O.
+                closeQuietly(lock);
+                closeQuietly(channel);
+                action.run();
+                return;
             }
-            channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            lock = channel.lock();
-        } catch (IOException e) {
-            // Best-effort: never fail a user task over cache I/O.
-            closeQuietly(lock);
-            closeQuietly(channel);
-            action.run();
-            return;
+            try {
+                action.run();
+            } finally {
+                closeQuietly(lock);
+                closeQuietly(channel);
+            }
         }
-        try {
-            action.run();
-        } finally {
-            closeQuietly(lock);
-            closeQuietly(channel);
+    }
+
+    private static Path canonicalLockKey(Path lockFile) {
+        Path abs = lockFile.toAbsolutePath().normalize();
+        Path parent = abs.getParent();
+        if (parent != null) {
+            try {
+                Files.createDirectories(parent);
+                return parent.toRealPath().resolve(abs.getFileName());
+            } catch (IOException ignored) {
+                // Fall back to normalized absolute path.
+            }
         }
+        return abs;
     }
 
     private void persist(Map<String, AgentState> states) {

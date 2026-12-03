@@ -11,6 +11,7 @@ import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
+import io.speedle.steam.model.TeamConfig;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -421,6 +422,76 @@ class FailoverModelChainAndRetryTest {
         assertThat(f.calls("b")).isEmpty();
     }
 
+    @Test
+    void mixedCaseAgentIdEnforcesRuntimeWorkerPermitAcrossPrimaryAndFailover() throws Exception {
+        Path active = Files.createDirectories(tempDir.resolve("mixed-active"));
+        String failA = "#!/bin/sh\n/bin/cat >/dev/null\necho 'boom: build failed' >&2\nexit 3\n";
+        String slowMixed = """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                touch "%1$s/$$"
+                ls "%1$s" | wc -l >> "%2$s/myagent.concurrency"
+                sleep 0.3
+                rm -f "%1$s/$$"
+                echo myagent-ok
+                """.formatted(active, tempDir);
+        Fixture f = new Fixture(tempDir, failA, slowMixed, 2, 0L, Duration.ofSeconds(20), true, "MyAgent");
+        Map<String, Integer> limits = new TeamConfig(
+                null, List.of(), List.of(), 3, Map.of(), Map.of(), Map.of("MyAgent", 1)).workerLimits();
+        assertThat(limits).containsExactly(Map.entry("myagent", 1));
+
+        int tasks = 4;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(tasks);
+        try {
+            List<java.util.concurrent.Future<ExecutionResult>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < tasks; i++) {
+                // Mix direct primary dispatches to MyAgent and failovers from "a" onto MyAgent.
+                String preferred = (i % 2 == 0) ? "MyAgent" : null;
+                futures.add(pool.submit(() -> f.failover.executeWithFailover(
+                        new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", Set.of(), preferred, null, null),
+                        "implement", tempDir, true, Duration.ofSeconds(20), Map.of(), limits)));
+            }
+            for (var fut : futures) {
+                ExecutionResult r = fut.get();
+                assertThat(r.isSuccess()).isTrue();
+                assertThat(r.agentId()).isEqualTo("MyAgent");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        List<String> seen = Files.readAllLines(tempDir.resolve("myagent.concurrency"));
+        assertThat(seen).hasSize(tasks);
+        assertThat(seen.stream().map(String::trim).mapToInt(Integer::parseInt).max().orElse(0)).isEqualTo(1);
+    }
+
+    @Test
+    void bareEofIsNotTransientWhileQualifiedNetworkEofRemainsTransient() throws Exception {
+        ExecutionResult parserEof = new ExecutionResult(
+                "a", "vendor-a", TaskPhase.CODE, 1, "",
+                "SyntaxError: parser reached EOF at line 10", 10L, FailureKind.EXECUTION_ERROR, 0L, List.of());
+        ExecutionResult unexpectedEof = new ExecutionResult(
+                "a", "vendor-a", TaskPhase.CODE, 1, "",
+                "read tcp: unexpected EOF while reading stream", 10L, FailureKind.EXECUTION_ERROR, 0L, List.of());
+        ExecutionResult prematureClose = new ExecutionResult(
+                "a", "vendor-a", TaskPhase.CODE, 1, "",
+                "http2: premature close on response body", 10L, FailureKind.EXECUTION_ERROR, 0L, List.of());
+        ExecutionResult prematureEof = new ExecutionResult(
+                "a", "vendor-a", TaskPhase.CODE, 1, "",
+                "TLS stream hit premature EOF", 10L, FailureKind.EXECUTION_ERROR, 0L, List.of());
+
+        assertThat(FailoverExecutor.isTransient(parserEof)).isFalse();
+        assertThat(FailoverExecutor.isTransient(unexpectedEof)).isTrue();
+        assertThat(FailoverExecutor.isTransient(prematureClose)).isTrue();
+        assertThat(FailoverExecutor.isTransient(prematureEof)).isTrue();
+
+        Fixture f = fixture(modelScript("m1", "SyntaxError: parser reached EOF at line 10"), okScript("b-ok"));
+        ExecutionResult result = f.run(false, Map.of("a", new ModelOptions("m1", null)));
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.agentId()).isEqualTo("b");
+        assertThat(f.calls("a")).containsExactly("m1");
+        assertThat(result.failoverTrail()).containsExactly("a:execution_error", "b:ok");
+    }
+
     private static void awaitCondition(java.util.function.BooleanSupplier condition, Duration timeout)
             throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -479,6 +550,7 @@ class FailoverModelChainAndRetryTest {
         final Path dir;
         final CooldownStore cooldowns;
         final WorkerFailureStore failures;
+        final AgentRegistry registry;
         final FailoverExecutor failover;
         final ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
 
@@ -495,6 +567,19 @@ class FailoverModelChainAndRetryTest {
                 Duration timeout,
                 boolean includeB
         ) throws Exception {
+            this(dir, scriptA, scriptB, retries, backoffMs, timeout, includeB, "b");
+        }
+
+        Fixture(
+                Path dir,
+                String scriptA,
+                String scriptB,
+                int retries,
+                long backoffMs,
+                Duration timeout,
+                boolean includeB,
+                String secondAgentId
+        ) throws Exception {
             this.dir = dir;
             Path binA = write(dir.resolve("a-cli"), scriptA);
             AgentSpec a = spec("a", "vendor-a", binA, 100);
@@ -502,12 +587,12 @@ class FailoverModelChainAndRetryTest {
             specs.add(a);
             if (includeB) {
                 Path binB = write(dir.resolve("b-cli"), scriptB);
-                specs.add(spec("b", "vendor-b", binB, 40));
+                specs.add(spec(secondAgentId, "vendor-b", binB, 40));
             }
             this.cooldowns = new CooldownStore(dir.resolve("cooldowns.json"));
             this.failures = new WorkerFailureStore(dir.resolve("worker-failures.json"), 5, 3, 600,
                     () -> Instant.now().getEpochSecond());
-            AgentRegistry registry = new AgentRegistry(cooldowns, specs, List.of(dir));
+            this.registry = new AgentRegistry(cooldowns, specs, List.of(dir));
             this.failover = new FailoverExecutor(
                     new StrengthRouter(registry, failures),
                     new CliRunner(registry),

@@ -38,7 +38,7 @@
 
 ### 在 REPL 中保存团队
 
-交互会话中的 `/coordinator <id|auto>` 与 `/workers <id,...|auto>` 会把修改写入项目的 `.steam/team.json`，下次启动自动恢复，无需再次设置。未知的 Agent ID 会被拒绝；写入失败时会提示错误，当前会话的团队保持不变。只写入被修改的字段：备用 Coordinator、`maxParallelWorkers` 与各角色的 model / effort 保持原值，单次参数（如 `--workers`、`--worker-model`）不会被保存。项目尚无 `team.json` 时，新文件以用户级的角色名单为起点，model / effort 映射不会被复制，仍从用户级继承。`steam team` 遵循同样规则，只改某个 Worker 设置不会重置继承来的名单。用户级默认值请使用 `steam team --global`。
+交互会话中的 `/coordinator <id|auto>` 与 `/workers <id,...|auto>` 会把修改写入项目的 `.steam/team.json`，下次启动自动恢复，无需再次设置。未知的 Agent ID 会被拒绝；写入失败时会提示错误，当前会话的团队保持不变。只写入被修改的字段：备用 Coordinator、`maxParallelWorkers`、`workerLimits` 与各角色的 model / effort 保持原值，单次参数（如 `--workers`、`--worker-model`）不会被保存。项目尚无 `team.json` 时，新文件以用户级的角色名单与并发设置（含 `workerLimits`）为起点，model / effort 映射不会被复制，仍从用户级继承。`steam team` 遵循同样规则，只改某个 Worker 设置不会重置继承来的名单。用户级默认值请使用 `steam team --global`。
 
 ### 按角色配置模型与推理强度（Model / Effort）
 

@@ -21,8 +21,11 @@ import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
 import io.speedle.steam.util.JsonExtractor;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
@@ -39,6 +42,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
@@ -192,8 +196,17 @@ public final class OrchestratorEngine {
             boolean merged,
             int reviewRounds,
             List<String> failoverTrail,
-            String summary
-    ) {}
+            String summary,
+            boolean preserveWorktree
+    ) {
+        public TaskExecutionRecord(
+                String taskId, String title, String authorAgentId, String reviewerAgentId,
+                boolean approved, boolean merged, int reviewRounds, List<String> failoverTrail, String summary
+        ) {
+            this(taskId, title, authorAgentId, reviewerAgentId,
+                    approved, merged, reviewRounds, failoverTrail, summary, false);
+        }
+    }
 
     public record RunOutcome(
             String mode,
@@ -289,8 +302,12 @@ public final class OrchestratorEngine {
                 : Optional.empty();
         String runId = UUID.randomUUID().toString().substring(0, 8);
 
-        List<TaskExecutionRecord> records = executeDagWaves(
-                taskPlan.tasks(), gitOpt.orElse(null), runId, opts, rules);
+        List<TaskExecutionRecord> records;
+        try {
+            records = executeDagWaves(taskPlan.tasks(), gitOpt.orElse(null), runId, opts, rules);
+        } finally {
+            deleteDirectoryQuietly(WorkerReport.reportPath(workspace, runId, "task").getParent());
+        }
         boolean allOk = records.stream().allMatch(r -> r.approved() && r.merged());
 
         StringBuilder summary = new StringBuilder();
@@ -734,6 +751,7 @@ public final class OrchestratorEngine {
             List<WaveItemOutcome> waveOutcomes = new ArrayList<>();
             // Registered as soon as the worktree exists so a sibling failure cannot leak it.
             List<WorktreeManager.WorktreeHandle> createdHandles = Collections.synchronizedList(new ArrayList<>());
+            Set<WorktreeManager.WorktreeHandle> preservedHandles = ConcurrentHashMap.newKeySet();
 
             try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<Callable<WaveItemOutcome>> callables = new ArrayList<>();
@@ -748,6 +766,9 @@ public final class OrchestratorEngine {
                         }
                         TaskExecutionRecord rec = executeSingleTaskWithReview(
                                 node, gitCtx, handle, assignedPrefer, opts, rules, runId);
+                        if (handle != null && rec.preserveWorktree()) {
+                            preservedHandles.add(handle);
+                        }
                         return new WaveItemOutcome(node, rec, handle);
                     });
                 }
@@ -757,7 +778,9 @@ public final class OrchestratorEngine {
             } catch (Exception e) {
                 if (gitCtx != null) {
                     for (WorktreeManager.WorktreeHandle handle : createdHandles) {
-                        worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, true);
+                        if (!preservedHandles.contains(handle)) {
+                            worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, true);
+                        }
                     }
                 }
                 throw new IllegalStateException("并发波次执行异常: " + e.getMessage(), e);
@@ -786,12 +809,14 @@ public final class OrchestratorEngine {
                     } else {
                         keepBranch = true;
                     }
-                    worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, !keepBranch);
+                    if (!rec.preserveWorktree()) {
+                        worktreeManager.cleanupWorktree(gitCtx.repoRoot(), handle, !keepBranch);
+                    }
                 }
 
                 TaskExecutionRecord finalized = new TaskExecutionRecord(
                         rec.taskId(), rec.title(), rec.authorAgentId(), rec.reviewerAgentId(),
-                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary
+                        rec.approved(), merged, rec.reviewRounds(), rec.failoverTrail(), summary, rec.preserveWorktree()
                 );
                 allRecords.add(finalized);
                 if (finalized.approved() && finalized.merged()) {
@@ -1023,7 +1048,8 @@ public final class OrchestratorEngine {
 
             String feedbackSignature = String.join("\n", reviewFeedback);
             StuckLoopDetector.Action stuckAction = stuck.evaluate(feedbackSignature);
-            if (stuckAction == StuckLoopDetector.Action.ESCALATE) {
+            if (stuckAction == StuckLoopDetector.Action.ESCALATE
+                    || (stuckAction == StuckLoopDetector.Action.OFFER_GUIDANCE && protocolGuidanceUsed)) {
                 return haltPreserved(
                         node, lastAuthor, lastReviewer, reviewRoundsUsed, combinedTrail,
                         "Stuck review loop escalated after guidance: " + summarizeOutput(feedbackSignature, "same issues"));
@@ -1174,7 +1200,7 @@ public final class OrchestratorEngine {
         String message = reason + " — 未批准、未合入，分支/worktree 已保留供人工检查";
         ui.warn("escalate", "任务 [" + node.id() + "] " + message);
         return new TaskExecutionRecord(
-                node.id(), node.title(), author, reviewer, false, false, round, trail, message);
+                node.id(), node.title(), author, reviewer, false, false, round, trail, message, true);
     }
 
     private static boolean isInfrastructureFailure(FailureKind kind) {
@@ -1189,19 +1215,20 @@ public final class OrchestratorEngine {
                 || kind == FailureKind.UNAVAILABLE;
     }
 
-    /** Ensures the main-workspace report parent exists and removes any stale report from a prior round. */
+    /** Ensures main-workspace reports stay outside Git and removes any stale report at this path. */
     private static void prepareReportFile(Path path) {
-        if (path == null) {
-            return;
-        }
         try {
-            Path parent = path.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
+            Path runDir = path.getParent();
+            Path runsDir = Files.createDirectories(runDir.getParent());
+            try {
+                Files.writeString(runsDir.resolve(".gitignore"), "*\n", StandardOpenOption.CREATE_NEW);
+            } catch (FileAlreadyExistsException ignored) {
+                // Preserve any existing ignore rules.
             }
+            Files.createDirectories(runDir);
             Files.deleteIfExists(path);
         } catch (IOException ignored) {
-            // best-effort stale report cleanup
+            // Best effort; the worker can report via stdout if it cannot write a report file.
         }
     }
 
@@ -1216,7 +1243,7 @@ public final class OrchestratorEngine {
         return sb.toString();
     }
 
-    private static void deleteScratchQuietly(Path dir) {
+    private static void deleteDirectoryQuietly(Path dir) {
         if (dir == null || !Files.isDirectory(dir)) {
             return;
         }
@@ -1225,11 +1252,11 @@ public final class OrchestratorEngine {
                 try {
                     Files.deleteIfExists(p);
                 } catch (IOException ignored) {
-                    // best-effort temp cleanup
+                    // Best-effort directory cleanup.
                 }
             });
-        } catch (IOException ignored) {
-            // best-effort temp cleanup
+        } catch (IOException | UncheckedIOException ignored) {
+            // Best-effort directory cleanup.
         }
     }
 
@@ -1339,7 +1366,7 @@ public final class OrchestratorEngine {
             }
             return null;
         } finally {
-            deleteScratchQuietly(scratch);
+            deleteDirectoryQuietly(scratch);
         }
     }
 

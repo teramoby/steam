@@ -85,6 +85,52 @@ class WorkerReportTest {
     }
 
     @Test
+    void oversizedReportTrustsLastNonBlankStatusHeader() throws Exception {
+        Path report = tempDir.resolve("large.last.md");
+        Files.writeString(report, "build output\n".repeat(6_000) + "BLOCKED: need schema\n \n");
+
+        WorkerReport parsed = WorkerReport.parse(report, "READY: ignore stdout\n", 0);
+        assertThat(parsed.status()).isEqualTo(WorkerReport.Status.BLOCKED);
+        assertThat(parsed.headline()).isEqualTo("need schema");
+        assertThat(parsed.explicitHeader()).isTrue();
+        assertThat(parsed.body().length()).isLessThan(WorkerReport.MAX_REPORT_BYTES + 64);
+    }
+
+    @Test
+    void oversizedReportWithoutExplicitEdgeHeaderFailsClosed() throws Exception {
+        Path report = tempDir.resolve("large.last.md");
+        Files.writeString(report, "build output\n".repeat(3_000) + "READY: interior log line\n"
+                + "build output\n".repeat(3_000));
+
+        WorkerReport parsed = WorkerReport.parse(report, "READY: ignore stdout\n", 0);
+        assertThat(parsed.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(parsed.headline()).contains("exceeded 64 KiB", "no explicit status header");
+        assertThat(parsed.explicitHeader()).isFalse();
+    }
+
+    @Test
+    void oversizedReportStillPrefersFirstStatusHeader() throws Exception {
+        Path report = tempDir.resolve("large.last.md");
+        Files.writeString(report, "\nQUESTION: which schema?\n" + "x".repeat(70_000) + "\nREADY: done\n");
+
+        WorkerReport parsed = WorkerReport.parse(report, "", 0);
+        assertThat(parsed.status()).isEqualTo(WorkerReport.Status.QUESTION);
+        assertThat(parsed.headline()).isEqualTo("which schema?");
+    }
+
+    @Test
+    void oversizedReportDoesNotTrustStatusLikeSuffixOfCutLine() throws Exception {
+        Path report = tempDir.resolve("large.last.md");
+        // The retained tail starts at READY, but there is no line break before it.
+        Files.writeString(report, "x".repeat(70_000)
+                + "READY:" + " ".repeat(WorkerReport.MAX_REPORT_BYTES / 2 - 3));
+
+        WorkerReport parsed = WorkerReport.parse(report, "", 0);
+        assertThat(parsed.status()).isEqualTo(WorkerReport.Status.FAILED);
+        assertThat(parsed.explicitHeader()).isFalse();
+    }
+
+    @Test
     void missingOrEmptyReportFileFallsBackToStdout() throws Exception {
         Path missing = tempDir.resolve("missing.last.md");
         WorkerReport fromMissing = WorkerReport.parse(missing, "READY: from stdout\n", 0);

@@ -25,6 +25,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class WorkerExitProtocolTest {
     private static final Set<PosixFilePermission> EXECUTABLE =
@@ -96,6 +98,7 @@ class WorkerExitProtocolTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%s\\n' 'partial draft' > x.txt
                   printf '%s\\n' 'QUESTION: still ambiguous about format'
                   exit 0
                 fi
@@ -110,7 +113,10 @@ class WorkerExitProtocolTest {
         assertThat(t1.merged()).isFalse();
         assertThat(t1.summary()).contains("QUESTION budget exhausted").contains("分支/worktree 已保留");
         assertThat(repo.resolve("x.txt")).doesNotExist();
-        assertThat(git(repo, "branch", "--list", "steam/*")).isNotBlank();
+        assertThat(t1.preserveWorktree()).isTrue();
+        Path worktree = preservedWorktree(repo);
+        assertThat(worktree.resolve("x.txt")).content(StandardCharsets.UTF_8).isEqualTo("partial draft\n");
+        assertThat(git(worktree, "status", "--porcelain")).contains("?? x.txt");
     }
 
     @Test
@@ -315,35 +321,42 @@ class WorkerExitProtocolTest {
         assertThat(git(repo, "branch", "--list", "steam/*")).isNotBlank();
     }
 
-    @Test
-    void stuckReviewLoopHaltsBeforeBurningAllRounds() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stuckReviewLoopsUseAtMostOneGuidedRetry(boolean changeFeedback) throws Exception {
         Path repo = tempDir.resolve("stuck-review-repo");
         Files.createDirectories(repo);
         initRepo(repo);
+        Path recoveryLog = tempDir.resolve("sr-recovery.log");
 
         String script = """
                 #!/bin/sh
                 prompt=$(/bin/cat)
-                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
-                  printf '%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write mod","description":"Create mod.txt","acceptance":"mod.txt exists","dependsOn":[],"targetFiles":["mod.txt"],"preferredSpecialty":"modules"}]}'
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%%s\\n' '{"mode":"EXECUTE","summary":"one task","directResponse":null,"tasks":[{"id":"t1","title":"Write mod","description":"Create mod.txt","acceptance":"mod.txt exists","dependsOn":[],"targetFiles":["mod.txt"],"preferredSpecialty":"modules"}]}'
                   exit 0
                 fi
-                if printf '%s' "$prompt" | /usr/bin/grep -q "READ-ONLY recovery"; then
-                  printf '%s\\n' 'Address the null check carefully.'
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "READ-ONLY recovery"; then
+                  printf '%%s\\n' 'guided' >> "%s"
+                  printf '%%s\\n' 'Address the null check carefully.'
                   exit 0
                 fi
-                if printf '%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
-                  printf '%s\\n' '{"decision":"REVISE","summary":"Missing null check","issues":["Add null check"]}'
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "code reviewer"; then
+                  if [ "%s" = true ] && [ "$(/usr/bin/wc -l < mod.txt)" -ge 3 ]; then
+                    printf '%%s\\n' '{"decision":"REVISE","summary":"Missing bounds check","issues":["Add bounds check"]}'
+                  else
+                    printf '%%s\\n' '{"decision":"REVISE","summary":"Missing null check","issues":["Add null check"]}'
+                  fi
                   exit 0
                 fi
-                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
-                  printf '%s\\n' 'mod' > mod.txt
-                  printf '%s\\n' 'READY: attempted fix'
+                if printf '%%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '%%s\\n' 'mod' >> mod.txt
+                  printf '%%s\\n' 'READY: attempted fix'
                   exit 0
                 fi
-                printf '%s\\n' 'ok'
+                printf '%%s\\n' 'ok'
                 exit 0
-                """;
+                """.formatted(recoveryLog, changeFeedback);
 
         OrchestratorEngine engine = engine(repo, tempDir.resolve("sr-cd.json"),
                 agent("alpha", "vendor-a", writeExecutable(tempDir.resolve("sr-alpha"), script), strengths()),
@@ -356,9 +369,11 @@ class WorkerExitProtocolTest {
         assertThat(outcome.allSucceeded()).isFalse();
         assertThat(t1.approved()).isFalse();
         assertThat(t1.merged()).isFalse();
-        assertThat(t1.reviewRounds()).isLessThan(8);
+        assertThat(t1.reviewRounds()).isEqualTo(changeFeedback ? 4 : 3);
         assertThat(t1.summary()).containsIgnoringCase("stuck").contains("已保留");
-        assertThat(git(repo, "branch", "--list", "steam/*")).isNotBlank();
+        assertThat(recoveryLog).content(StandardCharsets.UTF_8).isEqualTo("guided\n");
+        assertThat(t1.preserveWorktree()).isTrue();
+        assertThat(preservedWorktree(repo).resolve("mod.txt")).exists();
     }
 
     @Test
@@ -491,7 +506,7 @@ class WorkerExitProtocolTest {
     }
 
     @Test
-    void readyReportOnlyOnMainWorkspaceTakesNoChangePath() throws Exception {
+    void readyReportTakesNoChangePathAndRunDirectoryIsCleanedUp() throws Exception {
         Path repo = tempDir.resolve("report-only-repo");
         Files.createDirectories(repo);
         initRepo(repo);
@@ -520,7 +535,12 @@ class WorkerExitProtocolTest {
         assertThat(t1.merged()).isTrue();
         assertThat(t1.summary()).containsAnyOf("nothing to change", "无需额外文件变更");
         assertThat(git(repo, "log", "--format=%s")).doesNotContain("t1");
-        // Report may exist under main workspace state dir, never as a committed path
+        Path runsDir = repo.resolve(".steam/runs");
+        assertThat(runsDir.resolve(".gitignore")).content(StandardCharsets.UTF_8).isEqualTo("*\n");
+        try (var entries = Files.list(runsDir)) {
+            assertThat(entries.toList()).containsExactly(runsDir.resolve(".gitignore"));
+        }
+        assertThat(git(repo, "status", "--porcelain")).isBlank();
         assertThat(git(repo, "log", "--all", "--name-only", "--pretty=format:"))
                 .doesNotContain(".last.md");
     }
@@ -828,6 +848,19 @@ class WorkerExitProtocolTest {
         Files.writeString(repo.resolve("README.md"), "init\n");
         git(repo, "add", "README.md");
         git(repo, "commit", "-m", "init");
+    }
+
+    private static Path preservedWorktree(Path repo) throws Exception {
+        String branch = git(repo, "branch", "--list", "--format=%(refname)", "steam/*").trim();
+        assertThat(branch).startsWith("refs/heads/steam/");
+        for (String entry : git(repo, "worktree", "list", "--porcelain").split("\n\n")) {
+            if (entry.lines().anyMatch(("branch " + branch)::equals)) {
+                Path worktree = Path.of(entry.lines().findFirst().orElseThrow().substring("worktree ".length()));
+                assertThat(worktree).isDirectory();
+                return worktree;
+            }
+        }
+        throw new AssertionError("No worktree registered for " + branch);
     }
 
     private static Path writeExecutable(Path path, String script) throws Exception {

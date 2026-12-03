@@ -2,7 +2,8 @@ package io.speedle.steam.model;
 
 import io.speedle.steam.agent.TerminalText;
 import java.io.IOException;
-import java.io.InputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,6 +48,7 @@ public record WorkerReport(
             "^STEAM_STATUS\\s*:\\s*(READY|QUESTION|BLOCKED|FAILED)\\s*:\\s*(.*)$",
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
+    private static final Pattern LINE_BREAK = Pattern.compile("\\R");
 
     public WorkerReport {
         status = status == null ? Status.FAILED : status;
@@ -78,10 +80,8 @@ public record WorkerReport(
      * Missing or unreadable files never throw.
      */
     public static WorkerReport parse(Path reportFile, String stdout, int exitCode) {
-        String fileText = readBounded(reportFile);
-        if (fileText != null && !fileText.isBlank()) {
-            return parseReportFile(fileText, exitCode);
-        }
+        WorkerReport fromFile = readReportFile(reportFile, exitCode);
+        if (fromFile != null) return fromFile;
         return parseStdoutFallback(stdout == null ? "" : stdout, exitCode);
     }
 
@@ -164,16 +164,36 @@ public record WorkerReport(
                 .resolve(name + ".last.md");
     }
 
-    private static String readBounded(Path reportFile) {
+    private static WorkerReport readReportFile(Path reportFile, int exitCode) {
         if (reportFile == null || !Files.isRegularFile(reportFile)) {
             return null;
         }
-        try (InputStream in = Files.newInputStream(reportFile)) {
-            byte[] buf = in.readNBytes(MAX_REPORT_BYTES);
-            if (buf.length == 0) {
-                return "";
+        try (SeekableByteChannel channel = Files.newByteChannel(reportFile)) {
+            var in = Channels.newInputStream(channel);
+            long size = channel.size();
+            if (size <= MAX_REPORT_BYTES) {
+                String text = new String(in.readNBytes(MAX_REPORT_BYTES), StandardCharsets.UTF_8);
+                return text.isBlank() ? null : parseReportFile(text, exitCode);
             }
-            return new String(buf, StandardCharsets.UTF_8);
+            int half = MAX_REPORT_BYTES / 2;
+            // Include up to three bytes of lookbehind at the tail cut (enough for a UTF-8 line break).
+            String head = new String(in.readNBytes(half - 3), StandardCharsets.UTF_8);
+            channel.position(size - half - 3);
+            String tail = new String(in.readNBytes(half + 3), StandardCharsets.UTF_8);
+            String body = (head + "\n...[report truncated]\n" + tail).trim();
+            StatusLine header = parseStatusLine(firstNonBlankLine(head));
+            if (header == null) {
+                // Do not mistake the suffix of a line cut in the middle for a status header.
+                Matcher firstBreak = LINE_BREAK.matcher(tail);
+                if (firstBreak.find()) {
+                    header = parseStatusLine(lastNonBlankLine(tail.substring(firstBreak.end())));
+                }
+            }
+            if (header == null) {
+                return new WorkerReport(Status.FAILED,
+                        "Report file exceeded 64 KiB with no explicit status header", body, false);
+            }
+            return parseWith(body, exitCode, header);
         } catch (IOException ignored) {
             return null;
         }

@@ -327,11 +327,13 @@ public final class WorktreeManager {
         }
         int untrackedBudget = Math.min(Math.max(0, maxChars) / 2, MAX_UNTRACKED_CONTEXT_CHARS);
         String untracked = untrackedContext(worktree, untrackedBudget);
-        CmdOut stat = runGit(worktree, List.of("diff", "--stat", baseSha));
-        CmdOut patch = runGit(worktree, List.of("diff", baseSha));
-        String tracked = (stat.stdout.trim() + "\n\n" + patch.stdout.trim()).trim();
         int reserve = untracked.isEmpty() ? 0 : untracked.length() + 2;
         int diffBudget = Math.max(0, maxChars - reserve);
+        // A UTF-8 prefix this large is enough to enforce the character budget after decoding.
+        int byteBudget = (int) Math.min(Integer.MAX_VALUE, 3L * diffBudget + 1);
+        CmdOut stat = runGitBounded(worktree, List.of("diff", "--stat", baseSha), byteBudget);
+        CmdOut patch = runGitBounded(worktree, List.of("diff", baseSha), byteBudget);
+        String tracked = (stat.stdout.trim() + "\n\n" + patch.stdout.trim()).trim();
         if (tracked.length() > diffBudget) {
             tracked = truncateWithNotice(tracked, diffBudget, "...[diff truncated]");
         }

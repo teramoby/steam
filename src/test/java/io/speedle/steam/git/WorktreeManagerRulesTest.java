@@ -176,6 +176,20 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void diffWorkingTreeAgainstBaseTruncatesLargeTrackedPatch() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-large-diff"));
+        initRepo(repo);
+        WorktreeManager mgr = new WorktreeManager();
+        WorktreeManager.GitContext ctx = mgr.detectContext(repo).orElseThrow();
+        Files.writeString(repo.resolve("README.md"), "new content\n".repeat(100_000));
+        Files.writeString(repo.resolve("worker-notes.txt"), "still visible\n");
+
+        String diff = mgr.diffWorkingTreeAgainstBase(repo, ctx.headSha(), 1_000);
+        assertThat(diff.length()).isLessThanOrEqualTo(1_000);
+        assertThat(diff).contains("diff --git a/README.md", "...[diff truncated]", "still visible");
+    }
+
+    @Test
     void commitPendingWorksOnFreshWorktreeWithoutSteamRunState() throws Exception {
         Path repo = tempDir.resolve("repo-fresh-worktree");
         Files.createDirectories(repo);

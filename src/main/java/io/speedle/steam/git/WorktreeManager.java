@@ -77,6 +77,145 @@ public final class WorktreeManager {
         return out.exitCode == 0 ? out.stdout.trim() : "";
     }
 
+    public Optional<String> localBranchHead(Path repo, String branch) {
+        String ref = "refs/heads/" + branch;
+        if (branch == null || runGit(repo, List.of("check-ref-format", ref)).exitCode != 0) {
+            return Optional.empty();
+        }
+        CmdOut out = runGit(repo, List.of("show-ref", "--verify", "--hash", ref));
+        return out.exitCode == 0 ? Optional.of(out.stdout.trim()) : Optional.empty();
+    }
+
+    /** Patch ID of the effective diff, or null for an empty diff. Both processes must succeed. */
+    public String patchIdAgainstBase(Path repo, String baseRef, String headRef)
+            throws IOException, InterruptedException {
+        String base = commitSha(repo, baseRef);
+        String head = commitSha(repo, headRef);
+        CmdOut fork = runGit(repo, List.of("merge-base", base, head));
+        if (fork.exitCode != 0) {
+            throw new IOException("Cannot find merge base: " + fork.stderr.trim());
+        }
+        ProcessBuilder diff = gitBuilder(repo, List.of("diff", "--no-ext-diff", "--no-textconv",
+                "--no-color", "--no-renames", "--binary", "--full-index", "--patch",
+                "--src-prefix=a/", "--dst-prefix=b/", fork.stdout.trim(), head, "--"));
+        ProcessBuilder patchId = gitBuilder(repo, List.of("patch-id", "--stable"));
+        // Do not feed diagnostics into patch-id, or pipe through a shell.
+        diff.redirectError(ProcessBuilder.Redirect.DISCARD);
+        patchId.redirectError(ProcessBuilder.Redirect.DISCARD);
+        List<Process> pipeline = ProcessBuilder.startPipeline(List.of(diff, patchId));
+        try {
+            pipeline.getFirst().getOutputStream().close();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            for (Process process : pipeline) {
+                if (!process.waitFor(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                    throw new IOException("git patch-id pipeline timed out");
+                }
+                if (process.exitValue() != 0) {
+                    throw new IOException("git patch-id pipeline failed (exit " + process.exitValue() + ")");
+                }
+            }
+            // A single diff produces at most one patch-id line.
+            String output = readFully(pipeline.getLast().getInputStream()).trim();
+            if (output.isEmpty()) return null;
+            if (!output.matches("[0-9a-f]+ [0-9a-f]+")) {
+                throw new IOException("Unexpected git patch-id output");
+            }
+            return output.substring(0, output.indexOf(' '));
+        } finally {
+            pipeline.forEach(p -> {
+                if (p.isAlive()) p.destroyForcibly();
+            });
+        }
+    }
+
+    private static String commitSha(Path repo, String ref) throws IOException {
+        CmdOut out = runGit(repo, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{commit}"));
+        if (out.exitCode != 0) {
+            throw new IOException("Cannot resolve commit: " + ref);
+        }
+        return out.stdout.trim();
+    }
+
+    public boolean isAncestor(Path repo, String ancestorSha, String headSha) throws IOException {
+        CmdOut out = runGit(repo, List.of("merge-base", "--is-ancestor",
+                commitSha(repo, ancestorSha), commitSha(repo, headSha)));
+        if (out.exitCode > 1) throw new IOException("git merge-base failed: " + out.stderr.trim());
+        return out.exitCode == 0;
+    }
+
+    public MergeResult mergeBaseIntoWorktree(Path worktree, String baseSha) throws IOException {
+        synchronized (gitMutationLock) {
+            CmdOut merge = runGit(worktree, List.of(
+                    "-c", "user.name=steam", "-c", "user.email=steam@localhost", "-c", "rerere.enabled=false",
+                    "merge", "--ff", "--no-edit", "--no-gpg-sign", commitSha(worktree, baseSha)));
+            if (merge.exitCode == 0) return new MergeResult(true, "refreshed");
+            CmdOut conflicts = runGit(worktree, List.of("diff", "--name-only", "--diff-filter=U"));
+            if (conflicts.exitCode == 0 && !conflicts.stdout.isBlank()) {
+                CmdOut abort = runGit(worktree, List.of("merge", "--abort"));
+                if (abort.exitCode != 0) throw new IOException("Cannot abort queue refresh: " + abort.stderr.trim());
+                return new MergeResult(false, "Refresh conflict: " + conflicts.stdout.trim());
+            }
+            throw new IOException("Cannot refresh queue head: " + (merge.stdout + merge.stderr).trim());
+        }
+    }
+
+    /**
+     * Integrates the exact checked commit. Refresh makes this a fast-forward; if the base moves,
+     * do not create an unchecked merge commit. Only touch a checked-out base at integration.
+     */
+    public MergeResult integrateQueueHead(Path repo, String branch, String reviewedSha, String baseBranch,
+                                         String baseSha, WorktreeHandle verified, String verifiedSha)
+            throws IOException {
+        synchronized (gitMutationLock) {
+            String baseRef = "refs/heads/" + baseBranch;
+            CmdOut worktrees = runGit(repo, List.of("worktree", "list", "--porcelain", "-z"));
+            if (worktrees.exitCode != 0) throw new IOException("Cannot list worktrees: " + worktrees.stderr.trim());
+            Path baseWorktree = null;
+            Path current = null;
+            for (String field : worktrees.stdout.split("\0")) {
+                if (field.startsWith("worktree ")) current = Path.of(field.substring(9));
+                if (field.equals("branch " + baseRef)) {
+                    if (baseWorktree != null) throw new IOException("Base is checked out in multiple worktrees");
+                    baseWorktree = current;
+                }
+            }
+            if (!verifiedSha.equals(currentHeadSha(verified.worktreePath()))
+                    || !verifiedSha.equals(localBranchHead(repo, verified.branchName()).orElse(null))
+                    || !isAncestor(repo, baseSha, verifiedSha)) {
+                return new MergeResult(false, "Verified worktree head moved or no longer contains the checked base");
+            }
+            if (!reviewedSha.equals(localBranchHead(repo, branch).orElse(null))) {
+                return new MergeResult(false, "head moved since review");
+            }
+            if (!baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                return new MergeResult(false, "base moved during verification; release to retry");
+            }
+            CmdOut merge;
+            if (baseWorktree == null) {
+                merge = runGit(repo, List.of("update-ref", "-m", "steam queue: " + branch,
+                        baseRef, verifiedSha, baseSha));
+            } else {
+                CmdOut target = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
+                if (target.exitCode != 0 || !baseRef.equals(target.stdout.trim())
+                        || !baseSha.equals(currentHeadSha(baseWorktree))) {
+                    return new MergeResult(false, "Base checkout changed during verification");
+                }
+                if (!isTrackedTreeClean(baseWorktree)) {
+                    return new MergeResult(false, "Base worktree has uncommitted tracked changes");
+                }
+                merge = runGit(baseWorktree, List.of("merge", "--ff-only", "--no-overwrite-ignore", verifiedSha));
+            }
+            return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
+                    : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
+        }
+    }
+
+    public boolean isTrackedTreeClean(Path worktree) throws IOException {
+        CmdOut status = runGit(worktree, List.of("status", "--porcelain", "--untracked-files=no"));
+        if (status.exitCode != 0) throw new IOException("git status failed: " + status.stderr.trim());
+        return status.stdout.isBlank();
+    }
+
     public WorktreeHandle createWorktree(GitContext ctx, String runId, String taskId, String baseSha) throws IOException {
         synchronized (gitMutationLock) {
             String safeTask = sanitizeRefSegment(taskId);
@@ -319,20 +458,22 @@ public final class WorktreeManager {
         return runGitBounded(cwd, args, Integer.MAX_VALUE);
     }
 
-    private static CmdOut runGitBounded(Path cwd, List<String> args, int maxStdoutBytes) {
+    private static ProcessBuilder gitBuilder(Path cwd, List<String> args) {
         List<String> cmd = new ArrayList<>();
         cmd.add("git");
         cmd.addAll(args);
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        if (cwd != null) pb.directory(cwd.toFile());
+        ChildEnvironment.scrub(pb);
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        return pb;
+    }
+
+    private static CmdOut runGitBounded(Path cwd, List<String> args, int maxStdoutBytes) {
         Process p = null;
         ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
         try {
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            if (cwd != null) {
-                pb.directory(cwd.toFile());
-            }
-            ChildEnvironment.scrub(pb);
-            pb.environment().put("GIT_TERMINAL_PROMPT", "0");
-            p = pb.start();
+            p = gitBuilder(cwd, args).start();
             p.getOutputStream().close();
             Process proc = p;
             int limit = Math.max(0, maxStdoutBytes);
@@ -353,6 +494,7 @@ public final class WorktreeManager {
             if (p != null && p.isAlive()) {
                 p.destroyForcibly();
             }
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             return new CmdOut(127, "", e.getMessage() == null ? "git error" : e.getMessage());
         } finally {
             io.shutdownNow();

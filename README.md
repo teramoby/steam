@@ -234,6 +234,12 @@ source <(steam completion)
 
 未登录的 Cursor CLI（`Error: Authentication required. Please run 'cursor agent login' first.`）会记为 `AUTH_REQUIRED` 并自动换下一个健康 CLI，而不是把整次任务打失败。
 
+## 串行合并队列
+
+审查本地分支后，在集成工作区运行 `steam queue add <branch> [--base main] [--priority] [--summary "..."]`。用 `steam queue list [--json]` 查看队列，并通过 `steam queue` 的 `hold <id> [--reason "..."]`、`release <id>`、`priority <id> [--clear]` 和 `remove <id>` 管理条目。优先条目先处理；挂起条目保留原位置，不阻塞后续条目。
+
+`steam queue run [--all] [--json]` 逐项验证，通过后快进本地目标分支。刷新和检查在临时工作区内进行，不改源分支；若分支头变动、刷新冲突、补丁变化或检查失败，条目会挂起。分支变更后请重新审查，再移除旧条目并重新入队。可选的 `.steam/checks.json` 使用参数数组，例如 `{"checks":[["mvn","-B","test"]]}`。每条检查最多运行 10 分钟；检查会执行本地项目代码，临时工作区并非沙箱，请在可信的工作区运行。
+
 ## 自定义 CLI
 
 可在 `~/.config/steam/agents.json` 注册本地 CLI，或覆盖内置参数；项目 `.steam/agents.json` 只能为已有 Agent 追加禁用规则，未知 id 会被跳过并给出警告。内置 id 仍是 `cursor`，实际可执行文件是 `cursor-agent`。别名 `cursor-cli` 与 `cursor-agent` 都会解析为 `cursor`。

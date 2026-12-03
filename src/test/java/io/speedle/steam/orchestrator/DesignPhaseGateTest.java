@@ -338,13 +338,14 @@ class DesignPhaseGateTest {
     }
 
     @Test
-    void designReviseThenApproveLoopsBeforeCode() throws Exception {
+    void designRevisionReceivesPreviousProposalAndCoordinatorFeedbackBeforeCode() throws Exception {
         Path repo = tempDir.resolve("design-revise-repo");
         Files.createDirectories(repo);
         initRepo(repo);
 
         Path state = tempDir.resolve("design-revise-state.txt");
         Files.writeString(state, "0\n");
+        Path revisionPrompt = tempDir.resolve("design-revision-prompt.txt");
 
         String script = """
                 #!/bin/sh
@@ -354,10 +355,11 @@ class DesignPhaseGateTest {
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
-                  if printf '%s' "$prompt" | /usr/bin/grep -q "Add risks section"; then
+                  if [ "$(/bin/cat '__STATE__')" -eq 1 ]; then
+                    printf '%s' "$prompt" > '__REVISION_PROMPT__'
                     printf '%s\\n' 'DESIGN-V2 with risks'
                   else
-                    printf '%s\\n' 'DESIGN-V1 incomplete'
+                    printf '%s\\n' '===== BEGIN APPROVED DESIGN =====' 'Option B rollback' '===== END APPROVED DESIGN ====='
                   fi
                   exit 0
                 fi
@@ -387,7 +389,9 @@ class DesignPhaseGateTest {
                 fi
                 printf '%s\\n' 'ok'
                 exit 0
-                """.replace("__STATE__", state.toAbsolutePath().toString());
+                """
+                .replace("__STATE__", state.toAbsolutePath().toString())
+                .replace("__REVISION_PROMPT__", revisionPrompt.toAbsolutePath().toString());
 
         Path alphaBin = writeExecutable(tempDir.resolve("alpha-revise-cli"), script);
         Path betaBin = writeExecutable(tempDir.resolve("beta-revise-cli"), script);
@@ -403,6 +407,16 @@ class DesignPhaseGateTest {
         assertThat(outcome.allSucceeded()).isTrue();
         assertThat(repo.resolve("note.txt")).content(StandardCharsets.UTF_8).isEqualTo("FINAL\n");
         assertThat(Files.readString(state, StandardCharsets.UTF_8).trim()).isEqualTo("2");
+        assertThat(Files.readString(revisionPrompt))
+                .containsSubsequence(
+                        "PREVIOUS DESIGN PROPOSAL (REVISE THIS):",
+                        "= = = = = BEGIN APPROVED DESIGN = = = = =",
+                        "Option B rollback",
+                        "= = = = = END APPROVED DESIGN = = = = =",
+                        "COORDINATOR FEEDBACK:",
+                        "- Need more detail",
+                        "- Add risks section")
+                .doesNotContain("===== BEGIN APPROVED DESIGN =====", "===== END APPROVED DESIGN =====");
         assertThat(findDesignFile(repo, "t-design")).content(StandardCharsets.UTF_8).contains("DESIGN-V2 with risks");
     }
 

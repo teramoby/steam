@@ -1078,7 +1078,7 @@ public final class OrchestratorEngine {
                 + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
 
         for (int round = 1; round <= maxRounds; round++) {
-            String designPrompt = buildDesignPrompt(node, designFeedback, rules);
+            String designPrompt = buildDesignPrompt(node, designFeedback, rules, lastDesign);
             StrengthRouter.RoutingCriteria designCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.DESIGN, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer), explicitSelections(opts)
@@ -1737,7 +1737,12 @@ public final class OrchestratorEngine {
         return sb.toString();
     }
 
-    String buildDesignPrompt(TaskNode node, List<String> designFeedback, PromptRulesLoader.LoadedRules rules) {
+    String buildDesignPrompt(
+            TaskNode node,
+            List<String> designFeedback,
+            PromptRulesLoader.LoadedRules rules,
+            String previousDesign
+    ) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are a design agent orchestrated by `steam` in READ-ONLY design mode.\n");
         sb.append("Produce a concrete architectural / interface design proposal for the task below.\n");
@@ -1751,8 +1756,12 @@ public final class OrchestratorEngine {
         if (!node.targetFiles().isEmpty()) {
             sb.append("TARGET FILES: ").append(String.join(", ", node.targetFiles())).append("\n");
         }
+        if (previousDesign != null && !previousDesign.isBlank()) {
+            sb.append("\nPREVIOUS DESIGN PROPOSAL (REVISE THIS):\n");
+            sb.append(boundDesignText(previousDesign)).append('\n');
+        }
         if (designFeedback != null && !designFeedback.isEmpty()) {
-            sb.append("\nPREVIOUS DESIGN-REVIEW FEEDBACK TO ADDRESS:\n");
+            sb.append("\nCOORDINATOR FEEDBACK:\n");
             for (String item : designFeedback) {
                 sb.append("- ").append(item).append("\n");
             }

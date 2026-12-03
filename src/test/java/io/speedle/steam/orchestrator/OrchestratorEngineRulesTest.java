@@ -154,6 +154,19 @@ class OrchestratorEngineRulesTest {
     }
 
     @Test
+    void reviewCurrentChangesReportsInvalidBaseAsFailure() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo"));
+        initRepo(repo);
+        OrchestratorEngine engine = engine(repo, new PromptRulesLoader(tempDir.resolve("config")));
+
+        ReviewVerdict verdict = engine.reviewCurrentChanges("nonexistent-ref-typo", options());
+
+        assertThat(verdict.decision()).isEqualTo(ReviewVerdict.Decision.REVISE);
+        assertThat(verdict.summary()).contains("Failed to compute git diff", "nonexistent-ref-typo");
+        assertThat(engine.reviewCurrentChanges("HEAD", options()).isApproved()).isTrue();
+    }
+
+    @Test
     void reviewCurrentChangesIgnoresUntrustedDirtyProjectRules() throws Exception {
         Path repo = tempDir.resolve("repo");
         Files.createDirectories(repo);

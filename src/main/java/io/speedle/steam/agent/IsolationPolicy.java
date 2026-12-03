@@ -3,6 +3,7 @@ package io.speedle.steam.agent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.AgentSpec.EnvScrub;
+import io.speedle.steam.util.ChildEnvironment;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,6 +37,8 @@ public final class IsolationPolicy {
             "Read(~/.docker/**)", "Read(~/.kube/**)");
 
     private static final Set<String> NATIVE_EXECUTABLES = Set.of("claude", "agy", "gemini");
+    private static final List<String> PROVIDER_MODE_FLAGS = List.of(
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "GOOGLE_GENAI_USE_VERTEXAI");
 
     /**
      * Normalized key used to pick CLI-specific behaviour: the canonical id, or, for a custom profile
@@ -134,6 +137,41 @@ public final class IsolationPolicy {
             }
         }
         return pass;
+    }
+
+    /** Whether the profile's provider mode enables passthrough beyond the parent's mode. */
+    public static boolean broadensWorkerCredentials(AgentSpec spec, Map<String, String> parentEnv) {
+        Map<String, String> effectiveEnv = withProfileProviderMode(spec, parentEnv);
+        if (effectiveEnv == parentEnv) {
+            return false;
+        }
+        List<String> baseline = workerPassEnv(spec, parentEnv);
+        return workerPassEnv(spec, effectiveEnv).stream()
+                .anyMatch(rule -> baseline.stream().noneMatch(existing -> ChildEnvironment.matches(existing, rule)));
+    }
+
+    // Other profile variables are applied after scrubbing and cannot widen inherited credentials.
+    static Map<String, String> withProfileProviderMode(AgentSpec profile, Map<String, String> parentEnv) {
+        if (profile == null || profile.env().keySet().stream().noneMatch(IsolationPolicy::isProviderModeFlag)) {
+            return parentEnv;
+        }
+        Map<String, String> effectiveEnv = new LinkedHashMap<>();
+        for (String name : parentEnv.keySet()) {
+            if (isProviderModeFlag(name)) {
+                effectiveEnv.put(name, parentEnv.get(name));
+            }
+        }
+        profile.env().forEach((key, value) -> {
+            if (isProviderModeFlag(key)) {
+                effectiveEnv.keySet().removeIf(key::equalsIgnoreCase);
+                effectiveEnv.put(key, value);
+            }
+        });
+        return effectiveEnv;
+    }
+
+    private static boolean isProviderModeFlag(String name) {
+        return PROVIDER_MODE_FLAGS.stream().anyMatch(name::equalsIgnoreCase);
     }
 
     private static boolean truthy(Map<String, String> env, String name) {

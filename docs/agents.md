@@ -101,6 +101,8 @@ Two optional fields select the profile:
 
 Then `steam team --set-coordinator claude-a --set-backups claude-b` (or list both under `--set-workers`) rotates between the accounts. A profile whose executable is `claude`, `agy` or `gemini` keeps that CLI's native deny enforcement. `env` and `extraArgs` are ignored in `<repo>/.steam/agents.json`, and `steam agents` never prints their values.
 
+Repository `.steam/team.json` can select profiles that widen worker `AWS_*` or ADC passthrough beyond the parent environment only if the user-level `team.json` or an explicit CLI agent selection already authorizes them.
+
 ## Running a CLI
 
 `CliRunner` starts the process in the target directory, writes the prompt on a virtual thread, reads stdout and stderr on separate virtual threads so neither pipe can fill, strips ANSI escape codes and enforces the step timeout (`--timeout`, default 300 seconds). On timeout it terminates the process and its descendants.

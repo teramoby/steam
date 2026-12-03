@@ -312,6 +312,9 @@ public final class OrchestratorEngine {
         }
         Path repoRoot = gitOpt.get().repoRoot();
         WorktreeManager.WorkspaceDiff diffResult = worktreeManager.workspaceDiffWithSource(repoRoot, baseRef, 80_000);
+        if (diffResult.error() != null) {
+            return new ReviewVerdict(ReviewVerdict.Decision.REVISE, diffResult.error(), List.of(), "none", "workspace");
+        }
         if (diffResult.diff().isBlank()) {
             return new ReviewVerdict(ReviewVerdict.Decision.APPROVE, "当前工作区无待审查的差异变更。", List.of(), "none", "workspace");
         }

@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -38,7 +39,11 @@ public final class AgentRegistry {
     private final List<Path> searchDirs;
 
     public AgentRegistry(CooldownStore cooldownStore, Path workspaceDir) {
-        this(cooldownStore, loadMergedSpecs(workspaceDir), defaultSearchDirs());
+        this(cooldownStore, workspaceDir, TeamConfigStore.defaultConfigHome());
+    }
+
+    AgentRegistry(CooldownStore cooldownStore, Path workspaceDir, Path configHome) {
+        this(cooldownStore, loadMergedSpecs(workspaceDir, configHome), defaultSearchDirs());
     }
 
     public AgentRegistry(
@@ -58,11 +63,16 @@ public final class AgentRegistry {
         return List.copyOf(specsById.values());
     }
 
+    AgentRegistry excluding(Set<String> ids) {
+        return ids.isEmpty() ? this : new AgentRegistry(cooldownStore,
+                specsById.values().stream().filter(spec -> !ids.contains(spec.id())).toList(), searchDirs);
+    }
+
     public Optional<AgentSpec> findSpec(String idOrAlias) {
         if (idOrAlias == null || idOrAlias.isBlank()) {
             return Optional.empty();
         }
-        return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase())));
+        return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase(Locale.ROOT))));
     }
 
     private static String canonicalId(String normalized) {
@@ -233,16 +243,12 @@ public final class AgentRegistry {
         return List.copyOf(dirs);
     }
 
-    private static List<AgentSpec> loadMergedSpecs(Path workspaceDir) {
+    private static List<AgentSpec> loadMergedSpecs(Path workspaceDir, Path configHome) {
         Map<String, AgentSpec> merged = new LinkedHashMap<>();
         for (AgentSpec spec : BuiltInAgents.defaults()) {
             merged.put(spec.id(), spec);
         }
-        String xdg = System.getenv("XDG_CONFIG_HOME");
-        Path userCfg = (xdg != null && !xdg.isBlank()
-                ? Path.of(xdg)
-                : Path.of(System.getProperty("user.home"), ".config"))
-                .resolve("steam").resolve("agents.json");
+        Path userCfg = configHome.resolve("steam").resolve("agents.json");
         mergeFromFile(merged, userCfg, false);
         if (workspaceDir != null) {
             mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"), true);

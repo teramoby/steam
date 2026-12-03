@@ -45,7 +45,11 @@ public final class WorktreeManager {
 
     public record MergeResult(boolean merged, String message) {}
 
-    public record WorkspaceDiff(String diff, boolean reviewedHeadCommit) {}
+    public record WorkspaceDiff(String diff, boolean reviewedHeadCommit, String error) {
+        public WorkspaceDiff(String diff, boolean reviewedHeadCommit) {
+            this(diff, reviewedHeadCommit, null);
+        }
+    }
 
     public Optional<GitContext> detectContext(Path workspace) {
         if (workspace == null || !Files.isDirectory(workspace)) {
@@ -472,26 +476,37 @@ public final class WorktreeManager {
     }
 
     public String workspaceDiff(Path repoRoot, String baseRef, int maxChars) {
-        return workspaceDiffWithSource(repoRoot, baseRef, maxChars).diff();
+        WorkspaceDiff result = workspaceDiffWithSource(repoRoot, baseRef, maxChars);
+        if (result.error() != null) {
+            throw new IllegalStateException(result.error());
+        }
+        return result.diff();
     }
 
     public WorkspaceDiff workspaceDiffWithSource(Path repoRoot, String baseRef, int maxChars) {
-        CmdOut diff;
+        String base = baseRef == null || baseRef.isBlank() ? "HEAD" : baseRef.trim();
+        CmdOut diff = runGit(repoRoot, List.of("diff", "--end-of-options", base, "--"));
+        if (diff.exitCode != 0) {
+            return new WorkspaceDiff("", false, workspaceDiffError("compute git diff", diff));
+        }
         boolean reviewedHeadCommit = false;
-        if (baseRef != null && !baseRef.isBlank()) {
-            diff = runGit(repoRoot, List.of("diff", "--end-of-options", baseRef.trim(), "--"));
-        } else {
-            diff = runGit(repoRoot, List.of("diff", "HEAD"));
-            if (diff.stdout.isBlank()) {
-                diff = runGit(repoRoot, List.of("show", "--stat", "--patch", "-1", "HEAD"));
-                reviewedHeadCommit = true;
+        if ((baseRef == null || baseRef.isBlank()) && diff.stdout.isBlank()) {
+            diff = runGit(repoRoot, List.of("show", "--stat", "--patch", "-1", "HEAD"));
+            if (diff.exitCode != 0) {
+                return new WorkspaceDiff("", false, workspaceDiffError("read HEAD with git show", diff));
             }
+            reviewedHeadCommit = true;
         }
         String text = diff.stdout.trim();
         if (text.length() > maxChars) {
             text = text.substring(0, maxChars) + "\n...[diff truncated]";
         }
         return new WorkspaceDiff(text, reviewedHeadCommit);
+    }
+
+    private static String workspaceDiffError(String operation, CmdOut result) {
+        String detail = result.stderr.isBlank() ? "exit code " + result.exitCode : result.stderr.strip();
+        return "Failed to " + operation + ": " + detail;
     }
 
     /** Resolves the baseline of a review diff to a commit before reading its tree. */

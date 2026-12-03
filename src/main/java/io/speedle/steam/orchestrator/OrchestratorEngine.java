@@ -885,9 +885,9 @@ public final class OrchestratorEngine {
                         node, execDir, assignedPrefer, opts, rules, runId);
                 combinedTrail.addAll(designOutcome.trail());
                 if (designOutcome.skippedNoReviewer()) {
-                    // AUTO only: DESIGN failover picked an author whose only reviewer would be
+                    // AUTO round 1 only: DESIGN failover picked an author whose only reviewer would be
                     // itself (or every other reviewer is cooling down). Continue to CODE like
-                    // the pre-check skip instead of dead-ending; REQUIRE stays HALTED below.
+                    // the pre-check skip instead of dead-ending; REQUIRE and revised designs stay HALTED below.
                     designGateStatus = DesignGateStatus.SKIPPED_NO_REVIEWER;
                 } else if (!designOutcome.approved()) {
                     return new TaskExecutionRecord(
@@ -1110,21 +1110,22 @@ public final class OrchestratorEngine {
                         + e.getMessage());
             }
 
+            // AUTO may skip a missing independent reviewer only before any review happened. Once a
+            // reviewer has asked for revisions, the revised design must be independently re-reviewed;
+            // continuing to CODE would ship a design that was last judged REVISE.
+            boolean autoSkipAllowed = mode == DesignGateMode.AUTO && round == 1;
             Optional<StrengthRouter.RoutingCriteria> reviewCriteria =
                     findDesignReviewCriteria(hint, opts, lastAuthor, lastAuthorVendor);
             if (reviewCriteria.isEmpty()) {
                 // DESIGN failover may land on an author whose only remaining REVIEW candidate is
-                // itself. The pre-check cannot predict that, so AUTO skips the gate and continues
-                // to CODE; REQUIRE still fails closed without invoking a self-review.
+                // itself. The pre-check cannot predict that, so AUTO skips the gate in round 1 and
+                // continues to CODE; REQUIRE and revised AUTO designs fail closed without a self-review.
                 String message = "设计者 [" + (lastAuthor.isBlank() ? "unknown" : lastAuthor)
                         + "] 没有可用的独立设计审查者"
-                        + (mode == DesignGateMode.AUTO
-                                ? "，已跳过设计门控并继续 CODE"
-                                : "，--require-design 要求独立审查，未进入编码"
-                                        + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）");
+                        + noIndependentReviewerSuffix(mode, autoSkipAllowed, round);
                 ui.warn("review", "任务 [" + node.id() + "] " + message);
                 return new DesignGateOutcome(false, lastDesign, message, trail,
-                        lastAuthor, lastAuthorVendor, "", round, mode == DesignGateMode.AUTO);
+                        lastAuthor, lastAuthorVendor, "", round, autoSkipAllowed);
             }
             String designReviewPrompt = buildDesignReviewPrompt(
                     node.title() + "\n" + node.description(), node.acceptance(), lastDesign, rules);
@@ -1140,14 +1141,11 @@ public final class OrchestratorEngine {
                 return new DesignGateOutcome(false, lastDesign, message, trail, lastAuthor, lastAuthorVendor, lastReviewer, round, false);
             }
             if (lastReviewer.isBlank() || lastReviewer.equalsIgnoreCase(lastAuthor)) {
-                boolean autoSkip = mode == DesignGateMode.AUTO;
-                String message = autoSkip
-                        ? "设计审查者与设计作者相同，无可用的独立审查者，已跳过设计门控并继续 CODE"
-                        : "设计审查者与设计作者相同，不属于独立审查，未进入编码"
-                                + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）";
+                String message = "设计审查者与设计作者相同，无可用的独立审查者"
+                        + noIndependentReviewerSuffix(mode, autoSkipAllowed, round);
                 ui.warn("review", "任务 [" + node.id() + "] " + message);
                 return new DesignGateOutcome(false, lastDesign, message, trail,
-                        lastAuthor, lastAuthorVendor, lastReviewer, round, autoSkip);
+                        lastAuthor, lastAuthorVendor, lastReviewer, round, autoSkipAllowed);
             }
 
             ReviewVerdict verdict;
@@ -1181,6 +1179,19 @@ public final class OrchestratorEngine {
         String exhausted = "达到最大设计修订轮次 (" + maxRounds + ")，未进入编码";
         ui.warn("design", "任务 [" + node.id() + "] " + exhausted);
         return new DesignGateOutcome(false, lastDesign, exhausted, trail, lastAuthor, lastAuthorVendor, lastReviewer, maxRounds, false);
+    }
+
+    private static String noIndependentReviewerSuffix(DesignGateMode mode, boolean autoSkipAllowed, int round) {
+        if (autoSkipAllowed) {
+            return "，已跳过设计门控并继续 CODE";
+        }
+        if (mode == DesignGateMode.AUTO) {
+            return "，第 " + (round - 1) + " 轮设计审查要求修订，修订后的设计（第 " + round
+                    + " 轮）无法获得独立复审，未进入编码"
+                    + "（请配置第二个健康 CLI 后重试，或使用 --skip-design 跳过设计门控）";
+        }
+        return "，--require-design 要求独立审查，未进入编码"
+                + "（请配置第二个健康 CLI，或使用 --skip-design 跳过设计门控）";
     }
 
     /**

@@ -1105,6 +1105,85 @@ class DesignPhaseGateTest {
     }
 
     @Test
+    void autoHaltsWhenRevisedDesignFailsOverAwayFromIndependentReviewer() throws Exception {
+        Path repo = Files.createDirectory(tempDir.resolve("revise-failover-repo"));
+        initRepo(repo);
+        Path designLog = newLog("revise-failover-design.log");
+        Path reviewLog = newLog("revise-failover-review.log");
+        Path codeLog = newLog("revise-failover-code.log");
+        Path alphaDesignCount = tempDir.resolve("revise-failover-alpha-count.txt");
+        Files.writeString(alphaDesignCount, "0\n");
+
+        String script = """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%s' "$prompt" | /usr/bin/grep -q "lead architect"; then
+                  printf '%s\\n' '{"mode":"EXECUTE","summary":"complex","directResponse":null,"tasks":[{"id":"revise-failover","title":"Revise then failover","description":"Create revised.txt","acceptance":"revised.txt exists","dependsOn":[],"targetFiles":["revised.txt"],"preferredSpecialty":"architecture","assignedWorker":null,"requiresDesign":true}]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design agent"; then
+                  printf '__LABEL___DESIGN\\n' >> '__DESIGN_LOG__'
+                  if [ '__LABEL__' = 'ALPHA' ]; then
+                    n=$(/bin/cat '__COUNT__')
+                    n=$((n+1))
+                    printf '%s\\n' "$n" > '__COUNT__'
+                    if [ "$n" -ge 2 ]; then
+                      printf '429 Too Many Requests\\n' >&2
+                      exit 1
+                    fi
+                  fi
+                  printf '%s\\n' 'APPROACH: __LABEL__ design'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
+                  printf '__LABEL___REVIEW\\n' >> '__REVIEW_LOG__'
+                  printf '%s\\n' '{"decision":"REVISE","summary":"Needs rework","issues":["Missing rollback"]}'
+                  exit 0
+                fi
+                if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then
+                  printf '__LABEL___CODE\\n' >> '__CODE_LOG__'
+                  printf '%s\\n' 'SHOULD-NOT-RUN' > revised.txt
+                  printf '%s\\n' 'implemented'
+                  exit 0
+                fi
+                printf '%s\\n' 'ok'
+                exit 0
+                """
+                .replace("__DESIGN_LOG__", designLog.toAbsolutePath().toString())
+                .replace("__REVIEW_LOG__", reviewLog.toAbsolutePath().toString())
+                .replace("__CODE_LOG__", codeLog.toAbsolutePath().toString())
+                .replace("__COUNT__", alphaDesignCount.toAbsolutePath().toString());
+
+        AgentSpec alpha = agent("alpha", "vendor-a",
+                writeExecutable(tempDir.resolve("revise-failover-alpha-cli"), script.replace("__LABEL__", "ALPHA")),
+                Map.of(TaskPhase.PLAN, 96, TaskPhase.DESIGN, 95, TaskPhase.CODE, 92, TaskPhase.REVIEW, 70));
+        AgentSpec beta = agent("beta", "vendor-b",
+                writeExecutable(tempDir.resolve("revise-failover-beta-cli"), script.replace("__LABEL__", "BETA")),
+                Map.of(TaskPhase.PLAN, 70, TaskPhase.DESIGN, 70, TaskPhase.CODE, 70, TaskPhase.REVIEW, 95));
+
+        OrchestratorEngine engine = engine(repo, tempDir.resolve("revise-failover-cd.json"), alpha, beta);
+        OrchestratorEngine.RunOutcome outcome =
+                engine.run("Revise then failover", List.of(), options(DesignGateMode.AUTO, 3));
+
+        assertThat(outcome.allSucceeded()).isFalse();
+        assertDesignGateStatus(outcome, DesignGateStatus.HALTED);
+        OrchestratorEngine.TaskExecutionRecord rec = outcome.taskRecords().getFirst();
+        assertThat(rec.approved()).isFalse();
+        assertThat(rec.merged()).isFalse();
+        assertThat(rec.haltedBeforeCode()).isTrue();
+        assertThat(rec.reviewRounds()).isEqualTo(2);
+        assertThat(rec.summary())
+                .contains("[beta]", "独立设计审查者", "第 1 轮设计审查要求修订", "无法获得独立复审", "未进入编码")
+                .doesNotContain("已跳过设计门控");
+        assertThat(Files.readAllLines(designLog)).containsExactly("ALPHA_DESIGN", "ALPHA_DESIGN", "BETA_DESIGN");
+        // Round 1 had an independent REVISE; round 2 must not self-review or skip to CODE.
+        assertThat(Files.readAllLines(reviewLog)).containsExactly("BETA_REVIEW");
+        assertThat(Files.readString(codeLog, StandardCharsets.UTF_8)).isBlank();
+        assertThat(repo.resolve("revised.txt")).doesNotExist();
+        assertThat(git(repo, "branch", "--list", "steam/*")).isBlank();
+    }
+
+    @Test
     void failedCodeWithUncommittedEditsPreservesWorktreeWhileDesignHaltRemovesBranch() throws Exception {
         Path designRepo = tempDir.resolve("design-halt-cleanup-repo");
         Files.createDirectories(designRepo);

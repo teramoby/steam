@@ -125,16 +125,21 @@ class WorkerIsolationArgvTest {
                 printf '\\nSTDIN_END\\n'
                 [ -n "${GH_TOKEN+x}" ] && printf 'ENV_GH_TOKEN:present\\n' || printf 'ENV_GH_TOKEN:absent\\n'
                 [ -n "${AWS_SECRET_ACCESS_KEY+x}" ] && printf 'ENV_AWS_SECRET:present\\n' || printf 'ENV_AWS_SECRET:absent\\n'
+                printf 'ENV_SEED_MARKER:%s\\n' "${STEAM_ISOLATION_SEED_MARKER:-missing}"
                 """, StandardCharsets.UTF_8);
         assertThat(script.toFile().setExecutable(true, false)).isTrue();
+        assertThat(io.speedle.steam.util.ChildEnvironment.isCredential("STEAM_ISOLATION_SEED_MARKER")).isFalse();
 
         AgentRegistry designRegistry = new AgentRegistry(
                 new CooldownStore(tempDir.resolve("design-env-cd.json")),
                 BuiltInAgents.defaults(),
                 List.of(binDir));
+        // The non-secret marker proves the seeded environment actually reached the child, so the
+        // "absent" credential assertions cannot pass merely because the seed map was ignored.
         CliRunner designRunner = new CliRunner(designRegistry, java.util.Map.of(
                 "GH_TOKEN", "synthetic-not-a-secret",
-                "AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret"));
+                "AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret",
+                "STEAM_ISOLATION_SEED_MARKER", "seed-marker-visible"));
         AgentSpec claude = designRegistry.findSpec("claude").orElseThrow();
 
         ExecutionResult r = designRunner.executeConfigured(claude, TaskPhase.DESIGN, "do the task", workDir, false,
@@ -147,6 +152,8 @@ class WorkerIsolationArgvTest {
         assertThat(argv).doesNotContain("--allowedTools");
         assertThat(argv.stream().filter(a -> a.startsWith("--disallowedTools=")).count()).isEqualTo(1);
         assertThat(r.stdout()).contains("STEAM WORKER GUARDRAILS");
+        assertThat(r.stdout()).contains("ENV_SEED_MARKER:seed-marker-visible")
+                .doesNotContain("ENV_SEED_MARKER:missing");
         assertThat(r.stdout()).contains("ENV_GH_TOKEN:absent", "ENV_AWS_SECRET:absent");
         assertThat(r.stdout()).doesNotContain("ENV_GH_TOKEN:present", "ENV_AWS_SECRET:present");
         assertThat(r.stdout()).doesNotContain("synthetic-not-a-secret");

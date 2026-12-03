@@ -7,11 +7,21 @@ import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
 import io.speedle.steam.orchestrator.OrchestratorEngine.DesignGateMode;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import picocli.CommandLine;
 
 class DesignGateCliOptionsTest {
@@ -82,5 +92,104 @@ class DesignGateCliOptionsTest {
         assertThatThrownBy(both.common::resolvedDesignGateMode)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("mutually exclusive");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("conflictingDesignFlagEntrypoints")
+    void conflictingDesignFlagsAreCleanUsageErrors(String label, List<String> args) {
+        CliResult result = execute(withWorkspace(args));
+
+        assertThat(result.exitCode()).as(label).isEqualTo(CommandLine.ExitCode.USAGE);
+        assertThat(result.err()).as(label)
+                .contains("--require-design and --skip-design are mutually exclusive")
+                .contains("Usage:")
+                .doesNotContain("IllegalArgumentException", "Exception in", "\tat ");
+        assertThat(result.out()).as(label).isEmpty();
+    }
+
+    static Stream<Arguments> conflictingDesignFlagEntrypoints() {
+        return Stream.of(
+                Arguments.of("root", List.of("--require-design", "--skip-design")),
+                Arguments.of("root goal", List.of("--require-design", "--skip-design", "do it")),
+                Arguments.of("repl", List.of("repl", "--require-design", "--skip-design")),
+                Arguments.of("chat alias", List.of("chat", "--skip-design", "--require-design")),
+                Arguments.of("run", List.of("run", "--require-design", "--skip-design", "do it")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unsupportedDesignFlagEntrypoints")
+    void designFlagsAreRejectedWhereNoDesignPhaseRuns(String label, List<String> args) {
+        CliResult result = execute(withWorkspace(args));
+
+        assertThat(result.exitCode()).as(label).isEqualTo(CommandLine.ExitCode.USAGE);
+        assertThat(result.err()).as(label)
+                .contains("apply only to task execution")
+                .contains("does not run a DESIGN phase")
+                .doesNotContain("Exception in", "\tat ");
+        assertThat(result.out()).as(label).isEmpty();
+        assertThat(tempDir.resolve(".steam")).as(label).doesNotExist();
+    }
+
+    static Stream<Arguments> unsupportedDesignFlagEntrypoints() {
+        return Stream.of(
+                Arguments.of("ask --require-design", List.of("ask", "--require-design", "question")),
+                Arguments.of("ask --max-design-rounds", List.of("ask", "--max-design-rounds=3", "question")),
+                Arguments.of("plan --skip-design", List.of("plan", "--skip-design", "goal")),
+                Arguments.of("plan --max-design-rounds", List.of("plan", "--max-design-rounds", "5", "goal")),
+                Arguments.of("review --require-design", List.of("review", "--require-design")),
+                Arguments.of("race --skip-design", List.of("race", "--skip-design", "goal")),
+                Arguments.of("root flag before ask", List.of("--require-design", "ask", "question")),
+                Arguments.of("root flag before plan", List.of("--max-design-rounds=2", "plan", "goal")));
+    }
+
+    @Test
+    void designFlagsStillParseOnExecutionEntrypoints() {
+        for (String[] args : List.of(
+                new String[] {"--require-design", "--max-design-rounds=4", "goal"},
+                new String[] {"run", "--skip-design", "--max-design-rounds=2", "goal"},
+                new String[] {"repl", "--require-design"},
+                new String[] {"chat", "--skip-design"})) {
+            CommandLine.ParseResult parsed = new CommandLine(new SteamCommand()).parseArgs(args);
+            assertThat(parsed.errors()).as(String.join(" ", args)).isEmpty();
+            CommandLine.ParseResult leaf = parsed;
+            while (leaf.hasSubcommand()) {
+                leaf = leaf.subcommand();
+            }
+            assertThat(leaf.hasMatchedOption("--require-design") || leaf.hasMatchedOption("--skip-design"))
+                    .as(String.join(" ", args)).isTrue();
+        }
+    }
+
+    private String[] withWorkspace(List<String> args) {
+        List<String> full = new ArrayList<>();
+        int insertAt = 0;
+        if (!args.isEmpty() && SUBCOMMANDS.contains(args.getFirst())) {
+            insertAt = 1;
+        }
+        full.addAll(args);
+        full.add(insertAt, tempDir.toString());
+        full.add(insertAt, "-C");
+        return full.toArray(String[]::new);
+    }
+
+    private static final List<String> SUBCOMMANDS = List.of("ask", "plan", "review", "race", "run", "repl", "chat");
+
+    private record CliResult(int exitCode, String out, String err) {}
+
+    private static CliResult execute(String... args) {
+        StringWriter out = new StringWriter();
+        StringWriter err = new StringWriter();
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(stdout, true, StandardCharsets.UTF_8));
+            CommandLine cmd = new CommandLine(new SteamCommand());
+            cmd.setOut(new PrintWriter(out, true));
+            cmd.setErr(new PrintWriter(err, true));
+            int exitCode = cmd.execute(args);
+            return new CliResult(exitCode, out + stdout.toString(StandardCharsets.UTF_8), err.toString());
+        } finally {
+            System.setOut(origOut);
+        }
     }
 }

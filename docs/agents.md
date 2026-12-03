@@ -129,7 +129,7 @@ The isolation fields in `<repo>/.steam/agents.json` can only add deny rules. `en
 | `codex` | The `workspace-write` sandbox in the default write template |
 | `kiro`, `cursor`, `dsh`, custom | No native deny option; the worker prompt carries binding guardrails |
 
-Every worker prompt starts with the same guardrail text. These measures reduce risk but are not a security boundary: command patterns are prefix matches and a determined process can evade them. The boundaries that matter are the missing credentials, the sandbox where one exists, coordinator review before merge and branch protection on the remote.
+Every worker prompt starts with the same guardrail text. Custom and project `denyCommands` and `deniedTools` apply to CLIs with native deny support (`claude`, `agy` and `gemini`) and are intentionally not interpolated into the prompt guardrail to prevent prompt injection. These measures reduce risk but are not a security boundary: command patterns are prefix matches and a determined process can evade them. The boundaries that matter are the missing credentials, the sandbox where one exists, coordinator review before merge and branch protection on the remote.
 
 `steam agents` shows an `isolation:` line per agent, and `steam agents --json` an `isolation` object with the enforcement mode, rule counts and `passEnv` patterns. It never prints environment names or values.
 

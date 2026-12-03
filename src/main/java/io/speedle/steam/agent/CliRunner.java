@@ -348,10 +348,21 @@ public final class CliRunner {
         env.put("NO_COLOR", "1");
         if (workerSpec == null) {
             ChildEnvironment.scrub(env);
-        } else {
+        } else if (profileSpec == null || profileSpec.env().isEmpty()) {
             IsolationPolicy.scrubWorkerEnvironment(workerSpec, env);
+        } else {
+            // Only the provider mode checks see the overlay; scrub the parent environment
+            // before applying profile values to the child.
+            Map<String, String> effectiveEnv = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            effectiveEnv.putAll(env);
+            effectiveEnv.putAll(profileSpec.env());
+            IsolationPolicy.scrubWorkerEnvironment(workerSpec, env, effectiveEnv);
         }
         env.remove("CLAUDECODE"); // Prevent nested Claude Code refusal when steam is invoked inside Claude Code
+        String extraPath = AgentRegistry.defaultSearchDirs().stream()
+                .map(Path::toString)
+                .collect(Collectors.joining(File.pathSeparator));
+        env.put("PATH", extraPath);
         if (profileSpec != null && !profileSpec.env().isEmpty()) {
             boolean switchesClaudeProfile = profileSpec.env().keySet().stream()
                     .anyMatch(k -> k.equalsIgnoreCase("CLAUDE_CONFIG_DIR"));
@@ -364,10 +375,6 @@ public final class CliRunner {
                 env.put(e.getKey(), expandHome(e.getValue(), home));
             }
         }
-        String extraPath = AgentRegistry.defaultSearchDirs().stream()
-                .map(Path::toString)
-                .collect(Collectors.joining(File.pathSeparator));
-        env.put("PATH", extraPath);
         env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));
     }
 

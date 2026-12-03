@@ -146,6 +146,44 @@ class MultiProfileRotationTest {
     }
 
     @Test
+    void geminiProfileCanEnableInheritedAdc() {
+        Map<String, String> env = new HashMap<>(Map.of(
+                "GOOGLE_GENAI_USE_VERTEXAI", "0", "GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json"));
+        AgentSpec spec = profile("gemini-vertex", Map.of("GOOGLE_GENAI_USE_VERTEXAI", "1"),
+                null, "gemini", Map.of());
+
+        CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
+
+        assertThat(env).containsEntry("GOOGLE_GENAI_USE_VERTEXAI", "1")
+                .containsEntry("GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json");
+    }
+
+    @Test
+    void claudeProfileCanDisableInheritedBedrockAndEnableVertex() {
+        Map<String, String> env = new HashMap<>(Map.of(
+                "CLAUDE_CODE_USE_BEDROCK", "1", "AWS_PROFILE", "parent",
+                "GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json"));
+        AgentSpec spec = profile("claude-vertex",
+                Map.of("CLAUDE_CODE_USE_BEDROCK", "0", "CLAUDE_CODE_USE_VERTEX", "1"), null);
+
+        CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
+
+        assertThat(env).containsEntry("CLAUDE_CODE_USE_BEDROCK", "0")
+                .containsEntry("GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json")
+                .doesNotContainKey("AWS_PROFILE");
+    }
+
+    @Test
+    void profilePathOverridesDefaultPath() {
+        Map<String, String> env = new HashMap<>(Map.of("PATH", "/parent/bin"));
+        AgentSpec spec = profile("claude-path", Map.of("PATH", "~/profile/bin"), null);
+
+        CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
+
+        assertThat(env).containsEntry("PATH", "/home/u/profile/bin");
+    }
+
+    @Test
     void runnerPassesExpandedExtraArgsBeforeDenyArgsAndProfileEnvToTheProcess() throws Exception {
         Path bin = Files.createDirectories(tempDir.resolve("bin"));
         Path script = bin.resolve("claude");

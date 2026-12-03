@@ -3,6 +3,7 @@ package io.speedle.steam.git;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.speedle.steam.agent.PromptRulesLoader;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -45,6 +47,25 @@ class WorktreeManagerRulesTest {
                 .isLessThanOrEqualTo(PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4);
         assertThat(body.get()).startsWith("HEAD");
         assertThat(body.get()).doesNotContain("never-reached-tail");
+    }
+
+    @Test
+    void trustedTreeResolutionRejectsEscapingAndCyclicLinks() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-links"));
+        initRepo(repo);
+        Path steam = Files.createDirectories(repo.resolve(".steam"));
+        try {
+            Files.createSymbolicLink(steam.resolve("escape.md"), Path.of("../../repo-links/README.md"));
+            Files.createSymbolicLink(steam.resolve("cycle.md"), Path.of("cycle.md"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        git(repo, "add", ".steam");
+        git(repo, "commit", "-m", "add invalid links");
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", ".steam/escape.md")).isEmpty();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", ".steam/cycle.md")).isEmpty();
     }
 
     @Test

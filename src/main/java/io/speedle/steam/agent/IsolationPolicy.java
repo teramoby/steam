@@ -116,19 +116,19 @@ public final class IsolationPolicy {
         return List.copyOf(all);
     }
 
-    /** Variable names or globs a worker of {@code spec} keeps, given the parent environment. */
-    public static List<String> workerPassEnv(AgentSpec spec, Map<String, String> parentEnv) {
+    /** Variable names or globs a worker of {@code spec} keeps, given its effective environment. */
+    public static List<String> workerPassEnv(AgentSpec spec, Map<String, String> effectiveEnv) {
         List<String> pass = new ArrayList<>(spec.passEnv() == null ? List.of() : spec.passEnv());
         if ("claude".equals(key(spec))) {
-            if (truthy(parentEnv, "CLAUDE_CODE_USE_BEDROCK")) {
+            if (truthy(effectiveEnv, "CLAUDE_CODE_USE_BEDROCK")) {
                 pass.add("AWS_*");
             }
-            if (truthy(parentEnv, "CLAUDE_CODE_USE_VERTEX")) {
+            if (truthy(effectiveEnv, "CLAUDE_CODE_USE_VERTEX")) {
                 pass.add("GOOGLE_APPLICATION_CREDENTIALS");
                 pass.add("CLOUD_ML_REGION");
             }
         } else if ("gemini".equals(key(spec)) || "agy".equals(key(spec))) {
-            if (truthy(parentEnv, "GOOGLE_GENAI_USE_VERTEXAI")) {
+            if (truthy(effectiveEnv, "GOOGLE_GENAI_USE_VERTEXAI")) {
                 pass.add("GOOGLE_APPLICATION_CREDENTIALS");
                 pass.add("GOOGLE_CLOUD_QUOTA_PROJECT");
             }
@@ -148,11 +148,15 @@ public final class IsolationPolicy {
 
     /** Applies worker-mode scrubbing to {@code env}, honouring {@code envScrub}. */
     public static void scrubWorkerEnvironment(AgentSpec spec, Map<String, String> env) {
+        scrubWorkerEnvironment(spec, env, env);
+    }
+
+    static void scrubWorkerEnvironment(AgentSpec spec, Map<String, String> env, Map<String, String> effectiveEnv) {
         if (spec.envScrub() == EnvScrub.OFF) {
             io.speedle.steam.util.ChildEnvironment.scrub(env);
             return;
         }
-        io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, env));
+        io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, effectiveEnv));
     }
 
     // ---- Claude Code -------------------------------------------------------------------------

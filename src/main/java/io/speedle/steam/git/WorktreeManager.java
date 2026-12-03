@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -204,6 +205,13 @@ public final class WorktreeManager {
                     return new MergeResult(false, "Base worktree has uncommitted tracked changes");
                 }
                 merge = runGit(baseWorktree, List.of("merge", "--ff-only", "--no-overwrite-ignore", verifiedSha));
+                if (merge.exitCode == 0) {
+                    CmdOut mergedTarget = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
+                    if (mergedTarget.exitCode != 0 || !baseRef.equals(mergedTarget.stdout.trim())
+                            || !verifiedSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                        return new MergeResult(false, "Base checkout does not match the verified head after merge");
+                    }
+                }
             }
             return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
                     : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
@@ -373,6 +381,64 @@ public final class WorktreeManager {
             return Optional.empty();
         }
         return Optional.of(out.stdout == null ? "" : out.stdout);
+    }
+
+    /**
+     * Reads a regular file, resolving symlinks only through the selected Git tree.
+     * Absolute targets, repository escapes, and more than 16 symlink hops are rejected.
+     */
+    public Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath) {
+        if (relativePath.isBlank() || relativePath.startsWith("/")) return Optional.empty();
+        CmdOut tree = runGit(repoRoot, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{tree}"));
+        if (tree.exitCode != 0) return Optional.empty();
+        String treeSha = tree.stdout.trim();
+        var pending = new ArrayDeque<>(List.of(relativePath.split("/", -1)));
+        var directory = new ArrayList<String>();
+        int hops = 0;
+        while (!pending.isEmpty()) {
+            String name = pending.removeFirst();
+            if (name.isEmpty() || name.equals(".")) continue;
+            if (name.equals("..")) {
+                if (directory.isEmpty()) return Optional.empty();
+                directory.removeLast();
+                continue;
+            }
+            String path = directory.isEmpty() ? name : String.join("/", directory) + "/" + name;
+            CmdOut entry = runGit(repoRoot, List.of("--literal-pathspecs", "ls-tree", "-z", treeSha, "--", path));
+            int tab = entry.stdout.indexOf('\t');
+            if (entry.exitCode != 0 || tab < 0 || !(path + "\0").equals(entry.stdout.substring(tab + 1))) {
+                return Optional.empty();
+            }
+            String[] metadata = entry.stdout.substring(0, tab).split(" ");
+            if (metadata.length != 3) return Optional.empty();
+            switch (metadata[0]) {
+                case "040000" -> directory.add(name);
+                case "100644", "100755" -> {
+                    if (!pending.isEmpty()) return Optional.empty();
+                    int limit = io.speedle.steam.agent.PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4;
+                    CmdOut blob = runGitBounded(repoRoot, List.of("cat-file", "blob", metadata[2]), limit);
+                    return blob.exitCode == 0 ? Optional.of(blob.stdout) : Optional.empty();
+                }
+                case "120000" -> {
+                    if (++hops > 16) return Optional.empty();
+                    int maxTargetBytes = 4096;
+                    CmdOut link = runGitBounded(repoRoot, List.of("cat-file", "blob", metadata[2]), maxTargetBytes + 1);
+                    String target = link.stdout;
+                    if (link.exitCode != 0 || target.isEmpty() || target.startsWith("/") || target.contains("\\")
+                            || target.contains("\0") || target.contains("\uFFFD")
+                            || target.getBytes(StandardCharsets.UTF_8).length > maxTargetBytes) {
+                        return Optional.empty();
+                    }
+                    for (String component : List.of(target.split("/", -1)).reversed()) {
+                        pending.addFirst(component);
+                    }
+                }
+                default -> {
+                    return Optional.empty();
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     public MergeResult mergeBranch(Path repoRoot, String branchName, String mergeTitle) {

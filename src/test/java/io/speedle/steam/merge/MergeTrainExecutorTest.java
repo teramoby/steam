@@ -52,6 +52,28 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void successfulGitMergeDoesNotDequeueIfBaseRefIsNotAtVerifiedHead() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Emulate a concurrent ref move after the fast-forward, without a timing race.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "git update-ref refs/heads/main ORIG_HEAD\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("after merge"));
+        assertEquals(base, command("rev-parse", "main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
     void conflictIsHeldInPlaceAndDoesNotBlockLaterItems() throws Exception {
         branch("conflict", "shared.txt", "from feature\n");
         branch("second", "second.txt", "second\n");

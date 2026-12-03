@@ -1037,30 +1037,11 @@ public final class OrchestratorEngine {
         return Optional.of(ranked.getFirst().spec());
     }
 
-    /**
-     * True when {@link #reviewCriteriaFor} ranks at least one healthy REVIEW candidate whose id
-     * differs from {@code authorId} (independent reviewer).
-     */
-    private boolean hasIndependentReviewer(StrengthRouter.RoutingCriteria reviewCriteria, String authorId) {
-        for (StrengthRouter.ScoredAgent candidate : router.rankCandidates(reviewCriteria)) {
-            if (authorId == null || authorId.isBlank() || !authorId.equalsIgnoreCase(candidate.spec().id())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * True when {@link #reviewCriteriaFor} ranks at least one healthy REVIEW candidate whose id
-     * differs from {@code designer} (independent design reviewer).
-     */
     private boolean hasIndependentDesignReviewer(String hint, OrchestrationOptions opts, AgentSpec designer) {
         if (designer == null || designer.id() == null || designer.id().isBlank()) {
             return false;
         }
-        StrengthRouter.RoutingCriteria reviewCriteria =
-                reviewCriteriaFor(hint, opts, designer.id(), designer.vendor());
-        return hasIndependentReviewer(reviewCriteria, designer.id());
+        return findDesignReviewCriteria(hint, opts, designer.id(), designer.vendor()).isPresent();
     }
 
     private record DesignGateOutcome(
@@ -1129,8 +1110,9 @@ public final class OrchestratorEngine {
                         + e.getMessage());
             }
 
-            StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
-            if (!hasIndependentReviewer(reviewCriteria, lastAuthor)) {
+            Optional<StrengthRouter.RoutingCriteria> reviewCriteria =
+                    findDesignReviewCriteria(hint, opts, lastAuthor, lastAuthorVendor);
+            if (reviewCriteria.isEmpty()) {
                 // DESIGN failover may land on an author whose only remaining REVIEW candidate is
                 // itself. The pre-check cannot predict that, so AUTO skips the gate and continues
                 // to CODE; REQUIRE still fails closed without invoking a self-review.
@@ -1147,7 +1129,7 @@ public final class OrchestratorEngine {
             String designReviewPrompt = buildDesignReviewPrompt(
                     node.title() + "\n" + node.description(), node.acceptance(), lastDesign, rules);
             ExecutionResult revRes = failover.executeWithFailover(
-                    reviewCriteria, designReviewPrompt, execDir, false, opts.stepTimeout(), opts.coordinatorOptions());
+                    reviewCriteria.get(), designReviewPrompt, execDir, false, opts.stepTimeout(), opts.coordinatorOptions());
             trail.addAll(revRes.failoverTrail());
             lastReviewer = revRes.agentId() == null ? "" : revRes.agentId();
 
@@ -1203,10 +1185,10 @@ public final class OrchestratorEngine {
 
     /**
      * Persists a design proposal under {@code <workspace>/.steam/runs/<runId>/<task>.design.md}.
-     * Rejects symlinked {@code .steam} / {@code runs} / run-dir paths, requires the resolved run
-     * directory to stay inside the real workspace, and opens the target file with
-     * {@link LinkOption#NOFOLLOW_LINKS} so a symlink swapped in after the check cannot redirect
-     * the write.
+     * Checks for symlinked directories and verifies that the resolved run directory is inside the
+     * real workspace. These directory checks are best-effort when a parent directory changes
+     * concurrently. Opens the file with {@link LinkOption#NOFOLLOW_LINKS} to reject a symlink at
+     * the final path component.
      */
     void persistDesignProposal(String runId, String taskId, String designText) throws IOException {
         String safeRunId = sanitizePathSegment(runId, "run");
@@ -1247,13 +1229,14 @@ public final class OrchestratorEngine {
 
         Path designFile = realRunDir.resolve(safeTaskId + ".design.md");
         byte[] bytes = (designText == null ? "" : designText).getBytes(StandardCharsets.UTF_8);
-        // NOFOLLOW_LINKS makes the open itself fail when the target is a symlink, closing the
-        // check-then-write race between an attacker replacing the file and this write.
         Set<OpenOption> options = Set.of(
                 StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING,
                 StandardOpenOption.WRITE,
                 LinkOption.NOFOLLOW_LINKS);
+        if (Files.isSymbolicLink(runDir) || !runDir.toRealPath().equals(realRunDir)) {
+            throw new IOException("设计产物目录已变更: " + runDir);
+        }
         try (SeekableByteChannel channel = Files.newByteChannel(designFile, options)) {
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
             while (buffer.hasRemaining()) {
@@ -1543,6 +1526,30 @@ public final class OrchestratorEngine {
         return new StrengthRouter.RoutingCriteria(
                 TaskPhase.REVIEW, hint, opts.allowedAgents(), null, lastAuthor, lastAuthorVendor,
                 List.of(), explicitSelections(opts));
+    }
+
+    private Optional<StrengthRouter.RoutingCriteria> findDesignReviewCriteria(
+            String hint, OrchestrationOptions opts, String authorId, String authorVendor
+    ) {
+        StrengthRouter.RoutingCriteria base = reviewCriteriaFor(hint, opts, authorId, authorVendor);
+        Set<String> allowed = new HashSet<>(base.allowedAgentIds());
+        if (allowed.isEmpty()) {
+            for (AgentSpec spec : registry.allSpecs()) {
+                allowed.add(spec.id());
+            }
+        }
+        allowed.removeIf(authorId::equalsIgnoreCase);
+        // An empty allowlist means unrestricted routing.
+        if (allowed.isEmpty()) {
+            return Optional.empty();
+        }
+        List<String> chain = base.preferenceChain().stream()
+                .filter(id -> !authorId.equalsIgnoreCase(id))
+                .toList();
+        StrengthRouter.RoutingCriteria independent = new StrengthRouter.RoutingCriteria(
+                base.phase(), base.taskHint(), allowed, base.preferredAgentId(),
+                base.excludeAuthorAgentId(), base.excludeAuthorVendor(), chain, base.explicitSelections());
+        return Optional.of(independent).filter(criteria -> !router.rankCandidates(criteria).isEmpty());
     }
 
     private String explicitCoordinatorId(OrchestrationOptions opts) {

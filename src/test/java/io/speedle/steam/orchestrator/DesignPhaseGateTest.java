@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.model.AgentSpec;
+import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.TaskNode;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
@@ -988,6 +989,38 @@ class DesignPhaseGateTest {
     }
 
     @Test
+    void designReviewSkipsDesignerInCoordinatorBackupChain() throws Exception {
+        Path repo = Files.createDirectory(tempDir.resolve("backup-review-repo"));
+        initRepo(repo);
+        Path designLog = newLog("backup-design.log");
+        Path reviewLog = newLog("backup-review.log");
+        Path codeLog = newLog("backup-code.log");
+        Path cooldownFile = tempDir.resolve("backup-cooldowns.json");
+        new CooldownStore(cooldownFile).record("claude", FailureKind.RATE_LIMITED, 600, "test cooldown");
+
+        AgentSpec claude = agent("claude", "anthropic", writeExecutable(tempDir.resolve("claude-stub"),
+                failoverDesignScript("CLAUDE", designLog, reviewLog, codeLog, false)), Map.of());
+        AgentSpec codex = agent("codex", "openai", writeExecutable(tempDir.resolve("codex-stub"),
+                failoverDesignScript("CODEX", designLog, reviewLog, codeLog, false)), Map.of());
+        AgentSpec gemini = agent("gemini", "google", writeExecutable(tempDir.resolve("gemini-stub"),
+                failoverDesignScript("GEMINI", designLog, reviewLog, codeLog, false)), Map.of());
+        OrchestratorEngine engine = engine(repo, cooldownFile, claude, codex, gemini);
+        var opts = new OrchestratorEngine.OrchestrationOptions(
+                Set.of(), null, false, true, false, 1, 1, 2, true, Duration.ofSeconds(30),
+                "claude", Set.of("codex"), List.of("codex", "gemini"), Map.of(), Map.of(),
+                DesignGateMode.REQUIRE, 1);
+
+        var outcome = engine.run("Create failover.txt", List.of(), opts);
+
+        assertThat(Files.readAllLines(designLog)).containsExactly("CODEX_DESIGN");
+        assertThat(Files.readAllLines(reviewLog)).containsExactly("GEMINI_REVIEW");
+        assertDesignGateStatus(outcome, DesignGateStatus.APPROVED);
+        assertThat(Files.readAllLines(codeLog)).containsExactly("CODEX_CODE");
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(repo.resolve("failover.txt")).content(StandardCharsets.UTF_8).isEqualTo("implemented\n");
+    }
+
+    @Test
     void designFailoverToOnlyRemainingReviewerSkipsInAutoButHaltsInRequire() throws Exception {
         Path autoRepo = tempDir.resolve("failover-auto-repo");
         Files.createDirectories(autoRepo);
@@ -1303,7 +1336,7 @@ class DesignPhaseGateTest {
                 __DESIGN_STEP__fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "design reviewer"; then
                   printf '__REVIEW_LABEL__\\n' >> '__REVIEW_LOG__'
-                  printf '%s\\n' '{"decision":"APPROVE","summary":"unexpected self review","issues":[]}'
+                  printf '%s\\n' '{"decision":"APPROVE","summary":"design accepted","issues":[]}'
                   exit 0
                 fi
                 if printf '%s' "$prompt" | /usr/bin/grep -q "implementation agent"; then

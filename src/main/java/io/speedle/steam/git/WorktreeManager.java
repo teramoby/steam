@@ -210,14 +210,27 @@ public final class WorktreeManager {
                 merge = runGit(baseWorktree, List.of("merge", "--ff-only", "--no-overwrite-ignore", verifiedSha));
                 if (merge.exitCode == 0) {
                     CmdOut mergedTarget = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
+                    String mergedSha = localBranchHead(repo, baseBranch).orElse(null);
+                    // A hook or concurrent writer may cleanly advance the base on top of the verified
+                    // head; that still integrates the checked commit. Any reset or repoint is held.
                     if (mergedTarget.exitCode != 0 || !baseRef.equals(trimmed(mergedTarget.stdout))
-                            || !verifiedSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                            || mergedSha == null
+                            || !(verifiedSha.equals(mergedSha) || containsCommit(repo, verifiedSha, mergedSha))) {
                         return new MergeResult(false, "Base checkout does not match the verified head after merge");
                     }
                 }
             }
             return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
                     : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
+        }
+    }
+
+    /** Fail-closed ancestry check: any git error or missing commit counts as not contained. */
+    private boolean containsCommit(Path repo, String ancestorSha, String headSha) {
+        try {
+            return isAncestor(repo, ancestorSha, headSha);
+        } catch (IOException | RuntimeException e) {
+            return false;
         }
     }
 

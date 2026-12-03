@@ -74,6 +74,29 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void successfulGitMergeDequeuesWhenBaseAdvancesToDescendantOfVerifiedHead() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Emulate a benign concurrent advance on top of the fast-forwarded head.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "git -c user.name=hook -c user.email=hook@localhost commit -q --allow-empty "
+                + "--no-gpg-sign --no-verify -m descendant\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(MERGED, result.status(), result.message());
+        String main = command("rev-parse", "main");
+        assertNotEquals(result.verifiedHeadSha(), main);
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "main~1"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertTrue(store.list().isEmpty());
+    }
+
+    @Test
     void integrationAcceptsFullBaseRefForCheckedOutBase(@TempDir Path verifiedDir) throws Exception {
         branch("feature", "feature.txt", "reviewed\n");
         String head = command("rev-parse", "feature");

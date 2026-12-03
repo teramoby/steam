@@ -245,7 +245,7 @@ From the integration checkout, use `steam queue add <branch> [--base main] [--pr
 
 ## Patrol and stalled workers
 
-Run `steam patrol` from the integration checkout to spot old or prunable worktrees, unfinished runs, active cooldowns, and merge queue issues without changing anything. Use `--stale-minutes` to override the 60-minute threshold and `--max-lines` to change the 15-line text cap. `--github` also checks open PRs for conflicts and failing checks. `steam patrol --watch 30 --json` emits one JSON object per snapshot; `--max-iterations` bounds a watch. `--summarize` optionally sends only finding categories and fixed advice to a tool-free Claude Code Haiku session and prints recommendations on stderr.
+Run `steam patrol` from the integration checkout to spot old or prunable worktrees, unfinished runs, active cooldowns, and merge queue issues without changing anything. Use `--stale-minutes` to override the 60-minute threshold and `--max-lines` to change the 15-line text cap. `--github` also checks open PRs for conflicts and failing checks. `steam patrol --watch 30 --json` emits one JSON object per snapshot; `--max-iterations` bounds a watch. `--summarize` optionally sends only finding categories and fixed advice to a tool-free Claude Code Haiku session and prints recommendations on stderr. In watch mode, it runs only for a nonempty set of warnings and critical findings that differs from the last summarized set by severity, category, or subject.
 
 Use `steam run --stall-timeout 60 "your task"` to let Steam stop a worker and fail over after 60 seconds without stdout or stderr activity. The silence check is off by default and does not replace the hard `--timeout`.
 

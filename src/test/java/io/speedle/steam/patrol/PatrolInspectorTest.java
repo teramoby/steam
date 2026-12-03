@@ -21,6 +21,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PatrolInspectorTest {
     @TempDir Path repo;
@@ -107,11 +109,44 @@ class PatrolInspectorTest {
         assertThat(findings).anyMatch(f -> f.subject().endsWith("/missing") && f.message().contains("prunable"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void headVerificationFailureDoesNotHideOtherQueueItems(boolean interrupted) throws Exception {
+        var store = new MergeQueueStore(repo);
+        long now = NOW.getEpochSecond();
+        store.add(new MergeQueueItem("head", "head", "main", "sha", null, false, false, null, now, null));
+        store.add(new MergeQueueItem("held", "held", "main", "sha", null, false, true, null, now, null));
+        store.add(new MergeQueueItem("ready", "ready", "main", "sha", null, false, false, null, now, null));
+        var before = snapshot();
+        var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK, (cwd, timeout, argv) ->
+                switch (argv.get(2)) {
+                    case "rev-parse" -> argv.getLast().equals("--show-toplevel")
+                            ? repo.toString() : repo.resolve(".git").toString();
+                    case "worktree" -> "";
+                    case "for-each-ref" -> {
+                        if (interrupted) throw new InterruptedException();
+                        throw new IOException("branch lookup failed");
+                    }
+                    default -> throw new AssertionError(argv);
+                });
+        PatrolReport report;
+        try {
+            report = inspector.inspect(false);
+            assertThat(Thread.currentThread().isInterrupted()).isEqualTo(interrupted);
+        } finally {
+            Thread.interrupted();
+        }
+        assertThat(report.findings()).allMatch(f -> f.severity() == PatrolFinding.Severity.WARN)
+                .extracting(PatrolFinding::message).containsExactly(
+                        "Could not verify the queue head against its reviewed branch", "Held", "Ready and waiting to run");
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
     @Test
     void githubIsOptInAndUsesOnlyBoundedReadCommand() throws Exception {
         var commands = new java.util.ArrayList<List<String>>();
         var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK, (cwd, timeout, argv) -> {
-            if (argv.getFirst().equals("git")) throw new IOException();
+            if (argv.getFirst().equals("git")) return argv.get(2).equals("rev-parse") ? repo.toString() : "";
             commands.add(argv);
             assertThat(cwd).isEqualTo(repo);
             assertThat(timeout).isEqualTo(Duration.ofSeconds(10));
@@ -131,7 +166,10 @@ class PatrolInspectorTest {
     @Test
     void missingGithubCliDegradesWithoutPrintingRawErrors() throws Exception {
         var inspector = new PatrolInspector(repo, cooldowns(), THRESHOLD, CLOCK,
-                (cwd, timeout, argv) -> { throw new IOException("raw diagnostic"); });
+                (cwd, timeout, argv) -> {
+                    if (!argv.getFirst().equals("git")) throw new IOException("raw diagnostic");
+                    return argv.get(2).equals("rev-parse") ? repo.toString() : "";
+                });
         assertThat(inspector.inspect(true).findings()).singleElement().satisfies(f -> {
             assertThat(f.severity()).isEqualTo(PatrolFinding.Severity.WARN);
             assertThat(f.message()).isEqualTo("Open PR check unavailable");

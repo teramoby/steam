@@ -242,7 +242,7 @@ source <(steam completion)
 
 ## 巡检与 Worker 停滞检测
 
-在集成工作区运行 `steam patrol`，只读检查陈旧或可清理的 worktree、未结束的运行、冷却中的 Worker 和合并队列。`--stale-minutes` 可调整默认的 60 分钟阈值，`--max-lines` 可调整默认的 15 行上限。显式传入 `--github` 才检查开放 PR 的合并冲突和失败检查。`steam patrol --watch 30 --json` 每次输出一个 JSON 对象，可用 `--max-iterations` 限制采样次数。`--summarize` 可选，只把发现的类别和固定建议传给禁用工具的 Claude Code Haiku，并将建议输出到 stderr。
+在集成工作区运行 `steam patrol`，只读检查陈旧或可清理的 worktree、未结束的运行、冷却中的 Worker 和合并队列。`--stale-minutes` 可调整默认的 60 分钟阈值，`--max-lines` 可调整默认的 15 行上限。显式传入 `--github` 才检查开放 PR 的合并冲突和失败检查。`steam patrol --watch 30 --json` 每次输出一个 JSON 对象，可用 `--max-iterations` 限制采样次数。`--summarize` 可选，只把发现的类别和固定建议传给禁用工具的 Claude Code Haiku，并将建议输出到 stderr。持续监测时，只有存在警告或严重问题，且其级别、类别和对象组成的集合与上次总结不同时，才会再次调用。
 
 运行 `steam run --stall-timeout 60 "任务"` 后，若 Worker 连续 60 秒没有 stdout 或 stderr 输出，Steam 会终止该进程树并尝试切换 Worker。默认不启用此检测，单步硬超时仍由 `--timeout` 控制。
 

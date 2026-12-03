@@ -66,8 +66,9 @@ public final class PatrolInspector {
         try {
             repo = gitPath(workspace, "--show-toplevel");
             commonDir = gitPath(repo, "--git-common-dir");
-        } catch (IOException ignored) {
-            // Useful outside Git too: local artifact, cooldown and queue snapshots still work.
+        } catch (IOException e) {
+            add(findings, WARN, "repo", workspace.toString(), "Could not resolve Git repository state",
+                    "Check that git is installed and the checkout is a Git repository");
         }
 
         Path steam = repo.resolve(".steam");
@@ -81,11 +82,11 @@ public final class PatrolInspector {
                     "Wait for reset or choose another worker");
         }
         inspectQueue(repo, commonDir != null, cutoff, findings);
-        if (github) inspectGithub(repo, findings);
+        if (github && !Thread.currentThread().isInterrupted()) inspectGithub(repo, findings);
 
         return new PatrolReport(now, findings, Map.of(
                 "critical", count(findings, CRITICAL), "warn", count(findings, WARN),
-                "info", count(findings, INFO), "githubRequested", github));
+                "info", count(findings, INFO), "githubRequested", github, "gitResolved", commonDir != null));
     }
 
     private Set<Path> inspectGitWorktrees(Path repo, List<PatrolFinding> findings) throws InterruptedException {
@@ -137,30 +138,43 @@ public final class PatrolInspector {
         });
     }
 
-    private void inspectQueue(Path repo, boolean git, Instant cutoff, List<PatrolFinding> findings)
-            throws InterruptedException {
+    private void inspectQueue(Path repo, boolean git, Instant cutoff, List<PatrolFinding> findings) {
+        List<MergeQueueItem> items;
         try {
-            List<MergeQueueItem> items = new MergeQueueStore(repo).snapshot();
-            MergeQueueItem head = MergeQueueStore.nextReady(items);
-            for (MergeQueueItem item : items) {
-                if (item.held()) {
-                    add(findings, WARN, "merge-queue", item.id(), "Held"
-                                    + (item.holdReason() == null ? "" : ": " + item.holdReason()),
-                            "Review the hold before releasing");
-                } else if (item == head && git && !reviewedHeadMatches(repo, item)) {
-                    add(findings, CRITICAL, "merge-queue", item.id(), "Queue head no longer matches its reviewed branch tip",
-                            "Verify the branch and re-enqueue a reviewed head");
-                } else if (item == head && item.enqueuedAtEpochSec() <= cutoff.getEpochSecond()) {
-                    add(findings, WARN, "merge-queue", item.id(), "Stale queue head waiting to run",
-                            "Check whether the merge queue is being serviced");
-                } else {
-                    add(findings, WARN, "merge-queue", item.id(), "Ready and waiting to run",
-                            "Check whether the merge queue is being serviced");
-                }
-            }
+            items = new MergeQueueStore(repo).snapshot();
         } catch (IOException e) {
             add(findings, WARN, "merge-queue", "merge-queue.json", "Could not read queue snapshot",
                     "Check the queue file manually");
+            return;
+        }
+        MergeQueueItem head = MergeQueueStore.nextReady(items);
+        for (MergeQueueItem item : items) {
+            if (item.held()) {
+                add(findings, WARN, "merge-queue", item.id(), "Held"
+                                + (item.holdReason() == null ? "" : ": " + item.holdReason()),
+                        "Review the hold before releasing");
+                continue;
+            }
+            if (item == head && git) {
+                try {
+                    if (!reviewedHeadMatches(repo, item)) {
+                        add(findings, CRITICAL, "merge-queue", item.id(),
+                                "Queue head no longer matches its reviewed branch tip",
+                                "Verify the branch and re-enqueue a reviewed head");
+                        continue;
+                    }
+                } catch (IOException | InterruptedException e) {
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    add(findings, WARN, "merge-queue", item.id(),
+                            "Could not verify the queue head against its reviewed branch",
+                            "Check the reviewed branch and retry patrol");
+                    continue;
+                }
+            }
+            add(findings, WARN, "merge-queue", item.id(),
+                    item == head && item.enqueuedAtEpochSec() <= cutoff.getEpochSecond()
+                            ? "Stale queue head waiting to run" : "Ready and waiting to run",
+                    "Check whether the merge queue is being serviced");
         }
     }
 

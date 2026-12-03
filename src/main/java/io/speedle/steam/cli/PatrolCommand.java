@@ -12,7 +12,10 @@ import io.speedle.steam.patrol.PatrolSummarizer;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Model.CommandSpec;
 import picocli.CommandLine.Option;
@@ -42,14 +45,20 @@ public final class PatrolCommand implements Callable<Integer> {
 
     private final CooldownStore cooldowns;
     private final Clock clock;
+    private final Function<PatrolReport, String> summarizer;
 
     public PatrolCommand() {
         this(new CooldownStore(), Clock.systemUTC());
     }
 
     PatrolCommand(CooldownStore cooldowns, Clock clock) {
+        this(cooldowns, clock, new PatrolSummarizer()::summarize);
+    }
+
+    PatrolCommand(CooldownStore cooldowns, Clock clock, Function<PatrolReport, String> summarizer) {
         this.cooldowns = cooldowns;
         this.clock = clock;
+        this.summarizer = summarizer;
     }
 
     @Override
@@ -63,6 +72,7 @@ public final class PatrolCommand implements Callable<Integer> {
         var inspector = new PatrolInspector(cwd, cooldowns, Duration.ofMinutes(staleMinutes), clock);
         var out = spec.commandLine().getOut();
         var err = spec.commandLine().getErr();
+        Set<FindingKey> lastSummarized = Set.of();
         try {
             for (long iteration = 1; !Thread.currentThread().isInterrupted(); iteration++) {
                 PatrolReport report = inspector.inspect(github);
@@ -77,18 +87,28 @@ public final class PatrolCommand implements Callable<Integer> {
                         var top = report.findings().stream().limit(maxLines).toList();
                         for (int i = 0; i < top.size(); i++) {
                             var f = top.get(i);
+                            String scope = i == 0 && Boolean.FALSE.equals(report.summary().get("gitResolved"))
+                                    ? " (Git checks skipped)" : "";
                             out.println(TerminalText.sanitize((i == 0 ? prefix : "") + f.severity() + " ["
                                     + f.category() + "] " + f.subject() + ": " + f.message()
-                                    + " — " + f.suggestedAction()));
+                                    + " — " + f.suggestedAction() + scope));
                         }
                     }
                 }
                 out.flush();
+                if (Thread.currentThread().isInterrupted()) return 130;
                 if (summarize && actionable) {
-                    String advice = TerminalText.sanitize(new PatrolSummarizer().summarize(report));
-                    if (Thread.currentThread().isInterrupted()) return 130;
-                    advice.lines().limit(3).forEach(line -> err.println("patrol triage: " + line));
-                    err.flush();
+                    Set<FindingKey> current = report.findings().stream()
+                            .filter(f -> f.severity() != Severity.INFO)
+                            .map(f -> new FindingKey(f.severity(), f.category(), f.subject()))
+                            .collect(Collectors.toUnmodifiableSet());
+                    if (!current.equals(lastSummarized)) {
+                        String advice = TerminalText.sanitize(summarizer.apply(report));
+                        if (Thread.currentThread().isInterrupted()) return 130;
+                        advice.lines().limit(3).forEach(line -> err.println("patrol triage: " + line));
+                        err.flush();
+                        lastSummarized = current;
+                    }
                 }
                 if (watch == null || (maxIterations != null && iteration >= maxIterations)) return 0;
                 Thread.sleep(Duration.ofSeconds(watch));
@@ -98,4 +118,6 @@ public final class PatrolCommand implements Callable<Integer> {
         }
         return 130;
     }
+
+    private record FindingKey(Severity severity, String category, String subject) {}
 }

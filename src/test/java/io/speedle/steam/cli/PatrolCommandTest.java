@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.agent.AgentRegistry;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.patrol.PatrolFinding;
+import io.speedle.steam.patrol.PatrolReport;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Files;
@@ -14,6 +16,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -28,6 +31,7 @@ class PatrolCommandTest {
     void rootWiresPatrolAndHealthyTextIsExact() throws Exception {
         var root = new CommandLine(new SteamCommand());
         assertThat(root.getSubcommands()).containsKey("patrol");
+        initGit();
         // A young unfinished run is INFO only and must not change healthy text.
         Path runs = Files.createDirectories(workspace.resolve(".steam/runs"));
         Files.writeString(runs.resolve("live.log"), "");
@@ -36,11 +40,24 @@ class PatrolCommandTest {
     }
 
     @Test
+    void unresolvedGitWarnsAndStillScansLocalArtifactsAndCooldowns() throws Exception {
+        Path runs = Files.createDirectories(workspace.resolve(".steam/runs"));
+        Files.writeString(runs.resolve("old.log"), "");
+        var store = store();
+        store.record("worker", FailureKind.RATE_LIMITED, 120, "private reason");
+        assertThat(execute(new PatrolCommand(store, Clock.offset(Clock.systemUTC(), Duration.ofSeconds(2))),
+                "--stale-minutes", "0")).isZero();
+        assertThat(out.toString()).contains(
+                "WARN [repo] " + workspace + ": Could not resolve Git repository state",
+                "Check that git is installed and the checkout is a Git repository", "Git checks skipped",
+                "WARN [run]", "WARN [cooldown]").doesNotContain("patrol: nothing to do");
+    }
+
+    @Test
     void textCapsLinesAndSortsBySeverity() throws Exception {
         Path runs = Files.createDirectories(workspace.resolve(".steam/runs"));
         for (int i = 0; i < 18; i++) Files.writeString(runs.resolve("run-" + i + "\n.log"), "");
-        var git = new ProcessBuilder("git", "init", "-b", "main").directory(workspace.toFile()).start();
-        assertThat(git.waitFor()).isZero();
+        initGit();
         Files.writeString(workspace.resolve(".steam/merge-queue.json"), """
                 [{"id":"head","branch":"missing","baseBranch":"main","reviewedHeadSha":"old"}]
                 """);
@@ -52,6 +69,7 @@ class PatrolCommandTest {
 
     @Test
     void jsonIsASingleStructuredReportEvenWithTextLineLimit() throws Exception {
+        initGit();
         var store = store();
         store.record("worker\u001B", FailureKind.RATE_LIMITED, 120, "omit me");
         assertThat(execute(new PatrolCommand(store, Clock.systemUTC()), "--json", "--max-lines", "1")).isZero();
@@ -65,6 +83,7 @@ class PatrolCommandTest {
 
     @Test
     void watchEmitsTwoTimestampedJsonSnapshotsAndStops() throws Exception {
+        initGit();
         assertThat(execute(new PatrolCommand(store(), Clock.systemUTC()),
                 "--json", "--watch", "1", "--max-iterations", "2")).isZero();
         List<String> lines = out.toString().lines().toList();
@@ -73,6 +92,43 @@ class PatrolCommandTest {
         Instant first = Instant.parse(mapper.readTree(lines.getFirst()).path("checkedAtUtc").asText());
         Instant second = Instant.parse(mapper.readTree(lines.getLast()).path("checkedAtUtc").asText());
         assertThat(second).isAfter(first);
+    }
+
+    @Test
+    void watchSummarizesOnceWhenOnlyFindingMessagesChange() throws Exception {
+        initGit();
+        var store = store();
+        store.record("worker", FailureKind.RATE_LIMITED, 120, "private reason");
+        List<PatrolReport> summarized = new ArrayList<>();
+        var command = new PatrolCommand(store, Clock.systemUTC(), report -> {
+            summarized.add(report);
+            return "advice";
+        });
+        assertThat(execute(command, "--summarize", "--json", "--watch", "1", "--max-iterations", "2")).isZero();
+        var mapper = new ObjectMapper();
+        var lines = out.toString().lines().toList();
+        assertThat(lines).hasSize(2);
+        assertThat(mapper.readTree(lines.get(0)).at("/findings/0/message").asText())
+                .isNotEqualTo(mapper.readTree(lines.get(1)).at("/findings/0/message").asText());
+        assertThat(summarized).hasSize(1);
+    }
+
+    @Test
+    void watchSummarizesAgainWhenActionableSubjectsChange() throws Exception {
+        initGit();
+        var store = store();
+        store.record("worker", FailureKind.RATE_LIMITED, 120, "private reason");
+        List<PatrolReport> summarized = new ArrayList<>();
+        var command = new PatrolCommand(store, Clock.systemUTC(), report -> {
+            if (summarized.isEmpty()) store.record("another", FailureKind.RATE_LIMITED, 120, "private reason");
+            summarized.add(report);
+            return "advice";
+        });
+        assertThat(execute(command, "--summarize", "--watch", "1", "--max-iterations", "2")).isZero();
+        assertThat(summarized).hasSize(2);
+        assertThat(summarized.getFirst().findings()).extracting(PatrolFinding::subject).containsExactly("worker");
+        assertThat(summarized.getLast().findings()).extracting(PatrolFinding::subject)
+                .containsExactly("another", "worker");
     }
 
     @Test
@@ -88,6 +144,11 @@ class PatrolCommandTest {
 
     private CooldownStore store() {
         return new CooldownStore(workspace.resolve("cooldowns.json"));
+    }
+
+    private void initGit() throws Exception {
+        var git = new ProcessBuilder("git", "init", "-b", "main").directory(workspace.toFile()).start();
+        assertThat(git.waitFor()).isZero();
     }
 
     private int execute(PatrolCommand command, String... args) {

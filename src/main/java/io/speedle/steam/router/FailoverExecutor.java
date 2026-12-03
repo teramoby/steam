@@ -17,9 +17,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Executes a logical phase across ranked CLI candidates with automatic circuit-breaking
@@ -137,6 +139,10 @@ public final class FailoverExecutor {
         for (int i = 0; i < ranked.size(); i++) {
             StrengthRouter.ScoredAgent candidate = ranked.get(i);
             AgentSpec spec = candidate.spec();
+            if (Thread.currentThread().isInterrupted()) {
+                trail.add(spec.id() + ":cancelled");
+                return cancelledResult(spec, criteria.phase(), "execution interrupted", trail);
+            }
             String badge = ConsoleUi.formatAgentPhase(spec.id(), criteria.phase());
             ui.step(badge, "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
 
@@ -146,12 +152,26 @@ public final class FailoverExecutor {
             boolean hasNext = i + 1 < ranked.size();
             ExecutionResult res = null;
             boolean modelsExhausted = false;
+            FailureKind cooledKind = null;
+            long minRemainingSec = Long.MAX_VALUE;
+            List<String> skippedModels = new ArrayList<>();
 
             for (int m = 0; m < chain.size(); m++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    trail.add(spec.id() + ":cancelled");
+                    return cancelledResult(spec, criteria.phase(), "execution interrupted", trail);
+                }
                 String model = chain.get(m);
                 long now = Instant.now().getEpochSecond();
-                if (cooldownStore.isModelCoolingDown(spec.id(), model, now)) {
+                Optional<CooldownEntry> activeCooldown = cooldownStore.activeModelCooldown(spec.id(), model, now);
+                if (activeCooldown.isPresent()) {
+                    CooldownEntry entry = activeCooldown.get();
+                    if (cooledKind == null || entry.kind() == FailureKind.QUOTA_EXHAUSTED) {
+                        cooledKind = entry.kind();
+                    }
+                    minRemainingSec = Math.min(minRemainingSec, entry.remainingSeconds(now));
                     String label = model == null ? "(default)" : model;
+                    skippedModels.add(label);
                     trail.add(spec.id() + "/" + (model == null ? "default" : model) + ":model_cooldown");
                     ui.step(badge, "模型 " + label + " 仍在冷却中，已跳过");
                     modelsExhausted = true;
@@ -162,8 +182,18 @@ public final class FailoverExecutor {
                 res = runWithRetries(spec, criteria, prompt, workingDir, allowWrite,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
                         timeout, badge, attempt, trail, limits);
+                if (res.failureKind() == FailureKind.CANCELLED) {
+                    trail.add(spec.id() + ":cancelled");
+                    ui.warn(badge, "执行已取消（线程被中断）");
+                    return res.withFailoverTrail(trail);
+                }
                 if (res.isSuccess()) {
                     break;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    trail.add(spec.id() + ":cancelled");
+                    ui.warn(badge, "执行已取消（线程被中断）");
+                    return cancelledResult(spec, criteria.phase(), "execution interrupted", trail);
                 }
                 FailureKind fk = res.failureKind();
                 boolean limited = fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED;
@@ -182,7 +212,24 @@ public final class FailoverExecutor {
             }
 
             if (res == null) {
-                // Every model in the chain is cooling down: fall through to the next CLI.
+                // Every model in the chain is cooling down: record a failed result and fall through to the next CLI.
+                FailureKind kind = cooledKind != null ? cooledKind : FailureKind.QUOTA_EXHAUSTED;
+                long remaining = minRemainingSec == Long.MAX_VALUE ? 0L : minRemainingSec;
+                String modelsDesc = skippedModels.isEmpty()
+                        ? chain.stream().map(m -> m == null ? "(default)" : m).collect(Collectors.joining(", "))
+                        : String.join(", ", skippedModels);
+                lastFailure = new ExecutionResult(
+                        spec.id(),
+                        spec.vendor(),
+                        criteria.phase(),
+                        -1,
+                        "",
+                        "All configured models for agent '" + spec.id() + "' are cooling down (" + modelsDesc + ")",
+                        0L,
+                        kind,
+                        remaining,
+                        trail
+                );
                 if (hasNext) {
                     ui.warn(badge, "所有模型均在冷却中 → 自动切换至 [" + ranked.get(i + 1).spec().id() + "] 接力执行");
                 } else {
@@ -243,10 +290,6 @@ public final class FailoverExecutor {
             }
         }
 
-        if (lastFailure == null) {
-            throw new IllegalStateException(
-                    "所有候选 CLI 的可用模型均在冷却中（请运行 `steam cooldowns` 查看，或使用 `steam cooldowns --clear`）");
-        }
         return lastFailure;
     }
 
@@ -266,6 +309,9 @@ public final class FailoverExecutor {
         int retries = 0;
         String effectivePrompt = prompt;
         while (true) {
+            if (Thread.currentThread().isInterrupted()) {
+                return cancelledResult(spec, criteria.phase(), "execution interrupted", List.of());
+            }
             ExecutionResult res;
             // The handle exists only while the CLI process runs, so queued or finished work never animates.
             Semaphore permit = permitFor(limits, spec.id(), criteria.phase(), allowWrite);
@@ -274,8 +320,7 @@ public final class FailoverExecutor {
                     permit.acquire();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return new ExecutionResult(spec.id(), spec.vendor(), criteria.phase(), -1, "",
-                            "interrupted while waiting for worker slot", 0L, FailureKind.EXECUTION_ERROR, 0L, List.of());
+                    return cancelledResult(spec, criteria.phase(), "interrupted while waiting for worker slot", List.of());
                 }
             }
             try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
@@ -294,7 +339,16 @@ public final class FailoverExecutor {
                     permit.release();
                 }
             }
-            if (res.isSuccess() || retries >= maxTransientRetries || !isTransient(res)) {
+            if (res.failureKind() == FailureKind.CANCELLED) {
+                return res;
+            }
+            if (res.isSuccess()) {
+                return res;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return cancelledResult(spec, criteria.phase(), "execution interrupted", List.of());
+            }
+            if (retries >= maxTransientRetries || !isTransient(res)) {
                 return res;
             }
             retries++;
@@ -304,9 +358,26 @@ public final class FailoverExecutor {
                 effectivePrompt = prompt + "\n\n" + RESUME_NOTICE;
             }
             if (!sleepBackoff(retries)) {
-                return res;
+                return cancelledResult(spec, criteria.phase(), "interrupted during retry backoff", List.of());
             }
         }
+    }
+
+    private static ExecutionResult cancelledResult(
+            AgentSpec spec, TaskPhase phase, String message, List<String> trail
+    ) {
+        return new ExecutionResult(
+                spec.id(),
+                spec.vendor(),
+                phase,
+                -1,
+                "",
+                message,
+                0L,
+                FailureKind.CANCELLED,
+                0L,
+                trail
+        );
     }
 
     private Semaphore permitFor(Map<String, Integer> limits, String agentId, TaskPhase phase, boolean allowWrite) {
@@ -321,6 +392,9 @@ public final class FailoverExecutor {
     }
 
     private boolean sleepBackoff(int retry) {
+        if (Thread.currentThread().isInterrupted()) {
+            return false;
+        }
         if (retryBackoffMillis <= 0L) {
             return true;
         }

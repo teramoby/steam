@@ -189,6 +189,19 @@ public final class CliRunner {
                     cls.cooldownSeconds(),
                     List.of()
             );
+        } catch (InterruptedException e) {
+            if (process != null) {
+                killProcessTree(process);
+            }
+            Thread.currentThread().interrupt();
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            return new ExecutionResult(
+                    spec.id(), spec.vendor(), phase, -1, "",
+                    "interrupted",
+                    durationMs, FailureKind.CANCELLED,
+                    0L,
+                    List.of()
+            );
         } catch (Exception e) {
             if (process != null) {
                 killProcessTree(process);
@@ -402,6 +415,9 @@ public final class CliRunner {
             String value = future.get(seconds, TimeUnit.SECONDS);
             return value == null ? "" : value;
         } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             future.cancel(true);
             return "";
         }

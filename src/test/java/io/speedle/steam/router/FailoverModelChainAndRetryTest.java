@@ -8,6 +8,7 @@ import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.WorkerFailureStore;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
@@ -300,6 +301,137 @@ class FailoverModelChainAndRetryTest {
         assertThat(seen.stream().map(String::trim).mapToInt(Integer::parseInt).max().orElse(0)).isEqualTo(1);
     }
 
+    @Test
+    void singleWorkerAllModelsCoolingReturnsFailedResultWithoutThrowing() throws Exception {
+        Fixture f = singleWorkerFixture(modelScript("m1,m2", QUOTA));
+        f.cooldowns.recordModel("a", "m1", FailureKind.QUOTA_EXHAUSTED, 600, "quota");
+        f.cooldowns.recordModel("a", "m2", FailureKind.RATE_LIMITED, 120, "rate limit");
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+
+        ExecutionResult result = f.run(true, options);
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.agentId()).isEqualTo("a");
+        assertThat(result.failureKind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(result.stderr()).contains("a").contains("m1").contains("m2");
+        assertThat(result.failoverTrail()).containsExactly("a/m1:model_cooldown", "a/m2:model_cooldown");
+        assertThat(f.calls("a")).isEmpty();
+    }
+
+    @Test
+    void interruptWhileWaitingForWorkerPermitCancelsWithoutStartingSecondCli() throws Exception {
+        Path started = tempDir.resolve("a.started");
+        Path release = tempDir.resolve("a.release");
+        String blockingA = """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$2" >> "%1$s/a.calls"
+                touch "%2$s"
+                i=0
+                while [ ! -f "%3$s" ] && [ "$i" -lt 100 ]; do
+                    sleep 0.05
+                    i=$((i+1))
+                done
+                echo a-ok
+                """.formatted(tempDir, started, release);
+        Fixture f = fixture(blockingA, okScript("b-ok"));
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+        Map<String, Integer> limits = Map.of("a", 1);
+
+        var firstResult = new java.util.concurrent.atomic.AtomicReference<ExecutionResult>();
+        var secondResult = new java.util.concurrent.atomic.AtomicReference<ExecutionResult>();
+        var secondInterruptedAfter = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        Thread first = new Thread(() -> firstResult.set(f.failover.executeWithFailover(
+                new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", Set.of(), null, null, null),
+                "task 1", tempDir, true, Duration.ofSeconds(20), options, limits)));
+        Thread second = new Thread(() -> {
+            ExecutionResult res = f.failover.executeWithFailover(
+                    new StrengthRouter.RoutingCriteria(TaskPhase.CODE, "", Set.of(), null, null, null),
+                    "task 2", tempDir, true, Duration.ofSeconds(20), options, limits);
+            secondResult.set(res);
+            secondInterruptedAfter.set(Thread.currentThread().isInterrupted());
+        });
+
+        first.start();
+        awaitCondition(() -> Files.exists(started), Duration.ofSeconds(5));
+
+        second.start();
+        awaitCondition(() -> f.uiOutput().split("路由评分", -1).length - 1 >= 2
+                && second.getState() == Thread.State.WAITING, Duration.ofSeconds(5));
+        second.interrupt();
+        second.join(5_000L);
+        assertThat(second.isAlive()).isFalse();
+
+        Files.writeString(release, "go");
+        first.join(5_000L);
+        assertThat(first.isAlive()).isFalse();
+
+        assertThat(firstResult.get().isSuccess()).isTrue();
+        ExecutionResult cancelled = secondResult.get();
+        assertThat(cancelled).isNotNull();
+        assertThat(cancelled.isSuccess()).isFalse();
+        assertThat(cancelled.failureKind()).isEqualTo(FailureKind.CANCELLED);
+        assertThat(cancelled.stderr()).contains("worker slot");
+        assertThat(cancelled.failoverTrail()).containsExactly("a:cancelled");
+        assertThat(secondInterruptedAfter.get()).isTrue();
+        assertThat(f.calls("a")).containsExactly("m1");
+        assertThat(f.calls("b")).isEmpty();
+        assertThat(f.failures.isDemoted("a")).isFalse();
+        assertThat(f.cooldowns.activeFor("a", Instant.now().getEpochSecond())).isEmpty();
+    }
+
+    @Test
+    void interruptDuringRetryBackoffCancelsImmediatelyWithoutFailover() throws Exception {
+        Path started = tempDir.resolve("backoff.started");
+        String transientA = """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo "$2" >> "%1$s/a.calls"
+                touch "%2$s"
+                echo 'read ECONNRESET: connection reset by peer' >&2
+                exit 1
+                """.formatted(tempDir, started);
+        Fixture f = new Fixture(tempDir, transientA, okScript("b-ok"), 2, 5_000L, Duration.ofSeconds(20), true);
+        Map<String, ModelOptions> options = Map.of("a", new ModelOptions("m1", null, List.of("m2")));
+
+        var resultRef = new java.util.concurrent.atomic.AtomicReference<ExecutionResult>();
+        var interruptedAfter = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread worker = new Thread(() -> {
+            ExecutionResult res = f.run(true, options);
+            resultRef.set(res);
+            interruptedAfter.set(Thread.currentThread().isInterrupted());
+        });
+
+        worker.start();
+        awaitCondition(() -> f.uiOutput().contains("同一 CLI 重试 1/")
+                && worker.getState() == Thread.State.TIMED_WAITING, Duration.ofSeconds(5));
+        worker.interrupt();
+        worker.join(3_000L);
+        assertThat(worker.isAlive()).isFalse();
+
+        ExecutionResult res = resultRef.get();
+        assertThat(res).isNotNull();
+        assertThat(res.isSuccess()).isFalse();
+        assertThat(res.failureKind()).isEqualTo(FailureKind.CANCELLED);
+        assertThat(res.stderr()).contains("retry backoff");
+        assertThat(res.failoverTrail()).containsExactly("a:retry1", "a:cancelled");
+        assertThat(interruptedAfter.get()).isTrue();
+        assertThat(f.calls("a")).containsExactly("m1");
+        assertThat(f.calls("b")).isEmpty();
+    }
+
+    private static void awaitCondition(java.util.function.BooleanSupplier condition, Duration timeout)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("Timed out waiting for condition");
+            }
+            Thread.sleep(10L);
+        }
+    }
+
     // --- fixtures --------------------------------------------------------------------------
 
     private Fixture fixture(String scriptA, String scriptB) throws Exception {
@@ -307,7 +439,11 @@ class FailoverModelChainAndRetryTest {
     }
 
     private Fixture fixture(String scriptA, String scriptB, int retries, Duration timeout) throws Exception {
-        return new Fixture(tempDir, scriptA, scriptB, retries, timeout);
+        return new Fixture(tempDir, scriptA, scriptB, retries, 0L, timeout, true);
+    }
+
+    private Fixture singleWorkerFixture(String scriptA) throws Exception {
+        return new Fixture(tempDir, scriptA, null, 2, 0L, Duration.ofSeconds(20), false);
     }
 
     private String modelScript(String failingModels, String stderr) {
@@ -344,27 +480,48 @@ class FailoverModelChainAndRetryTest {
         final CooldownStore cooldowns;
         final WorkerFailureStore failures;
         final FailoverExecutor failover;
+        final ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
 
         Fixture(Path dir, String scriptA, String scriptB, int retries, Duration timeout) throws Exception {
+            this(dir, scriptA, scriptB, retries, 0L, timeout, true);
+        }
+
+        Fixture(
+                Path dir,
+                String scriptA,
+                String scriptB,
+                int retries,
+                long backoffMs,
+                Duration timeout,
+                boolean includeB
+        ) throws Exception {
             this.dir = dir;
             Path binA = write(dir.resolve("a-cli"), scriptA);
-            Path binB = write(dir.resolve("b-cli"), scriptB);
             AgentSpec a = spec("a", "vendor-a", binA, 100);
-            AgentSpec b = spec("b", "vendor-b", binB, 40);
+            List<AgentSpec> specs = new java.util.ArrayList<>();
+            specs.add(a);
+            if (includeB) {
+                Path binB = write(dir.resolve("b-cli"), scriptB);
+                specs.add(spec("b", "vendor-b", binB, 40));
+            }
             this.cooldowns = new CooldownStore(dir.resolve("cooldowns.json"));
             this.failures = new WorkerFailureStore(dir.resolve("worker-failures.json"), 5, 3, 600,
                     () -> Instant.now().getEpochSecond());
-            AgentRegistry registry = new AgentRegistry(cooldowns, List.of(a, b), List.of(dir));
+            AgentRegistry registry = new AgentRegistry(cooldowns, specs, List.of(dir));
             this.failover = new FailoverExecutor(
                     new StrengthRouter(registry, failures),
                     new CliRunner(registry),
                     cooldowns,
-                    new ConsoleUi(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                    new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8),
                             false, false, false),
                     failures,
                     retries,
-                    0L);
+                    backoffMs);
             this.timeout = timeout;
+        }
+
+        String uiOutput() {
+            return uiOut.toString(StandardCharsets.UTF_8);
         }
 
         private final Duration timeout;

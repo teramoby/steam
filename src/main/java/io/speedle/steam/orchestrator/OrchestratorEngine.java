@@ -718,7 +718,7 @@ public final class OrchestratorEngine {
         }
     }
 
-    private List<TaskExecutionRecord> executeDagWaves(
+    List<TaskExecutionRecord> executeDagWaves(
             List<TaskNode> tasks,
             WorktreeManager.GitContext gitCtx,
             String runId,

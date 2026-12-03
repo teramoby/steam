@@ -28,6 +28,8 @@ import picocli.CommandLine.Spec;
 public final class PatrolCommand implements Callable<Integer> {
     private static final ObjectMapper JSON = new ObjectMapper().registerModule(new JavaTimeModule())
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    static final String GIT_SCOPE_FOOTER =
+            "scope: Git checks skipped (worktree registration and merge-queue head checks did not run)";
 
     @Spec CommandSpec spec;
     @ParentCommand SteamCommand parent;
@@ -84,15 +86,17 @@ public final class PatrolCommand implements Callable<Integer> {
                     if (!actionable) {
                         out.println(prefix + "patrol: nothing to do");
                     } else {
-                        var top = report.findings().stream().limit(maxLines).toList();
+                        // The degraded scope applies to the whole snapshot, so it gets its own footer line
+                        // within the cap instead of riding on whichever finding happens to sort first.
+                        boolean footer = maxLines > 1 && Boolean.FALSE.equals(report.summary().get("gitResolved"));
+                        var top = report.findings().stream().limit(footer ? maxLines - 1 : maxLines).toList();
                         for (int i = 0; i < top.size(); i++) {
                             var f = top.get(i);
-                            String scope = i == 0 && Boolean.FALSE.equals(report.summary().get("gitResolved"))
-                                    ? " (Git checks skipped)" : "";
                             out.println(TerminalText.sanitize((i == 0 ? prefix : "") + f.severity() + " ["
                                     + f.category() + "] " + f.subject() + ": " + f.message()
-                                    + " — " + f.suggestedAction() + scope));
+                                    + " — " + f.suggestedAction()));
                         }
+                        if (footer) out.println(GIT_SCOPE_FOOTER);
                     }
                 }
                 out.flush();

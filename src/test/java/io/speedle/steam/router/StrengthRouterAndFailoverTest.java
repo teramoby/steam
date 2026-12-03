@@ -289,12 +289,12 @@ class StrengthRouterAndFailoverTest {
                 );
             }
         };
+        ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
         FailoverExecutor failover = new FailoverExecutor(
                 new StrengthRouter(registry),
                 runner,
                 store,
-                new ConsoleUi(new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8),
-                        false, false, false)
+                new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8), false, false, false)
         );
 
         ExecutionResult failed = failover.executeWithFailover(
@@ -310,6 +310,11 @@ class StrengthRouterAndFailoverTest {
         assertThat(failed.agentId()).isEqualTo("first");
         assertThat(failed.failoverTrail()).containsExactly("first:rate_limited");
         assertThat(calls.get()).isEqualTo(1);
+
+        String uiText = uiOut.toString(StandardCharsets.UTF_8);
+        assertThat(uiText)
+                .contains("执行已取消，停止后续自动切换")
+                .doesNotContain("自动切换至", "[second]", "熔断冷却");
 
         long now = Instant.now().getEpochSecond();
         CooldownEntry cooled = store.activeFor("first", now).orElseThrow();

@@ -221,6 +221,7 @@ public final class WorktreeManager {
                     // A content-changing advance on top of the verified head already contains the checked
                     // commit; never roll it back or reset over it, and report it accurately (also on retry).
                     if (isContentChangingDescendant(repo, verifiedSha, mergedSha)) {
+                        reattachIfDetachedAt(repo, baseWorktree, baseBranch, mergedTarget, mergedSha);
                         return advancedPastVerified(baseWorktree, verifiedSha, mergedSha);
                     }
                     // A hook or concurrent writer may advance the base on top of the verified head with
@@ -306,6 +307,25 @@ public final class WorktreeManager {
     private boolean isContentChangingDescendant(Path repo, String verifiedSha, String sha) {
         return sha != null && !sha.isBlank() && !verifiedSha.equals(sha)
                 && containsCommit(repo, verifiedSha, sha) && !treesEqual(repo, verifiedSha, sha);
+    }
+
+    /**
+     * Re-attaches a base worktree HEAD that a hook detached exactly at {@code mergedSha}, but only while
+     * the branch still points there. Uses {@code symbolic-ref} alone, so the index, working tree and refs
+     * are left untouched; failures are ignored because the caller already holds the item.
+     */
+    private void reattachIfDetachedAt(Path repo, Path baseWorktree, String baseBranch, CmdOut mergedTarget,
+                                      String mergedSha) {
+        if (mergedTarget.exitCode == 0 || !isHexObjectId(mergedSha)) return;
+        String baseRef = "refs/heads/" + baseBranch;
+        try {
+            if (runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD")).exitCode == 0) return;
+            if (!mergedSha.equals(currentHeadSha(baseWorktree))) return;
+            if (!mergedSha.equals(localBranchHead(repo, baseBranch).orElse(null))) return;
+            runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef));
+        } catch (RuntimeException ignored) {
+            // Best effort: the held result already tells the user to inspect the base worktree.
+        }
     }
 
     private MergeResult advancedPastVerified(Path baseWorktree, String verifiedSha, String newerSha) {

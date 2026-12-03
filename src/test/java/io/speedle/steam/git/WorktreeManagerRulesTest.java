@@ -69,6 +69,43 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void trustedTreeResolutionRejectsAbsoluteLinkTarget() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-abs"));
+        initRepo(repo);
+        Path steam = Files.createDirectories(repo.resolve(".steam"));
+        try {
+            Files.createSymbolicLink(steam.resolve("abs.md"), Path.of("/etc/passwd"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        git(repo, "add", ".steam");
+        git(repo, "commit", "-m", "add absolute link");
+
+        assertThat(new WorktreeManager().showResolvedFileAtRef(repo, "HEAD", ".steam/abs.md")).isEmpty();
+    }
+
+    @Test
+    void trustedTreeResolutionRejectsEscapeThroughSymlinkedDirectory() throws Exception {
+        Path repo = Files.createDirectories(tempDir.resolve("repo-dirlink"));
+        initRepo(repo);
+        Path nested = Files.createDirectories(repo.resolve("nested"));
+        Path steam = Files.createDirectories(repo.resolve(".steam"));
+        try {
+            Files.createSymbolicLink(nested.resolve("escape.md"), Path.of("../../outside.md"));
+            Files.createSymbolicLink(steam.resolve("linked"), Path.of("../nested"));
+        } catch (UnsupportedOperationException | IOException ex) {
+            Assumptions.assumeTrue(false, "symlinks not supported: " + ex);
+        }
+        Files.writeString(tempDir.resolve("outside.md"), "outside\n", StandardCharsets.UTF_8);
+        git(repo, "add", "nested", ".steam");
+        git(repo, "commit", "-m", "add directory link");
+
+        WorktreeManager mgr = new WorktreeManager();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", ".steam/linked/escape.md")).isEmpty();
+        assertThat(mgr.showResolvedFileAtRef(repo, "HEAD", "nested/escape.md")).isEmpty();
+    }
+
+    @Test
     void trustedTreeResolutionFailsClosedOnNullRootOrPath() {
         WorktreeManager.BoundedGitRunner noGit = (cwd, args, limit) -> {
             throw new AssertionError("Git must not run: " + args);

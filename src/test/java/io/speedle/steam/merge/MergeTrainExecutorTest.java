@@ -74,6 +74,27 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void detachedBaseHeadAfterMergeRollsBackBaseRefAndHoldsItem() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Detach the base worktree HEAD after the fast-forward while refs/heads/main stays advanced.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "git checkout -q --detach\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("after merge"));
+        assertEquals(base, command("rev-parse", "refs/heads/main"));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
     void successfulGitMergeDequeuesWhenBaseAdvancesToDescendantOfVerifiedHead() throws Exception {
         branch("feature", "feature.txt", "reviewed\n");
         train.enqueue("feature", "main", false, null);

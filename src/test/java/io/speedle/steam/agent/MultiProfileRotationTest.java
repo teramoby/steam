@@ -281,7 +281,9 @@ class MultiProfileRotationTest {
                  {"id":"claude-bedrock","executable":"claude","env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}]""";
         Map<String, AgentSpec> merged = mergedBuiltIns(null, project);
 
-        assertThat(merged).doesNotContainKey("claude-bedrock");
+        assertThat(merged).doesNotContainKeys("claude-bedrock", "gemini-vertex", "vertex");
+        // The project file must not introduce any profile id beyond the built-in registry.
+        assertThat(merged.keySet()).containsExactlyInAnyOrderElementsOf(mergedBuiltIns(null, null).keySet());
         for (String id : List.of("claude", "gemini", "agy")) {
             AgentSpec spec = merged.get(id);
             assertThat(spec.env()).as(id).isEmpty();

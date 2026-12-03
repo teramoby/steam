@@ -216,6 +216,14 @@ public final class WorktreeManager {
                     if (mergedTarget.exitCode != 0 || !baseRef.equals(trimmed(mergedTarget.stdout))
                             || mergedSha == null
                             || !(verifiedSha.equals(mergedSha) || containsCommit(repo, verifiedSha, mergedSha))) {
+                        // Held items must not stay integrated: if the base ref was left at the verified
+                        // head (e.g. a hook detached or switched HEAD), compare-and-swap it back. The CAS
+                        // is a no-op when a concurrent writer already moved the ref elsewhere.
+                        String rollbackOld = (mergedSha != null && !mergedSha.isBlank()) ? mergedSha : verifiedSha;
+                        if (rollbackOld.equals(verifiedSha)) {
+                            runGit(repo, List.of("update-ref", "-m", "steam queue rollback",
+                                    baseRef, baseSha, rollbackOld));
+                        }
                         return new MergeResult(false, "Base checkout does not match the verified head after merge");
                     }
                 }

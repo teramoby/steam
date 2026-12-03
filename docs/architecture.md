@@ -58,6 +58,12 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 4. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, the branch stays for manual inspection.
 5. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
 
+### Mid-run task inbox
+
+Executable DAG runs publish their ID in `<workspace>/.steam/runs/latest-run.txt` once task IDs are available. From another terminal in the same workspace, `steam tell <taskId> <message>` adds a numbered directive, and `steam inbox [taskId]` shows directives, acknowledgments and pending counts. Both accept `--run <runId>` and `--json`; `/tell` and `/inbox` use the latest run in the REPL. `steam race` does not use task inboxes.
+
+The task inbox is `<runId>/<taskId>.inbox.md` under `.steam/runs/`. A JVM mutex and file lock serialize writes, and atomic replacement lets readers see only whole snapshots. Workers check the file at task, commit and finish checkpoints. Newer directives override earlier task requirements, not worker guardrails. Workers append `ACK <seq> <UTC-ISO> <summary>` to `<taskId>.inbox-ack.md`, or report exact ACK lines in stdout if the sandbox denies the write. Steam follows a completed CODE round with a bounded revision when directives remain pending; it never interrupts a running worker to deliver one. A task with unresolved directives is not integrated, and the run summary reports ACK and pending counts.
+
 ## Safety notes
 
 Agent CLIs run non-interactively, and Workers need write access. Worktrees isolate local files only. They do not stop a command that touches a remote, such as `git push`. Run Steam only in repositories and with credentials that you trust it to use. Steam sets `GIT_TERMINAL_PROMPT=0` and `NO_COLOR=1` for child processes and removes `CLAUDECODE` so that Claude Code can be started from inside another Claude Code session. Agent execution, version probes, git subprocesses and terminal size probing omit `DEEPSEEK_API_KEY` from the child environment, while the parent process retains it for intake. Workers backed by DeepSeek need their own independently scoped configuration.

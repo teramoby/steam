@@ -150,6 +150,62 @@ class WorktreeAndOrchestratorTest {
     }
 
     @Test
+    void deliversMidRunDirectiveInAnotherCodeRoundBeforeIndependentReview() throws Exception {
+        Path repo = Files.createDirectory(tempDir.resolve("inbox-repo"));
+        initRepo(repo);
+        Path waiting = tempDir.resolve("waiting");
+        Path release = tempDir.resolve("release");
+        Path coder = writeExecutable(tempDir.resolve("inbox-coder"), """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                if printf '%%s' "$prompt" | grep -q 'UNACKNOWLEDGED DIRECTIVES TO ADDRESS'; then
+                  printf '%%s' "$prompt" | grep -q '1. Include the final header' || exit 1
+                  test -f result.txt || exit 1
+                  printf 'FINAL HEADER\\n' >> result.txt
+                  printf 'ACK 1 2026-01-01T00:00:00Z Added header\\n'
+                else
+                  printf '%%s' "$prompt" | grep -q 'before commits, and before finishing' || exit 1
+                  printf '%%s' "$prompt" | grep -q 'task-1.inbox-ack.md' || exit 1
+                  printf 'first round\\n' > result.txt
+                  touch "%s"
+                  until test -f "%s"; do sleep 0.05; done
+                fi
+                """.formatted(waiting, release));
+        Path reviewer = writeExecutable(tempDir.resolve("inbox-reviewer"), """
+                #!/bin/sh
+                prompt=$(/bin/cat)
+                printf '%s' "$prompt" | grep -q 'Coordinator directives' || exit 1
+                printf '%s' "$prompt" | grep -q '+FINAL HEADER' || exit 1
+                echo '{"decision":"APPROVE","summary":"Reviewed final header","issues":[]}'
+                """);
+        AgentSpec alpha = agent("alpha", "vendor-a", coder, Map.of(TaskPhase.CODE, 99));
+        AgentSpec beta = agent("beta", "vendor-b", reviewer, Map.of(TaskPhase.REVIEW, 99));
+        var engine = engine(repo, tempDir.resolve("inbox-cooldowns.json"), alpha, beta);
+        var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, true, true,
+                1, 1, 2, true, Duration.ofSeconds(10));
+        var store = new TaskInboxStore(repo);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var future = pool.submit(() -> engine.run("Implement result", List.of(), opts));
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (Files.notExists(waiting) && !future.isDone() && System.nanoTime() < deadline) {
+                    Thread.sleep(20);
+                }
+                assertThat(waiting).exists();
+                store.append(store.resolveRunId(null), "task-1", "Include the final header");
+            } finally {
+                Files.createFile(release);
+            }
+            var outcome = future.get(15, TimeUnit.SECONDS);
+            assertThat(outcome.allSucceeded()).isTrue();
+            assertThat(record(outcome, "task-1").failoverTrail()).containsExactly("alpha:ok", "alpha:ok", "beta:ok");
+            assertThat(outcome.finalAnswer()).contains("1 ACKed, 0 pending");
+        }
+        assertThat(repo.resolve("result.txt")).content().isEqualTo("first round\nFINAL HEADER\n");
+        assertCleanRepo(repo);
+    }
+
+    @Test
     void raceMergesJudgeSelectedWinnerAndLeavesCleanStatus() throws Exception {
         Path repo = tempDir.resolve("race-repo");
         Files.createDirectories(repo);

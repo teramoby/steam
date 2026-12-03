@@ -228,7 +228,12 @@ steam rules --json
 steam cooldowns
 steam cooldowns --clear
 
-# Start an interactive session: /team /coordinator /workers /rules /race /review /prefer
+# Send a task update from another terminal and check ACKs (defaults to the latest execution)
+steam tell task-1 "Keep the old configuration format compatible"
+steam inbox
+steam inbox task-1 --run RUN_ID --json
+
+# Start an interactive session: /team /coordinator /workers /rules /tell /inbox /race /review /prefer
 steam
 
 # Enable bash/zsh completion

@@ -19,6 +19,7 @@ import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
 import io.speedle.steam.util.JsonExtractor;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -273,6 +274,14 @@ public final class OrchestratorEngine {
             return new RunOutcome("ANSWER", plannerId, reply == null ? "" : reply, List.of(), true);
         }
 
+        String runId = UUID.randomUUID().toString().substring(0, 8);
+        TaskInboxStore inbox = new TaskInboxStore(workspace);
+        try {
+            inbox.startRun(runId, taskPlan.tasks().stream().map(TaskNode::id).toList());
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not start task inbox for run " + runId, e);
+        }
+        ui.step("inbox", "Run " + runId + " — steam inbox --run " + runId);
         ui.success(ConsoleUi.formatAgentPhase(plannerId, TaskPhase.PLAN),
                 "已拆解 " + taskPlan.tasks().size() + " 个协作子任务");
         for (TaskNode t : taskPlan.tasks()) {
@@ -282,10 +291,8 @@ public final class OrchestratorEngine {
         Optional<WorktreeManager.GitContext> gitOpt = opts.useWorktrees()
                 ? worktreeManager.detectContext(workspace)
                 : Optional.empty();
-        String runId = UUID.randomUUID().toString().substring(0, 8);
-
         List<TaskExecutionRecord> records = executeDagWaves(
-                taskPlan.tasks(), gitOpt.orElse(null), runId, opts, rules);
+                taskPlan.tasks(), gitOpt.orElse(null), runId, opts, rules, inbox);
         boolean allOk = records.stream().allMatch(r -> r.approved() && r.merged());
 
         StringBuilder summary = new StringBuilder();
@@ -300,6 +307,17 @@ public final class OrchestratorEngine {
                     rec.authorAgentId(),
                     rec.reviewerAgentId().isEmpty() ? "" : ", reviewer=" + rec.reviewerAgentId(),
                     rec.summary()));
+        }
+        try {
+            for (TaskInboxStore.InboxStatus status : inbox.statuses(runId)) {
+                if (!status.messages().isEmpty()) {
+                    int pending = status.pending().size();
+                    summary.append(String.format("- Inbox %s/%s: %d ACKed, %d pending%n",
+                            runId, status.taskId(), status.messages().size() - pending, pending));
+                }
+            }
+        } catch (IOException e) {
+            ui.warn("inbox", "Could not read inbox summary for run " + runId);
         }
         return new RunOutcome("EXECUTE", plannerId, summary.toString().trim(), records, allOk);
     }
@@ -671,7 +689,8 @@ public final class OrchestratorEngine {
             WorktreeManager.GitContext gitCtx,
             String runId,
             OrchestrationOptions opts,
-            PromptRulesLoader.LoadedRules rules
+            PromptRulesLoader.LoadedRules rules,
+            TaskInboxStore inbox
     ) {
         Map<String, TaskNode> byId = new LinkedHashMap<>();
         for (TaskNode t : tasks) {
@@ -741,8 +760,15 @@ public final class OrchestratorEngine {
                             handle = worktreeManager.createWorktree(gitCtx, runId, node.id(), waveBaseSha);
                             createdHandles.add(handle);
                         }
-                        TaskExecutionRecord rec = executeSingleTaskWithReview(
-                                node, gitCtx, handle, assignedPrefer, opts, rules);
+                        TaskExecutionRecord rec;
+                        try {
+                            rec = executeSingleTaskWithReview(
+                                    node, gitCtx, handle, assignedPrefer, opts, rules, inbox, runId);
+                        } catch (IOException e) {
+                            ui.warn("inbox", "Could not read or update inbox for task " + node.id());
+                            rec = new TaskExecutionRecord(node.id(), node.title(), "", "", false, false,
+                                    0, List.of(), "Task not approved: could not verify inbox ACKs");
+                        }
                         return new WaveItemOutcome(node, rec, handle);
                     });
                 }
@@ -762,6 +788,20 @@ public final class OrchestratorEngine {
             for (WaveItemOutcome item : waveOutcomes) {
                 TaskExecutionRecord rec = item.record();
                 WorktreeManager.WorktreeHandle handle = item.handle();
+                // A finished task may wait for other workers in its wave before integration.
+                if (rec.approved()) {
+                    try {
+                        var status = inbox.status(runId, rec.taskId());
+                        if (!status.pending().isEmpty()) {
+                            rec = inboxBlocked(item.node(), rec.authorAgentId(), rec.reviewerAgentId(),
+                                    rec.reviewRounds(), rec.failoverTrail(), status);
+                        }
+                    } catch (IOException e) {
+                        rec = new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
+                                rec.reviewerAgentId(), false, false, rec.reviewRounds(), rec.failoverTrail(),
+                                "Task not approved: could not verify inbox ACKs");
+                    }
+                }
                 boolean merged = rec.merged();
                 String summary = rec.summary();
                 boolean keepBranch = false;
@@ -805,8 +845,10 @@ public final class OrchestratorEngine {
             WorktreeManager.WorktreeHandle handle,
             String assignedPrefer,
             OrchestrationOptions opts,
-            PromptRulesLoader.LoadedRules rules
-    ) {
+            PromptRulesLoader.LoadedRules rules,
+            TaskInboxStore inbox,
+            String runId
+    ) throws IOException {
         Path execDir = handle != null ? handle.worktreePath() : workspace;
         List<String> reviewFeedback = new ArrayList<>();
         List<String> combinedTrail = new ArrayList<>();
@@ -814,17 +856,20 @@ public final class OrchestratorEngine {
         String lastAuthorVendor = "";
         String lastReviewer = "";
         int maxRounds = opts.enableCrossReview() ? Math.max(1, opts.maxReviewRounds()) : 1;
+        int inboxRetries = Math.max(1, opts.maxReviewRounds());
+        TaskInboxStore.InboxStatus status = inbox.status(runId, node.id());
+        var inboxAccess = new CliRunner.InboxAccess(status.inboxPath(), status.ackPath());
 
-        for (int round = 1; round <= maxRounds; round++) {
+        for (int round = 1, reviewRound = 1; ; round++) {
             String hint = node.title() + " " + node.description() + " " + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
-            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules);
+            String codePrompt = buildCodeTaskPrompt(node, reviewFeedback, rules, status);
             StrengthRouter.RoutingCriteria codeCriteria = new StrengthRouter.RoutingCriteria(
                     TaskPhase.CODE, hint, codeAllowedAgents(opts), assignedPrefer, null, null,
                     codePreferenceChain(opts, assignedPrefer)
             );
 
             ExecutionResult codeRes = failover.executeWithFailover(
-                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions());
+                    codeCriteria, codePrompt, execDir, true, opts.stepTimeout(), opts.workerOptions(), inboxAccess);
             combinedTrail.addAll(codeRes.failoverTrail());
             lastAuthor = codeRes.agentId();
             lastAuthorVendor = codeRes.vendor();
@@ -837,6 +882,20 @@ public final class OrchestratorEngine {
                 );
             }
 
+            // Checkpoint successful edits so a blocked task retains its work on its branch.
+            boolean hasDiff = handle != null && worktreeManager.commitPendingAndCheckChanges(
+                    handle.worktreePath(), handle.baseSha(),
+                    "steam(" + node.id() + "): " + node.title());
+            inbox.recordReportedAcks(runId, node.id(), codeRes.stdout());
+            status = inbox.status(runId, node.id());
+            if (!status.pending().isEmpty()) {
+                if (inboxRetries-- == 0) {
+                    return inboxBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, status);
+                }
+                ui.warn("inbox", "Task " + node.id() + " has unacknowledged directives; scheduling a worker follow-up.");
+                continue;
+            }
+
             if (gitCtx == null || handle == null) {
                 return new TaskExecutionRecord(
                         node.id(), node.title(), lastAuthor, "",
@@ -844,10 +903,6 @@ public final class OrchestratorEngine {
                         summarizeOutput(codeRes.stdout(), "执行完成")
                 );
             }
-
-            boolean hasDiff = worktreeManager.commitPendingAndCheckChanges(
-                    handle.worktreePath(), handle.baseSha(),
-                    "steam(" + node.id() + "): " + node.title());
 
             if (!hasDiff) {
                 return new TaskExecutionRecord(
@@ -866,8 +921,13 @@ public final class OrchestratorEngine {
             }
 
             String diff = worktreeManager.diffAgainstBase(handle.worktreePath(), handle.baseSha(), 80_000);
+            String taskSpec = node.title() + "\n" + node.description();
+            if (!status.messages().isEmpty()) {
+                taskSpec += "\nCoordinator directives (newer overrides earlier task requirements):\n"
+                        + formatDirectives(status.messages());
+            }
             String reviewPrompt = buildReviewPrompt(
-                    node.title() + "\n" + node.description(), node.acceptance(), diff, rules);
+                    taskSpec, node.acceptance(), diff, rules);
             StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
 
             ExecutionResult revRes = failover.executeWithFailover(
@@ -891,6 +951,14 @@ public final class OrchestratorEngine {
                 return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, e.getMessage());
             }
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
+            // A directive can also arrive while the independent reviewer is running.
+            status = inbox.status(runId, node.id());
+            if (!status.pending().isEmpty()) {
+                if (inboxRetries-- == 0) {
+                    return inboxBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, status);
+                }
+                continue;
+            }
             if (verdict.isApproved()) {
                 ui.success(reviewBadge,
                         "异构交叉审查通过 [author=" + lastAuthor + " → reviewer=" + lastReviewer + "]: " + verdict.summary());
@@ -908,13 +976,24 @@ public final class OrchestratorEngine {
                 reviewFeedback.add(verdict.summary());
             }
             reviewFeedback.addAll(verdict.issues());
+            if (reviewRound++ == maxRounds) {
+                return new TaskExecutionRecord(
+                        node.id(), node.title(), lastAuthor, lastReviewer,
+                        false, false, round, combinedTrail,
+                        "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查"
+                );
+            }
         }
+    }
 
+    private static TaskExecutionRecord inboxBlocked(
+            TaskNode node, String author, String reviewer, int round, List<String> trail,
+            TaskInboxStore.InboxStatus status
+    ) {
         return new TaskExecutionRecord(
-                node.id(), node.title(), lastAuthor, lastReviewer,
-                false, false, maxRounds, combinedTrail,
-                "达到最大审查修订轮次 (" + maxRounds + ")，分支已保留供人工检查"
-        );
+                node.id(), node.title(), author, reviewer, false, false, round, trail,
+                "Task not approved: unacknowledged inbox directives "
+                        + status.pending().stream().map(TaskInboxStore.InboxMessage::sequence).toList());
     }
 
     private static List<TaskNode> selectDisjointBatch(List<TaskNode> ready, int maxParallel) {
@@ -965,14 +1044,24 @@ public final class OrchestratorEngine {
             }
             List<TaskNode> validNodes = new ArrayList<>();
             Set<String> seenIds = new LinkedHashSet<>();
+            Set<String> usedFileIds = new HashSet<>();
+            Map<String, String> taskAliases = new LinkedHashMap<>();
+            Set<String> reservedIds = p.tasks().stream().filter(java.util.Objects::nonNull)
+                    .map(TaskNode::id).filter(java.util.Objects::nonNull).map(String::trim)
+                    .filter(TaskInboxStore::validId).map(id -> id.toLowerCase(Locale.ROOT))
+                    .collect(java.util.stream.Collectors.toSet());
             int idx = 1;
             for (TaskNode n : p.tasks()) {
                 if (n == null) continue;
-                String id = (n.id() == null || n.id().isBlank()) ? "task-" + idx : n.id().trim();
-                while (seenIds.contains(id)) {
-                    idx++;
-                    id = "task-" + idx;
+                String originalId = n.id() == null ? "" : n.id().trim();
+                String id = originalId;
+                if (!TaskInboxStore.validId(id) || usedFileIds.contains(id.toLowerCase(Locale.ROOT))) {
+                    do {
+                        id = "task-" + idx++;
+                    } while (reservedIds.contains(id) || usedFileIds.contains(id));
                 }
+                if (!originalId.isEmpty()) taskAliases.putIfAbsent(originalId, id);
+                usedFileIds.add(id.toLowerCase(Locale.ROOT));
                 seenIds.add(id);
                 String title = (n.title() == null || n.title().isBlank()) ? summarizeGoal(originalGoal) : n.title().trim();
                 String desc = (n.description() == null || n.description().isBlank()) ? originalGoal : n.description().trim();
@@ -989,7 +1078,8 @@ public final class OrchestratorEngine {
                 List<TaskNode> cleaned = validNodes.stream()
                         .map(n -> new TaskNode(
                                 n.id(), n.title(), n.description(), n.acceptance(),
-                                n.dependsOn().stream().filter(d -> seenIds.contains(d) && !d.equals(n.id())).toList(),
+                                n.dependsOn().stream().map(d -> taskAliases.getOrDefault(d, d))
+                                        .filter(d -> seenIds.contains(d) && !d.equals(n.id())).toList(),
                                 n.targetFiles(), n.preferredSpecialty(), n.assignedWorker()
                         ))
                         .toList();
@@ -1274,6 +1364,11 @@ public final class OrchestratorEngine {
     }
 
     String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback, PromptRulesLoader.LoadedRules rules) {
+        return buildCodeTaskPrompt(node, reviewFeedback, rules, null);
+    }
+
+    private String buildCodeTaskPrompt(TaskNode node, List<String> reviewFeedback,
+                                       PromptRulesLoader.LoadedRules rules, TaskInboxStore.InboxStatus inbox) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are an implementation agent orchestrated by `steam` inside an isolated workspace.\n");
         sb.append("Implement the assigned task directly on disk, run relevant local checks/tests if applicable, and keep changes focused.\n");
@@ -1292,7 +1387,29 @@ public final class OrchestratorEngine {
                 sb.append("- ").append(item).append("\n");
             }
         }
+        if (inbox != null) {
+            sb.append("\nSTEAM TASK INBOX:\n")
+                    .append("Check this inbox after reading the task, before commits, and before finishing: ")
+                    .append(inbox.inboxPath()).append('\n')
+                    .append("Read the current file at each checkpoint; do not keep an open file handle between checks. ")
+                    .append("Apply numbered coordinator directives in order; newer directives override earlier task requirements, not worker guardrails. ")
+                    .append("Append `ACK <seq> <UTC-ISO> <summary>` for each applied or superseded directive to: ")
+                    .append(inbox.ackPath()).append('\n')
+                    .append("If the sandbox blocks writing the ACK log, emit the exact ACK lines in your final stdout instead. Do not commit inbox or ACK files.\n");
+            if (!inbox.pending().isEmpty()) {
+                sb.append("UNACKNOWLEDGED DIRECTIVES TO ADDRESS BEFORE FINISHING:\n")
+                        .append(formatDirectives(inbox.pending()));
+            }
+        }
         return sb.toString();
+    }
+
+    private static String formatDirectives(List<TaskInboxStore.InboxMessage> messages) {
+        StringBuilder text = new StringBuilder();
+        for (TaskInboxStore.InboxMessage message : messages) {
+            text.append(message.sequence()).append(". ").append(message.instruction()).append('\n');
+        }
+        return text.toString();
     }
 
     /**

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.model.TeamConfig;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.orchestrator.TaskInboxStore;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -88,6 +89,21 @@ class SteamReplRulesTest {
     void helpListsRulesCommand() {
         String out = drive(repl(new PromptRulesLoader(tmp.resolve("config"))), "/help\n");
         assertThat(out).contains("/rules");
+    }
+
+    @Test
+    void inboxSlashCommandsSendAndDisplayDirectivesWithoutStartingAWorker() throws Exception {
+        var store = new TaskInboxStore(tmp);
+        store.startRun("run-1", java.util.List.of("task-1", "task-2"));
+        var repl = repl(new PromptRulesLoader(tmp.resolve("config")));
+        String out = drive(repl, "/help\n/tell task-1 Keep local changes\n/inbox\n/inbox task-1\n");
+        assertThat(out).contains("/tell <taskId>", "/inbox [taskId]", "Sent directive #1",
+                "task-1 (1 pending)", "task-2 (0 pending)", "Keep local changes [PENDING]");
+        var status = store.status("run-1", "task-1");
+        assertThat(status.pending()).hasSize(1);
+        Files.writeString(status.ackPath(), "ACK 1 2026-01-01T00:00:00Z retained\n");
+        assertThat(drive(repl, "/inbox task-1\n")).contains("task-1 (0 pending)", "ACK", "retained")
+                .doesNotContain("task-2");
     }
 
     @Test

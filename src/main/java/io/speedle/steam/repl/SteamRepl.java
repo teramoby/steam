@@ -19,8 +19,10 @@ import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
 import io.speedle.steam.model.TeamConfig;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.orchestrator.TaskInboxStore;
 import io.speedle.steam.model.CoordinatorTurn;
 import io.speedle.steam.util.ConsoleUi;
+import io.speedle.steam.util.TaskInboxText;
 import io.speedle.steam.util.RagExtractor;
 import java.io.BufferedReader;
 import java.io.PrintStream;
@@ -49,7 +51,7 @@ import org.jline.terminal.TerminalBuilder;
  */
 public final class SteamRepl {
     private static final List<String> SLASH_COMMANDS = List.of(
-            "/help", "/agents", "/team", "/coordinator", "/workers",
+            "/help", "/agents", "/team", "/coordinator", "/workers", "/tell", "/inbox",
             "/rules", "/cooldowns", "/clear-cooldowns",
             "/prefer", "/ask", "/plan", "/direct", "/run", "/race", "/review", "/clear", "/quit"
     );
@@ -282,6 +284,11 @@ public final class SteamRepl {
         }
         if (input.equalsIgnoreCase("/help")) {
             printHelp();
+            return true;
+        }
+        String[] inboxCommand = input.split("\\s+", 3);
+        if (inboxCommand[0].equals("/tell") || inboxCommand[0].equals("/inbox")) {
+            handleInboxCommand(inboxCommand);
             return true;
         }
         if (input.equalsIgnoreCase("/clear")) {
@@ -767,6 +774,28 @@ public final class SteamRepl {
         }
     }
 
+    private void handleInboxCommand(String[] parts) {
+        boolean tell = parts[0].equals("/tell");
+        if ((tell && parts.length != 3) || (!tell && parts.length > 2)) {
+            ui.error("inbox", tell ? "Usage: /tell <taskId> <message>" : "Usage: /inbox [taskId]");
+            return;
+        }
+        var store = new TaskInboxStore(workspace);
+        try {
+            String runId = store.resolveRunId(null);
+            if (tell) {
+                Path path = store.inboxPath(runId, parts[1]);
+                var message = store.append(runId, parts[1], parts[2]);
+                System.out.println(TaskInboxText.sent(message.sequence(), path));
+            } else {
+                var statuses = parts.length == 1 ? store.statuses(runId) : List.of(store.status(runId, parts[1]));
+                System.out.print(TaskInboxText.format(runId, statuses));
+            }
+        } catch (java.io.IOException | IllegalArgumentException e) {
+            ui.error("inbox", TerminalText.sanitize(e.getMessage()));
+        }
+    }
+
     private static void printHelp() {
         System.out.println("""
                 可用交互命令:
@@ -777,6 +806,8 @@ public final class SteamRepl {
                   /run <目标>          不经 DeepSeek，经明确确认后交给 Coordinator 规划并执行
                   /race <难题或需求>   多 CLI 并行在独立 Worktree 竞速实现，由独立裁判择优合入
                   /review [baseRef]    对当前工作区未提交变更或指定基准运行独立代码审查
+                  /tell <taskId> <消息>  向最近一次运行的任务发送指令
+                  /inbox [taskId]      查看最近一次运行的指令、ACK 和待确认数量
                   /agents              查看本机已发现的 LLM CLI 与实时健康状态
                   /team                查看 Coordinator、故障转移链与 Workers 池（健康状态与特长分）
                   /coordinator <id|auto>  指定并保存 Coordinator（规划/探查/审查）到 .steam/team.json。auto 按 PLAN 特长选择

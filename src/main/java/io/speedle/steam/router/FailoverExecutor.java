@@ -54,6 +54,13 @@ public final class FailoverExecutor {
             Duration timeout,
             Map<String, ModelOptions> modelOptionsByAgent
     ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, modelOptionsByAgent, null);
+    }
+
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, boolean allowWrite,
+            Duration timeout, Map<String, ModelOptions> modelOptionsByAgent, CliRunner.InboxAccess inbox
+    ) {
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
             throw new IllegalStateException(
@@ -84,7 +91,8 @@ public final class FailoverExecutor {
                         allowWrite,
                         modelOptions,
                         timeout,
-                        ui.liveLineListener(spec.id(), progress)
+                        ui.liveLineListener(spec.id(), progress),
+                        inbox
                 );
             }
 

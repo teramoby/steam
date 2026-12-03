@@ -67,6 +67,16 @@ public final class CliRunner {
             AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
             ModelOptions options, Duration timeout, Consumer<String> liveLineListener
     ) {
+        return executeConfigured(spec, phase, prompt, workingDirectory, allowWrite, options, timeout,
+                liveLineListener, null);
+    }
+
+    public record InboxAccess(Path inboxPath, Path ackPath) {}
+
+    public ExecutionResult executeConfigured(
+            AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+            ModelOptions options, Duration timeout, Consumer<String> liveLineListener, InboxAccess inbox
+    ) {
         ProviderArguments selection = ProviderArguments.forOptions(spec, options);
         List<String> template = ProviderArguments.forTemplate(spec,
                 allowWrite ? spec.writeArgs() : spec.readOnlyArgs(), options);
@@ -85,7 +95,7 @@ public final class CliRunner {
         boolean worker = IsolationPolicy.isWorker(phase, allowWrite);
         String effectivePrompt = prompt;
         if (worker && prompt != null) {
-            effectivePrompt = IsolationPolicy.guardrailPreamble(spec) + prompt;
+            effectivePrompt = IsolationPolicy.guardrailPreamble(spec, inbox) + prompt;
         }
         String home = System.getProperty("user.home");
         String xdg = System.getenv("XDG_CONFIG_HOME");

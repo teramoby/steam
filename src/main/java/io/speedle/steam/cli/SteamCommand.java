@@ -20,8 +20,11 @@ import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
+import io.speedle.steam.orchestrator.TaskInboxStore;
 import io.speedle.steam.repl.SteamRepl;
 import io.speedle.steam.util.ConsoleUi;
+import io.speedle.steam.util.TaskInboxText;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -63,6 +66,8 @@ import picocli.CommandLine.Spec;
                 SteamCommand.RaceSubcommand.class,
                 SteamCommand.TeamSubcommand.class,
                 SteamCommand.RulesSubcommand.class,
+                SteamCommand.TellSubcommand.class,
+                SteamCommand.InboxSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
@@ -737,6 +742,88 @@ public final class SteamCommand implements Callable<Integer> {
             }
             System.out.println("Effective assembled rules:");
             System.out.println(TerminalText.sanitize(loaded.combinedText()));
+            return 0;
+        }
+    }
+
+    public static final class InboxOptions {
+        @Option(names = {"-C", "--cwd"}, description = "Workspace directory")
+        Path cwd;
+
+        @Option(names = "--run", description = "Run ID (defaults to the latest run)")
+        String runId;
+
+        @Option(names = "--json", description = "Output JSON")
+        boolean json;
+
+        TaskInboxStore store(CommandSpec spec) {
+            SteamCommand root = (SteamCommand) spec.root().userObject();
+            return new TaskInboxStore(cwd != null ? cwd : root.common.resolvedWorkspace());
+        }
+
+        boolean json(CommandSpec spec) {
+            return json || ((SteamCommand) spec.root().userObject()).common.json;
+        }
+    }
+
+    @Command(name = "tell", mixinStandardHelpOptions = true, description = "Send a directive to a task inbox")
+    public static final class TellSubcommand implements Callable<Integer> {
+        @Mixin InboxOptions options;
+        @Spec CommandSpec spec;
+        @Parameters(index = "0", paramLabel = "<taskId>")
+        String taskId;
+        @Parameters(index = "1..*", arity = "1..*", paramLabel = "<message>")
+        List<String> message;
+
+        @Override
+        public Integer call() throws IOException {
+            var store = options.store(spec);
+            String runId = store.resolveRunId(options.runId);
+            Path path = store.inboxPath(runId, taskId);
+            var sent = store.append(runId, taskId, String.join(" ", message));
+            var out = spec.commandLine().getOut();
+            out.println(options.json(spec) ? JSON.writeValueAsString(Map.of(
+                    "runId", runId, "taskId", taskId, "sequence", sent.sequence(),
+                    "timestampUtc", sent.timestampUtc().toString(), "inboxPath", path.toString()))
+                    : TaskInboxText.sent(sent.sequence(), path));
+            out.flush();
+            return 0;
+        }
+    }
+
+    @Command(name = "inbox", mixinStandardHelpOptions = true, description = "Show task directives, ACKs and pending counts")
+    public static final class InboxSubcommand implements Callable<Integer> {
+        @Mixin InboxOptions options;
+        @Spec CommandSpec spec;
+        @Parameters(index = "0", arity = "0..1", paramLabel = "<taskId>")
+        String taskId;
+
+        @Override
+        public Integer call() throws IOException {
+            var store = options.store(spec);
+            String runId = store.resolveRunId(options.runId);
+            var statuses = taskId == null ? store.statuses(runId) : List.of(store.status(runId, taskId));
+            var out = spec.commandLine().getOut();
+            if (options.json(spec)) {
+                var tasks = statuses.stream().map(status -> Map.of(
+                        "taskId", status.taskId(),
+                        "inboxPath", TerminalText.sanitize(status.inboxPath().toString()),
+                        "ackPath", TerminalText.sanitize(status.ackPath().toString()),
+                        "messages", status.messages().stream().map(message -> Map.of(
+                                "sequence", message.sequence(), "timestampUtc", message.timestampUtc().toString(),
+                                "instruction", TerminalText.sanitize(message.instruction()))).toList(),
+                        "acks", status.acks().values().stream()
+                                .sorted(Comparator.comparingInt(TaskInboxStore.InboxAck::sequence))
+                                .map(ack -> Map.of("sequence", ack.sequence(),
+                                        "timestampText", TerminalText.sanitize(ack.timestampText()),
+                                        "summary", TerminalText.sanitize(ack.summary()))).toList(),
+                        "pendingCount", status.pending().size())).toList();
+                out.println(JSON.writeValueAsString(Map.of("runId", runId, "tasks", tasks,
+                        "pendingCount", statuses.stream().mapToInt(s -> s.pending().size()).sum())));
+            } else {
+                out.print(TaskInboxText.format(runId, statuses));
+            }
+            out.flush();
             return 0;
         }
     }

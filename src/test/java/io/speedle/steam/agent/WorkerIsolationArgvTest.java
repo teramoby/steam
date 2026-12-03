@@ -180,13 +180,16 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
-    void promptOnlyAgentIgnoresCustomDenyEntriesInGuardrail() {
-        AgentSpec custom = new AgentSpec("kiro", "Kiro", "v", "kiro-cli", List.of(), List.of("-p"), null, null,
-                null, null, null, true, null, List.of("WebFetch"), List.of("curl *"), null, null);
+    void promptOnlyAgentsIgnoreCustomDenyEntriesInGuardrail() {
+        for (String id : List.of("kiro", "codex", "cursor", "dsh")) {
+            AgentSpec base = spec(id);
+            AgentSpec custom = base.withAddedDenials(List.of("WebFetch"), List.of("curl *"));
 
-        assertThat(IsolationPolicy.guardrailPreamble(custom))
-                .isEqualTo(IsolationPolicy.guardrailPreamble(spec("kiro")))
-                .doesNotContain("curl", "WebFetch");
+            assertThat(IsolationPolicy.guardrailPreamble(custom)).as(id)
+                    .isEqualTo(IsolationPolicy.guardrailPreamble(base))
+                    .doesNotContain("curl", "WebFetch");
+            assertThat(CliRunner.nativeDenyArguments(custom, "/h", null)).as(id).isEmpty();
+        }
     }
 
     @Test

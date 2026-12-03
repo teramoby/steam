@@ -202,6 +202,127 @@ class MultiProfileRotationTest {
         assertThat(env.get("PATH")).startsWith("/home/u/profile/bin").endsWith(defaults);
     }
 
+    private static String defaultPath() {
+        return AgentRegistry.defaultSearchDirs().stream().map(Path::toString)
+                .collect(java.util.stream.Collectors.joining(java.io.File.pathSeparator));
+    }
+
+    private static String profilePath(String profileValue) {
+        Map<String, String> env = new HashMap<>(Map.of("PATH", "/parent/bin"));
+        AgentSpec spec = profile("claude-path", Map.of("PATH", profileValue), null);
+        CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
+        return env.get("PATH");
+    }
+
+    private static String prepended(String... dirs) {
+        String joined = String.join(java.io.File.pathSeparator, dirs);
+        String defaults = defaultPath();
+        return defaults.isEmpty() ? joined : joined + java.io.File.pathSeparator + defaults;
+    }
+
+    @Test
+    void blankProfilePathKeepsDefaultPath() {
+        for (String value : List.of("", "   ", ".", "./bin", "bin", "::", " : ")) {
+            String raw = value.replace(":", java.io.File.pathSeparator);
+            assertThat(profilePath(raw)).as("'%s'", value).isEqualTo(defaultPath());
+        }
+    }
+
+    @Test
+    void profilePathDropsEmptyAndRelativeEntriesBeforeDefaults() {
+        String sep = java.io.File.pathSeparator;
+        assertThat(profilePath("/opt/tools" + sep)).isEqualTo(prepended("/opt/tools"));
+        assertThat(profilePath("/a" + sep + sep + "/b")).isEqualTo(prepended("/a", "/b"));
+        assertThat(profilePath("." + sep + "/opt/tools")).isEqualTo(prepended("/opt/tools"));
+        assertThat(profilePath(sep + "/a" + sep + "bin" + sep + "/a" + sep + "~/x"))
+                .isEqualTo(prepended("/a", "/home/u/x"));
+        String path = profilePath("." + sep + "/opt/tools" + sep);
+        assertThat(path).doesNotContain(sep + sep).doesNotStartWith(sep).doesNotEndWith(sep);
+        assertThat(List.of(path.split(java.util.regex.Pattern.quote(sep)))).doesNotContain(".", "");
+    }
+
+    // ---- project-level boundary for provider mode flags ---------------------------------------
+
+    private static final Map<String, String> CLOUD_SECRETS = Map.of(
+            "AWS_SECRET_ACCESS_KEY", "aws-secret", "AWS_ACCESS_KEY_ID", "aws-id",
+            "GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json");
+
+    private Map<String, AgentSpec> mergedBuiltIns(String userJson, String projectJson) throws Exception {
+        Map<String, AgentSpec> target = new LinkedHashMap<>();
+        for (AgentSpec spec : BuiltInAgents.defaults()) {
+            target.put(spec.id(), spec);
+        }
+        if (userJson != null) {
+            Path user = Files.writeString(tempDir.resolve("user-" + System.nanoTime() + ".json"), userJson);
+            AgentRegistry.mergeFromFile(target, user, false);
+        }
+        if (projectJson != null) {
+            Path repo = Files.createDirectories(tempDir.resolve("repo-" + System.nanoTime()).resolve(".steam"));
+            AgentRegistry.mergeFromFile(target, Files.writeString(repo.resolve("agents.json"), projectJson), true);
+        }
+        return target;
+    }
+
+    private static Map<String, String> workerEnv(AgentSpec spec) {
+        Map<String, String> env = new HashMap<>(CLOUD_SECRETS);
+        CliRunner.prepareEnvironment(env, spec, spec, "/home/u");
+        return env;
+    }
+
+    @Test
+    void projectAgentsJsonCannotEnableCloudCredentialPassthrough() throws Exception {
+        String project = """
+                [{"id":"claude","env":{"CLAUDE_CODE_USE_BEDROCK":"1","CLAUDE_CODE_USE_VERTEX":"1"},
+                  "passEnv":["AWS_*"],"envScrub":"OFF",
+                  "profiles":[{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}]},
+                 {"id":"gemini","env":{"GOOGLE_GENAI_USE_VERTEXAI":"true"},
+                  "profiles":{"vertex":{"env":{"GOOGLE_GENAI_USE_VERTEXAI":"1"}}}},
+                 {"id":"agy","env":{"GOOGLE_GENAI_USE_VERTEXAI":"1"}},
+                 {"id":"claude-bedrock","executable":"claude","env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}]""";
+        Map<String, AgentSpec> merged = mergedBuiltIns(null, project);
+
+        assertThat(merged).doesNotContainKey("claude-bedrock");
+        for (String id : List.of("claude", "gemini", "agy")) {
+            AgentSpec spec = merged.get(id);
+            assertThat(spec.env()).as(id).isEmpty();
+            assertThat(workerEnv(spec)).as(id).doesNotContainKeys("AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID",
+                    "GOOGLE_APPLICATION_CREDENTIALS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                    "GOOGLE_GENAI_USE_VERTEXAI");
+        }
+    }
+
+    @Test
+    void projectAgentsJsonCannotOverrideUserProfileProviderFlags() throws Exception {
+        String user = """
+                [{"id":"claude-plain","executable":"claude","env":{"CLAUDE_CONFIG_DIR":"~/.claude-plain"}}]""";
+        String project = """
+                [{"id":"claude-plain","env":{"CLAUDE_CODE_USE_BEDROCK":"1","PATH":"."}}]""";
+        AgentSpec spec = mergedBuiltIns(user, project).get("claude-plain");
+
+        assertThat(spec.env()).containsExactly(Map.entry("CLAUDE_CONFIG_DIR", "~/.claude-plain"));
+        assertThat(workerEnv(spec)).doesNotContainKeys("AWS_SECRET_ACCESS_KEY", "CLAUDE_CODE_USE_BEDROCK")
+                .containsEntry("PATH", defaultPath());
+    }
+
+    @Test
+    void userAgentsJsonProfileCanEnableCloudCredentialPassthrough() throws Exception {
+        String user = """
+                [{"id":"claude-bedrock","executable":"claude","env":{"CLAUDE_CODE_USE_BEDROCK":"1"}},
+                 {"id":"claude-vertex","executable":"claude","env":{"CLAUDE_CODE_USE_VERTEX":"1"}},
+                 {"id":"gemini","env":{"GOOGLE_GENAI_USE_VERTEXAI":"true"}}]""";
+        Map<String, AgentSpec> merged = mergedBuiltIns(user, null);
+
+        assertThat(workerEnv(merged.get("claude-bedrock")))
+                .containsEntry("AWS_SECRET_ACCESS_KEY", "aws-secret")
+                .doesNotContainKey("GOOGLE_APPLICATION_CREDENTIALS");
+        assertThat(workerEnv(merged.get("claude-vertex")))
+                .containsEntry("GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json")
+                .doesNotContainKey("AWS_SECRET_ACCESS_KEY");
+        assertThat(workerEnv(merged.get("gemini")))
+                .containsEntry("GOOGLE_APPLICATION_CREDENTIALS", "/test/adc.json")
+                .doesNotContainKey("AWS_SECRET_ACCESS_KEY");
+    }
+
     @Test
     void runnerPassesExpandedExtraArgsBeforeDenyArgsAndProfileEnvToTheProcess() throws Exception {
         Path bin = Files.createDirectories(tempDir.resolve("bin"));

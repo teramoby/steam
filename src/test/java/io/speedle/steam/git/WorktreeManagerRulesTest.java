@@ -76,6 +76,8 @@ class WorktreeManagerRulesTest {
 
         assertThat(WorktreeManager.showResolvedFileAtRef(null, "HEAD", "rules.md", noGit)).isEmpty();
         assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", null, noGit)).isEmpty();
+        assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, null, "rules.md", noGit)).isEmpty();
+        assertThat(WorktreeManager.showResolvedFileAtRef(tempDir, " ", "rules.md", noGit)).isEmpty();
         assertThat(new WorktreeManager().showResolvedFileAtRef(null, "HEAD", "rules.md")).isEmpty();
         assertThat(new WorktreeManager().showResolvedFileAtRef(tempDir, "HEAD", null)).isEmpty();
     }

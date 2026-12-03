@@ -167,6 +167,9 @@ public final class WorktreeManager {
     public MergeResult integrateQueueHead(Path repo, String branch, String reviewedSha, String baseBranch,
                                          String baseSha, WorktreeHandle verified, String verifiedSha)
             throws IOException {
+        if (baseBranch != null && baseBranch.startsWith("refs/heads/")) {
+            baseBranch = baseBranch.substring("refs/heads/".length());
+        }
         synchronized (gitMutationLock) {
             String baseRef = "refs/heads/" + baseBranch;
             CmdOut worktrees = runGit(repo, List.of("worktree", "list", "--porcelain", "-z"));
@@ -197,7 +200,7 @@ public final class WorktreeManager {
                         baseRef, verifiedSha, baseSha));
             } else {
                 CmdOut target = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
-                if (target.exitCode != 0 || !baseRef.equals(target.stdout.trim())
+                if (target.exitCode != 0 || !baseRef.equals(trimmed(target.stdout))
                         || !baseSha.equals(currentHeadSha(baseWorktree))) {
                     return new MergeResult(false, "Base checkout changed during verification");
                 }
@@ -207,7 +210,7 @@ public final class WorktreeManager {
                 merge = runGit(baseWorktree, List.of("merge", "--ff-only", "--no-overwrite-ignore", verifiedSha));
                 if (merge.exitCode == 0) {
                     CmdOut mergedTarget = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
-                    if (mergedTarget.exitCode != 0 || !baseRef.equals(mergedTarget.stdout.trim())
+                    if (mergedTarget.exitCode != 0 || !baseRef.equals(trimmed(mergedTarget.stdout))
                             || !verifiedSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
                         return new MergeResult(false, "Base checkout does not match the verified head after merge");
                     }
@@ -216,6 +219,10 @@ public final class WorktreeManager {
             return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
                     : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
         }
+    }
+
+    private static String trimmed(String text) {
+        return text == null ? "" : text.trim();
     }
 
     public boolean isTrackedTreeClean(Path worktree) throws IOException {
@@ -394,14 +401,17 @@ public final class WorktreeManager {
         return showResolvedFileAtRef(repoRoot, ref, relativePath, WorktreeManager::runGitBounded);
     }
 
+    /** Output cap for single-object {@code rev-parse} and single-path {@code ls-tree} lookups. */
+    private static final int TREE_LOOKUP_MAX_BYTES = 1024 * 1024;
+
     static Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath,
                                                  BoundedGitRunner git) {
-        if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
+        if (repoRoot == null || ref == null || ref.isBlank() || relativePath == null || relativePath.isBlank()) {
             return Optional.empty();
         }
         if (relativePath.startsWith("/")) return Optional.empty();
         CmdOut tree = git.run(repoRoot, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{tree}"),
-                Integer.MAX_VALUE);
+                TREE_LOOKUP_MAX_BYTES);
         if (tree.exitCode != 0 || tree.stdout == null) return Optional.empty();
         String treeSha = tree.stdout.trim();
         var pending = new ArrayDeque<>(List.of(relativePath.split("/", -1)));
@@ -417,7 +427,7 @@ public final class WorktreeManager {
             }
             String path = directory.isEmpty() ? name : String.join("/", directory) + "/" + name;
             CmdOut entry = git.run(repoRoot, List.of("--literal-pathspecs", "ls-tree", "-z", treeSha, "--", path),
-                    Integer.MAX_VALUE);
+                    TREE_LOOKUP_MAX_BYTES);
             if (entry.exitCode != 0 || entry.stdout == null) return Optional.empty();
             int tab = entry.stdout.indexOf('\t');
             if (tab < 0 || !(path + "\0").equals(entry.stdout.substring(tab + 1))) {

@@ -379,15 +379,45 @@ public final class CliRunner {
                 env.keySet().removeIf(k -> CLAUDE_PARENT_AUTH_MARKERS.stream().anyMatch(k::equalsIgnoreCase));
             }
             for (Map.Entry<String, String> e : profileSpec.env().entrySet()) {
-                env.keySet().removeIf(k -> k.equalsIgnoreCase(e.getKey()));
-                String value = expandHome(e.getValue(), home);
-                if ("PATH".equalsIgnoreCase(e.getKey()) && value != null && !value.isBlank()) {
-                    value = extraPath.isEmpty() ? value : value + File.pathSeparator + extraPath;
+                if ("PATH".equalsIgnoreCase(e.getKey())) {
+                    List<String> dirs = absolutePathEntries(e.getValue(), home);
+                    if (!dirs.isEmpty()) {
+                        String joined = String.join(File.pathSeparator, dirs);
+                        env.keySet().removeIf(k -> k.equalsIgnoreCase("PATH"));
+                        env.put("PATH", extraPath.isEmpty() ? joined : joined + File.pathSeparator + extraPath);
+                    }
+                    continue;
                 }
-                env.put(e.getKey(), value);
+                env.keySet().removeIf(k -> k.equalsIgnoreCase(e.getKey()));
+                env.put(e.getKey(), expandHome(e.getValue(), home));
             }
         }
         env.keySet().removeIf(k -> k.equalsIgnoreCase(ChildEnvironment.DEEPSEEK_API_KEY));
+    }
+
+    /**
+     * Absolute, de-duplicated entries of a profile {@code PATH}. Blank, relative and malformed
+     * entries are dropped so a profile cannot put the worker's working directory on the search path.
+     */
+    static List<String> absolutePathEntries(String value, String home) {
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> dirs = new java.util.LinkedHashSet<>();
+        for (String segment : value.split(Pattern.quote(File.pathSeparator), -1)) {
+            String entry = expandHome(segment.trim(), home);
+            if (entry == null || entry.isBlank()) {
+                continue;
+            }
+            try {
+                if (Path.of(entry).isAbsolute()) {
+                    dirs.add(entry);
+                }
+            } catch (java.nio.file.InvalidPathException ignored) {
+                // Malformed entries are dropped.
+            }
+        }
+        return List.copyOf(dirs);
     }
 
     private static String streamLines(InputStream in, Consumer<String> listener) {

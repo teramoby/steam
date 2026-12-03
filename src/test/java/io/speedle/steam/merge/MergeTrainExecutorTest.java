@@ -74,6 +74,22 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void integrationAcceptsFullBaseRefForCheckedOutBase(@TempDir Path verifiedDir) throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        String head = command("rev-parse", "feature");
+        String base = command("rev-parse", "main");
+        Path verifiedPath = verifiedDir.resolve("verified");
+        command("worktree", "add", verifiedPath.toString(), "feature");
+        var handle = new WorktreeManager.WorktreeHandle(verifiedPath, "feature", base);
+
+        var result = git.integrateQueueHead(repo, "feature", head, "refs/heads/main", base, handle, head);
+
+        assertTrue(result.merged(), result.message());
+        assertEquals(head, command("rev-parse", "main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+    }
+
+    @Test
     void conflictIsHeldInPlaceAndDoesNotBlockLaterItems() throws Exception {
         branch("conflict", "shared.txt", "from feature\n");
         branch("second", "second.txt", "second\n");

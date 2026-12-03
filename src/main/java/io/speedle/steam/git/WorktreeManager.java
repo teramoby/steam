@@ -237,16 +237,31 @@ public final class WorktreeManager {
                         // head (e.g. a hook detached or switched HEAD), compare-and-swap it back. The CAS
                         // is a no-op when a concurrent writer already moved the ref elsewhere.
                         String rollbackOld = (mergedSha != null && !mergedSha.isBlank()) ? mergedSha : verifiedSha;
-                        if (rollbackOld.equals(verifiedSha)) {
-                            runGit(repo, List.of("update-ref", "-m", "steam queue rollback",
-                                    baseRef, baseSha, rollbackOld));
-                        }
+                        CmdOut rollback = rollbackOld.equals(verifiedSha)
+                                ? runGit(repo, List.of("update-ref", "-m", "steam queue rollback",
+                                        baseRef, baseSha, rollbackOld))
+                                : null;
                         String held = "Base checkout does not match the verified head after merge";
                         String afterRollback = localBranchHead(repo, baseBranch).orElse(null);
-                        if (isContentChangingDescendant(repo, verifiedSha, afterRollback)) {
-                            return advancedPastVerified(baseWorktree, verifiedSha, afterRollback);
-                        }
                         if (!baseSha.equals(afterRollback)) {
+                            if (verifiedSha.equals(afterRollback)) {
+                                return new MergeResult(false, "Rollback of " + baseRef + " to " + shortSha(baseSha)
+                                        + " failed; verified head " + shortSha(verifiedSha) + " is still integrated on "
+                                        + baseRef + "; inspect " + baseWorktree + " manually");
+                            }
+                            if (afterRollback == null) {
+                                String rollbackProblem = rollback != null && rollback.exitCode != 0
+                                        ? " after rollback failed with exit code " + rollback.exitCode : "";
+                                return new MergeResult(false, held + "; could not resolve " + baseRef + rollbackProblem
+                                        + "; inspect " + baseWorktree + " manually");
+                            }
+                            if (containsCommit(repo, verifiedSha, afterRollback)) {
+                                if (!treesEqual(repo, verifiedSha, afterRollback)) {
+                                    return advancedPastVerified(baseWorktree, verifiedSha, afterRollback);
+                                }
+                                return new MergeResult(false, held + "; " + baseRef + " advanced past verified head "
+                                        + shortSha(verifiedSha) + "; inspect " + baseWorktree + " manually");
+                            }
                             // Never overwrite a commit some other writer placed on the base ref.
                             return new MergeResult(false, held + "; " + baseRef
                                     + " moved to an unrelated commit and was not overwritten; inspect "
@@ -260,6 +275,9 @@ public final class WorktreeManager {
                         }
                         Optional<String> pathProblem = restorationPathProblem(repo, baseWorktree, baseSha, verifiedSha);
                         if (pathProblem.isPresent()) {
+                            if (baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                                runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef));
+                            }
                             return new MergeResult(false, held
                                     + "; " + pathProblem.get() + "; inspect HEAD and the base worktree at "
                                     + baseWorktree + " manually");

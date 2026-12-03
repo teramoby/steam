@@ -100,6 +100,28 @@ class MergeTrainExecutorTest {
     }
 
     @Test
+    void failedBaseRefRollbackReportsVerifiedHeadStillIntegrated() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        String base = command("rev-parse", "main");
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || {\n"
+                + "git checkout -q --detach && : > \"$(git rev-parse --git-path refs/heads/main.lock)\"\n}\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("Rollback of refs/heads/main to " + base.substring(0, 7)
+                + " failed; verified head " + result.verifiedHeadSha().substring(0, 7)
+                + " is still integrated on refs/heads/main"), result.message());
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "refs/heads/main"));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+    }
+
+    @Test
     void unrelatedBaseRefMoveAfterMergeIsHeldAndNotOverwritten() throws Exception {
         branch("feature", "feature.txt", "reviewed\n");
         train.enqueue("feature", "main", false, null);
@@ -236,7 +258,8 @@ class MergeTrainExecutorTest {
         assertTrue(result.message().contains("conflicting untracked or ignored path 'old.txt'"), result.message());
         assertTrue(result.message().contains("inspect HEAD and the base worktree"), result.message());
         assertEquals(base, command("rev-parse", "refs/heads/main"));
-        assertEquals("HEAD", command("rev-parse", "--abbrev-ref", "HEAD"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertEquals("old.txt", command("ls-files", "--others", "--", "old.txt"));
         assertEquals("untracked\n", Files.readString(repo.resolve("old.txt")));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
@@ -266,8 +289,7 @@ class MergeTrainExecutorTest {
         assertTrue(result.message().contains("conflicting untracked or ignored path '" + path + "'"), result.message());
         assertTrue(result.message().contains("inspect HEAD and the base worktree"), result.message());
         assertEquals(base, command("rev-parse", "refs/heads/main"));
-        assertEquals("HEAD", command("rev-parse", "--abbrev-ref", "HEAD"));
-        assertEquals(result.verifiedHeadSha(), command("rev-parse", "HEAD"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
         assertEquals(path, command("ls-files", "--others", "--ignored", "--exclude-standard", "--", path));
         assertEquals("{\"generated\":true}\n", Files.readString(repo.resolve(path)));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());

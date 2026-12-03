@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class OrchestratorEngineRulesTest {
@@ -230,8 +231,10 @@ class OrchestratorEngineRulesTest {
         assertThat(prompt).doesNotContain("PROJECT RULES:");
     }
 
-    @Test
-    void reviewCurrentChangesCleanWorktreeDoesNotInjectHeadProjectRules() throws Exception {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"..HEAD", "...HEAD"})
+    void reviewCurrentChangesCleanWorktreeUsesBaseRules(String rangeSuffix) throws Exception {
         Path repo = tempDir.resolve("repo-head-fallback");
         Files.createDirectories(repo);
         initRepo(repo);
@@ -245,6 +248,7 @@ class OrchestratorEngineRulesTest {
         Files.writeString(projectRules, "TRUSTED_PARENT_RULE", StandardCharsets.UTF_8);
         git(repo, "add", ".steam/rules.md");
         git(repo, "commit", "-m", "parent trusted rules");
+        String baseSha = git(repo, "rev-parse", "HEAD").strip();
 
         Files.writeString(projectRules, "POISON_FROM_HEAD_COMMIT", StandardCharsets.UTF_8);
         Files.writeString(repo.resolve("feature.txt"), "ship it\n", StandardCharsets.UTF_8);
@@ -261,7 +265,7 @@ class OrchestratorEngineRulesTest {
         ));
 
         OrchestratorEngine engine = engine(repo, new PromptRulesLoader(configHome), reviewer);
-        engine.reviewCurrentChanges(null, options());
+        engine.reviewCurrentChanges(rangeSuffix == null ? null : baseSha + rangeSuffix, options());
 
         String prompt = Files.readString(capture, StandardCharsets.UTF_8);
         assertThat(prompt).contains("GLOBAL_HEAD_FALLBACK");

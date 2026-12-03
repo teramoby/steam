@@ -144,6 +144,27 @@ class WorktreeManagerRulesTest {
     }
 
     @Test
+    void trustedTreeResolutionCountsComponentsAddedBySymlinks() {
+        for (int depth : List.of(126, 127)) {
+            String target = "dir/".repeat(depth) + "rules.md";
+            Optional<String> result = WorktreeManager.showResolvedFileAtRef(tempDir, "HEAD", "link.md",
+                    (cwd, args, limit) -> switch (args.getFirst()) {
+                        case "rev-parse" -> new WorktreeManager.CmdOut(0, "tree-sha\n", "");
+                        case "--literal-pathspecs" -> {
+                            String path = args.getLast();
+                            String entry = path.equals("link.md") ? "120000 blob link-sha"
+                                    : path.equals(target) ? "100644 blob rules-sha" : "040000 tree dir-sha";
+                            yield new WorktreeManager.CmdOut(0, entry + "\t" + path + "\0", "");
+                        }
+                        case "cat-file" -> new WorktreeManager.CmdOut(0,
+                                args.getLast().equals("link-sha") ? target : "trusted rules", "");
+                        default -> throw new AssertionError("Unexpected Git command: " + args);
+                    });
+            assertThat(result).isEqualTo(depth == 126 ? Optional.of("trusted rules") : Optional.empty());
+        }
+    }
+
+    @Test
     void isPathDirtyRelativeToDetectsDirtyFileUnderQuotedPath() throws Exception {
         Path repo = tempDir.resolve("repo-quoted");
         Files.createDirectories(repo);

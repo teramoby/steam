@@ -311,16 +311,16 @@ public final class OrchestratorEngine {
             throw new IllegalStateException("当前目录不是有效 Git 仓库，无法提取代码变更进行 Review");
         }
         Path repoRoot = gitOpt.get().repoRoot();
-        String diff = worktreeManager.workspaceDiff(repoRoot, baseRef, 80_000);
-        if (diff.isBlank()) {
+        WorktreeManager.WorkspaceDiff diffResult = worktreeManager.workspaceDiffWithSource(repoRoot, baseRef, 80_000);
+        if (diffResult.diff().isBlank()) {
             return new ReviewVerdict(ReviewVerdict.Decision.APPROVE, "当前工作区无待审查的差异变更。", List.of(), "none", "workspace");
         }
         // Snapshot once per review call; never let the revision under review steer REVIEW.
-        PromptRulesLoader.LoadedRules rules = loadRulesForReview(repoRoot, baseRef);
+        PromptRulesLoader.LoadedRules rules = loadRulesForReview(repoRoot, baseRef, diffResult.reviewedHeadCommit());
         String prompt = buildReviewPrompt(
                 "Current workspace changes",
                 "Code is correct, safe, and free of regressions.",
-                diff,
+                diffResult.diff(),
                 rules);
         String coord = explicitCoordinatorId(opts);
         StrengthRouter.RoutingCriteria criteria = coord == null
@@ -343,15 +343,15 @@ public final class OrchestratorEngine {
     /**
      * Loads rules for {@code steam review}. Never lets the revision under review steer REVIEW via
      * its own {@code .steam/rules.md}. Resolve the rules entirely in the trusted
-     * {@code baseRef}/HEAD tree, or in {@code HEAD^} when reviewing HEAD itself.
+     * baseline tree of the diff, or in {@code HEAD^} when reviewing HEAD itself.
      */
-    private PromptRulesLoader.LoadedRules loadRulesForReview(Path repoRoot, String baseRef) {
-        Optional<String> linkRel = repoRelativeRulesPath(repoRoot);
-        boolean reviewingHeadFallback = (baseRef == null || baseRef.isBlank())
-                && !worktreeManager.hasUncommittedChanges(repoRoot);
+    private PromptRulesLoader.LoadedRules loadRulesForReview(Path repoRoot, String baseRef,
+                                                            boolean reviewingHeadFallback) {
         String trustedRef = reviewingHeadFallback ? "HEAD^"
-                : (baseRef == null || baseRef.isBlank()) ? "HEAD" : baseRef.trim();
-        String trustedBody = linkRel.flatMap(path -> worktreeManager.showResolvedFileAtRef(repoRoot, trustedRef, path))
+                : (baseRef == null || baseRef.isBlank()) ? "HEAD" : baseRef;
+        String trustedBody = repoRelativeRulesPath(repoRoot)
+                .flatMap(path -> worktreeManager.resolveTrustedBaseCommit(repoRoot, trustedRef)
+                        .flatMap(commit -> worktreeManager.showResolvedFileAtRef(repoRoot, commit, path)))
                 .orElse(null);
         return rulesLoader.load(workspace, false, trustedBody);
     }

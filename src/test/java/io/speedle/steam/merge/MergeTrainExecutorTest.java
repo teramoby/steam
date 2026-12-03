@@ -182,7 +182,9 @@ class MergeTrainExecutorTest {
 
         var result = train.runNext();
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
-        assertTrue(result.message().contains("unexpected tracked modifications after merge"), result.message());
+        assertTrue(result.message().contains("Verified head " + result.verifiedHeadSha().substring(0, 7)
+                + " is already on refs/heads/main, but the base worktree has unexpected tracked modifications"
+                + " after merge"), result.message());
         assertEquals(result.verifiedHeadSha(), command("rev-parse", "refs/heads/main"));
         assertEquals("hook-edit\n", Files.readString(repo.resolve("shared.txt")));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());

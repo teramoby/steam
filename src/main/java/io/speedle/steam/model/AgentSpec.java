@@ -107,6 +107,13 @@ public record AgentSpec(
                 denyCommands, newPassEnv, envScrub);
     }
 
+    /** Returns a copy with {@code id} replaced. */
+    public AgentSpec withId(String newId) {
+        return new AgentSpec(newId, displayName, vendor, executable, readOnlyArgs, writeArgs, versionArgs,
+                modelFlag, defaultModel, strengths, specialties, enabled, effort, deniedTools,
+                denyCommands, passEnv, envScrub);
+    }
+
     public AgentSpec(String id, String displayName, String vendor, String executable,
                      List<String> readOnlyArgs, List<String> writeArgs, List<String> versionArgs,
                      String modelFlag, String defaultModel, Map<TaskPhase, Integer> strengths,

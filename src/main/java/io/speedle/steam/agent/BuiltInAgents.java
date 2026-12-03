@@ -27,11 +27,9 @@ public final class BuiltInAgents {
             "codex", List.of("OPENAI_*", "CODEX_*"),
             "kiro", List.of("KIRO_*"),
             "cursor", List.of("CURSOR_*"),
-            "agy", List.of("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-                    "GOOGLE_CLOUD_QUOTA_PROJECT", "AGY_*", "ANTIGRAVITY_*"),
+            "agy", List.of("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_*", "ANTIGRAVITY_*"),
             "gemini", List.of("GEMINI_*", "GOOGLE_API_KEY", "GOOGLE_GENAI_*",
-                    "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
-                    "GOOGLE_CLOUD_QUOTA_PROJECT"),
+                    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"),
             "dsh", List.of("DSH_*"));
 
     /** Built-in {@code passEnv} for {@code id}, or {@code null} when none is defined. */

@@ -108,6 +108,11 @@ public final class IsolationPolicy {
                 pass.add("GOOGLE_APPLICATION_CREDENTIALS");
                 pass.add("CLOUD_ML_REGION");
             }
+        } else if ("gemini".equals(key(spec)) || "agy".equals(key(spec))) {
+            if (truthy(parentEnv, "GOOGLE_GENAI_USE_VERTEXAI")) {
+                pass.add("GOOGLE_APPLICATION_CREDENTIALS");
+                pass.add("GOOGLE_CLOUD_QUOTA_PROJECT");
+            }
         }
         return pass;
     }

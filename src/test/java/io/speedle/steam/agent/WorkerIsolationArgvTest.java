@@ -226,15 +226,50 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
-    void googleCliPassListsKeepApplicationDefaultCredentials() {
+    void googleApplicationCredentialsPassOnlyInVertexMode() {
         for (String id : List.of("gemini", "agy")) {
             AgentSpec spec = spec(id);
-            java.util.Map<String, String> env = new java.util.HashMap<>();
-            env.put("GOOGLE_APPLICATION_CREDENTIALS", "synthetic-not-a-secret");
-            env.put("GOOGLE_CLOUD_QUOTA_PROJECT", "synthetic");
-            env.put("AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret");
-            IsolationPolicy.scrubWorkerEnvironment(spec, env);
-            assertThat(env).as(id).containsOnlyKeys("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_QUOTA_PROJECT");
+            java.util.Map<String, String> off = new java.util.HashMap<>();
+            off.put("GOOGLE_APPLICATION_CREDENTIALS", "synthetic-not-a-secret");
+            off.put("GOOGLE_CLOUD_QUOTA_PROJECT", "synthetic");
+            IsolationPolicy.scrubWorkerEnvironment(spec, off);
+            assertThat(off).as(id).doesNotContainKeys("GOOGLE_APPLICATION_CREDENTIALS");
+
+            java.util.Map<String, String> on = new java.util.HashMap<>();
+            on.put("GOOGLE_GENAI_USE_VERTEXAI", "true");
+            on.put("GOOGLE_APPLICATION_CREDENTIALS", "synthetic-not-a-secret");
+            on.put("GOOGLE_CLOUD_QUOTA_PROJECT", "synthetic");
+            on.put("AWS_SECRET_ACCESS_KEY", "synthetic-not-a-secret");
+            IsolationPolicy.scrubWorkerEnvironment(spec, on);
+            assertThat(on).as(id).containsKeys("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_QUOTA_PROJECT")
+                    .doesNotContainKey("AWS_SECRET_ACCESS_KEY");
         }
+    }
+
+    @Test
+    void invalidEntryDoesNotDiscardSiblingsInAgentsJson() throws IOException {
+        Path file = tempDir.resolve("agents-bad.json");
+        Files.writeString(file, "[{\"id\":\"mine\",\"executable\":\"mine\",\"enabled\":true},"
+                + "{\"id\":\"broken\",\"envScrub\":{\"x\":1},\"enabled\":\"maybe\"},"
+                + "{\"id\":\"other\",\"executable\":\"other\",\"enabled\":true}]");
+        java.util.Map<String, AgentSpec> target = new java.util.LinkedHashMap<>();
+        AgentRegistry.mergeFromFile(target, file, false);
+        assertThat(target).containsKeys("mine", "other").doesNotContainKey("broken");
+    }
+
+    @Test
+    void userLevelAliasOverrideIsCanonicalizedAndInheritsPassEnv() throws IOException {
+        Path file = tempDir.resolve("agents-alias.json");
+        Files.writeString(file, "[{\"id\":\"claude-code\",\"executable\":\"my-claude\",\"enabled\":true}]");
+        java.util.Map<String, AgentSpec> target = new java.util.LinkedHashMap<>();
+        for (AgentSpec a : BuiltInAgents.defaults()) {
+            target.put(a.id(), a);
+        }
+        AgentRegistry.mergeFromFile(target, file, false);
+        assertThat(target).doesNotContainKey("claude-code");
+        AgentSpec claude = target.get("claude");
+        assertThat(claude.id()).isEqualTo("claude");
+        assertThat(claude.executable()).isEqualTo("my-claude");
+        assertThat(claude.passEnv()).containsExactly("ANTHROPIC_*", "CLAUDE_*");
     }
 }

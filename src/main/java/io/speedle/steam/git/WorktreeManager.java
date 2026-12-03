@@ -211,13 +211,24 @@ public final class WorktreeManager {
                 if (merge.exitCode == 0) {
                     CmdOut mergedTarget = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
                     String mergedSha = localBranchHead(repo, baseBranch).orElse(null);
+                    // A content-changing advance on top of the verified head already contains the checked
+                    // commit; never roll it back or reset over it, and report it accurately (also on retry).
+                    if (isContentChangingDescendant(repo, verifiedSha, mergedSha)) {
+                        return advancedPastVerified(baseWorktree, verifiedSha, mergedSha);
+                    }
                     // A hook or concurrent writer may advance the base on top of the verified head with
                     // commits that leave the checked tree unchanged; that still integrates exactly the
                     // checked content. Any content change, reset or repoint is held.
-                    if (mergedTarget.exitCode != 0 || !baseRef.equals(trimmed(mergedTarget.stdout))
-                            || mergedSha == null
-                            || !(verifiedSha.equals(mergedSha) || (containsCommit(repo, verifiedSha, mergedSha)
+                    boolean attached = mergedTarget.exitCode == 0 && baseRef.equals(trimmed(mergedTarget.stdout));
+                    if (attached && mergedSha != null && (verifiedSha.equals(mergedSha)
+                            || (containsCommit(repo, verifiedSha, mergedSha)
                                     && treesEqual(repo, verifiedSha, mergedSha)))) {
+                        // A hook may still leave uncommitted tracked edits; preserve them and hold the item.
+                        if (!matchesTree(baseWorktree, mergedSha)) {
+                            return new MergeResult(false, "Base worktree has unexpected tracked modifications"
+                                    + " after merge; inspect " + baseWorktree + " manually");
+                        }
+                    } else {
                         // Held items must not stay integrated: if the base ref was left at the verified
                         // head (e.g. a hook detached or switched HEAD), compare-and-swap it back. The CAS
                         // is a no-op when a concurrent writer already moved the ref elsewhere.
@@ -228,6 +239,9 @@ public final class WorktreeManager {
                         }
                         String held = "Base checkout does not match the verified head after merge";
                         String afterRollback = localBranchHead(repo, baseBranch).orElse(null);
+                        if (isContentChangingDescendant(repo, verifiedSha, afterRollback)) {
+                            return advancedPastVerified(baseWorktree, verifiedSha, afterRollback);
+                        }
                         if (!baseSha.equals(afterRollback)) {
                             // Never overwrite a commit some other writer placed on the base ref.
                             return new MergeResult(false, held + "; " + baseRef
@@ -253,6 +267,18 @@ public final class WorktreeManager {
             return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
                     : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
         }
+    }
+
+    private boolean isContentChangingDescendant(Path repo, String verifiedSha, String sha) {
+        return sha != null && !sha.isBlank() && !verifiedSha.equals(sha)
+                && containsCommit(repo, verifiedSha, sha) && !treesEqual(repo, verifiedSha, sha);
+    }
+
+    private MergeResult advancedPastVerified(Path baseWorktree, String verifiedSha, String newerSha) {
+        String held = "Base branch advanced past verified head " + shortSha(verifiedSha)
+                + " with content changes (now " + shortSha(newerSha) + ")";
+        if (!matchesTree(baseWorktree, newerSha)) held += " and base worktree has tracked modifications";
+        return new MergeResult(false, held + "; inspect " + baseWorktree + " manually");
     }
 
     /** Re-attaches the base worktree to its branch and restores its index and tree; false on any failure. */
@@ -296,6 +322,10 @@ public final class WorktreeManager {
         } catch (IOException | RuntimeException e) {
             return false;
         }
+    }
+
+    private static String shortSha(String sha) {
+        return sha == null ? "unknown" : sha.substring(0, Math.min(7, sha.length()));
     }
 
     private static String trimmed(String text) {

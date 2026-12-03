@@ -135,8 +135,50 @@ class MergeTrainExecutorTest {
         var result = train.runNext();
         assertEquals(HELD_GIT_ERROR, result.status(), result.message());
         String descendant = Files.readString(repo.resolve(".git/descendant-sha")).strip();
+        assertAdvancedPastVerified(result.message(), descendant);
         assertEquals(descendant, command("rev-parse", "refs/heads/main"));
         assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+        assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
+
+        // On retry the queue refreshes onto the descendant and checks that exact tree, so integrating it is
+        // an "Already up to date" fast-forward: it must neither misreport the clean checkout nor move main.
+        store.release("feature");
+        var retry = train.runNext();
+        assertEquals(MERGED, retry.status(), retry.message());
+        assertEquals(descendant, retry.verifiedHeadSha());
+        assertFalse(retry.message().contains("unrelated commit"), retry.message());
+        assertFalse(retry.message().contains("tracked modifications"), retry.message());
+        assertEquals(descendant, command("rev-parse", "refs/heads/main"));
+        assertEquals("refs/heads/main", command("symbolic-ref", "HEAD"));
+        assertTrue(store.list().isEmpty());
+        assertEquals("unchecked\n", Files.readString(repo.resolve("shared.txt")));
+    }
+
+    private void assertAdvancedPastVerified(String message, String descendant) {
+        assertTrue(message.contains("advanced past verified head"), message);
+        assertTrue(message.contains("with content changes (now " + descendant.substring(0, 7) + ")"), message);
+        assertFalse(message.contains("unrelated commit"), message);
+        assertFalse(message.contains("tracked modifications"), message);
+    }
+
+    @Test
+    void postMergeHookTrackedEditWithoutCommitIsHeldAndPreserved() throws Exception {
+        branch("feature", "feature.txt", "reviewed\n");
+        train.enqueue("feature", "main", false, null);
+        Path hooks = Files.createDirectories(repo.resolve("test-hooks"));
+        command("config", "core.hooksPath", hooks.toString());
+        Path hook = hooks.resolve("post-merge");
+        // Leave an uncommitted edit to a tracked file after the fast-forward.
+        Files.writeString(hook, "#!/bin/sh\n"
+                + "test \"$(git symbolic-ref -q HEAD)\" != refs/heads/main || "
+                + "echo hook-edit > shared.txt\n");
+        assertTrue(hook.toFile().setExecutable(true));
+
+        var result = train.runNext();
+        assertEquals(HELD_GIT_ERROR, result.status(), result.message());
+        assertTrue(result.message().contains("unexpected tracked modifications after merge"), result.message());
+        assertEquals(result.verifiedHeadSha(), command("rev-parse", "refs/heads/main"));
+        assertEquals("hook-edit\n", Files.readString(repo.resolve("shared.txt")));
         assertEquals(List.of("feature"), store.list().stream().map(MergeQueueItem::id).toList());
     }
 

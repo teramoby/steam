@@ -7,7 +7,9 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
@@ -42,6 +44,12 @@ public final class WorktreeManager {
     ) {}
 
     public record MergeResult(boolean merged, String message) {}
+
+    public record WorkspaceDiff(String diff, boolean reviewedHeadCommit, String error) {
+        public WorkspaceDiff(String diff, boolean reviewedHeadCommit) {
+            this(diff, reviewedHeadCommit, null);
+        }
+    }
 
     public Optional<GitContext> detectContext(Path workspace) {
         if (workspace == null || !Files.isDirectory(workspace)) {
@@ -137,7 +145,7 @@ public final class WorktreeManager {
     }
 
     public boolean isAncestor(Path repo, String ancestorSha, String headSha) throws IOException {
-        CmdOut out = runGit(repo, List.of("merge-base", "--is-ancestor",
+        CmdOut out = runGit(repo, List.of("merge-base", "--is-ancestor", "--",
                 commitSha(repo, ancestorSha), commitSha(repo, headSha)));
         if (out.exitCode > 1) throw new IOException("git merge-base failed: " + out.stderr.trim());
         return out.exitCode == 0;
@@ -166,6 +174,9 @@ public final class WorktreeManager {
     public MergeResult integrateQueueHead(Path repo, String branch, String reviewedSha, String baseBranch,
                                          String baseSha, WorktreeHandle verified, String verifiedSha)
             throws IOException {
+        if (baseBranch != null && baseBranch.startsWith("refs/heads/")) {
+            baseBranch = baseBranch.substring("refs/heads/".length());
+        }
         synchronized (gitMutationLock) {
             String baseRef = "refs/heads/" + baseBranch;
             CmdOut worktrees = runGit(repo, List.of("worktree", "list", "--porcelain", "-z"));
@@ -196,7 +207,7 @@ public final class WorktreeManager {
                         baseRef, verifiedSha, baseSha));
             } else {
                 CmdOut target = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
-                if (target.exitCode != 0 || !baseRef.equals(target.stdout.trim())
+                if (target.exitCode != 0 || !baseRef.equals(trimmed(target.stdout))
                         || !baseSha.equals(currentHeadSha(baseWorktree))) {
                     return new MergeResult(false, "Base checkout changed during verification");
                 }
@@ -204,10 +215,197 @@ public final class WorktreeManager {
                     return new MergeResult(false, "Base worktree has uncommitted tracked changes");
                 }
                 merge = runGit(baseWorktree, List.of("merge", "--ff-only", "--no-overwrite-ignore", verifiedSha));
+                if (merge.exitCode == 0) {
+                    CmdOut mergedTarget = runGit(baseWorktree, List.of("symbolic-ref", "--quiet", "HEAD"));
+                    String mergedSha = localBranchHead(repo, baseBranch).orElse(null);
+                    // A content-changing advance on top of the verified head already contains the checked
+                    // commit; never roll it back or reset over it, and report it accurately (also on retry).
+                    if (isContentChangingDescendant(repo, verifiedSha, mergedSha)) {
+                        return advancedPastVerified(baseWorktree, verifiedSha, mergedSha);
+                    }
+                    // A hook or concurrent writer may advance the base on top of the verified head with
+                    // commits that leave the checked tree unchanged; that still integrates exactly the
+                    // checked content. Any content change, reset or repoint is held.
+                    boolean attached = mergedTarget.exitCode == 0 && baseRef.equals(trimmed(mergedTarget.stdout));
+                    if (attached && mergedSha != null && (verifiedSha.equals(mergedSha)
+                            || (containsCommit(repo, verifiedSha, mergedSha)
+                                    && treesEqual(repo, verifiedSha, mergedSha)))) {
+                        // A hook may still leave uncommitted tracked edits; preserve them and hold the item.
+                        if (!matchesTree(baseWorktree, mergedSha)) {
+                            return new MergeResult(false, "Verified head " + shortSha(verifiedSha) + " is already on "
+                                    + baseRef + ", but the base worktree has unexpected tracked modifications"
+                                    + " after merge; inspect " + baseWorktree + " manually");
+                        }
+                    } else {
+                        // Held items must not stay integrated: if the base ref was left at the verified
+                        // head (e.g. a hook detached or switched HEAD), compare-and-swap it back. The CAS
+                        // is a no-op when a concurrent writer already moved the ref elsewhere.
+                        String rollbackOld = (mergedSha != null && !mergedSha.isBlank()) ? mergedSha : verifiedSha;
+                        CmdOut rollback = rollbackOld.equals(verifiedSha)
+                                ? runGit(repo, List.of("update-ref", "-m", "steam queue rollback",
+                                        baseRef, baseSha, rollbackOld))
+                                : null;
+                        String held = "Base checkout does not match the verified head after merge";
+                        String afterRollback = localBranchHead(repo, baseBranch).orElse(null);
+                        if (!baseSha.equals(afterRollback)) {
+                            if (verifiedSha.equals(afterRollback)) {
+                                return new MergeResult(false, "Rollback of " + baseRef + " to " + shortSha(baseSha)
+                                        + " failed; verified head " + shortSha(verifiedSha) + " is still integrated on "
+                                        + baseRef + "; inspect " + baseWorktree + " manually");
+                            }
+                            if (afterRollback == null) {
+                                String rollbackProblem = rollback != null && rollback.exitCode != 0
+                                        ? " after rollback failed with exit code " + rollback.exitCode : "";
+                                return new MergeResult(false, held + "; could not resolve " + baseRef + rollbackProblem
+                                        + "; inspect " + baseWorktree + " manually");
+                            }
+                            if (containsCommit(repo, verifiedSha, afterRollback)) {
+                                if (!treesEqual(repo, verifiedSha, afterRollback)) {
+                                    return advancedPastVerified(baseWorktree, verifiedSha, afterRollback);
+                                }
+                                return new MergeResult(false, held + "; " + baseRef + " advanced past verified head "
+                                        + shortSha(verifiedSha) + "; inspect " + baseWorktree + " manually");
+                            }
+                            // Never overwrite a commit some other writer placed on the base ref.
+                            return new MergeResult(false, held + "; " + baseRef
+                                    + " moved to an unrelated commit and was not overwritten; inspect "
+                                    + baseWorktree + " manually");
+                        }
+                        // Only restore when the index and tracked working tree still match the verified tree.
+                        if (!matchesTree(baseWorktree, verifiedSha)) {
+                            if (baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                                runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef));
+                            }
+                            return new MergeResult(false, held
+                                    + "; the base worktree has unexpected tracked modifications;"
+                                    + " inspect " + baseWorktree + " manually");
+                        }
+                        Optional<String> pathProblem = restorationPathProblem(repo, baseWorktree, baseSha, verifiedSha);
+                        if (pathProblem.isPresent()) {
+                            if (baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) {
+                                runGit(baseWorktree, List.of("symbolic-ref", "HEAD", baseRef));
+                            }
+                            return new MergeResult(false, held
+                                    + "; " + pathProblem.get() + "; inspect HEAD and the base worktree at "
+                                    + baseWorktree + " manually");
+                        }
+                        if (!restoreBaseWorktree(repo, baseWorktree, baseBranch, baseSha, verifiedSha)) {
+                            return new MergeResult(false, held
+                                    + "; automatic restoration of the base worktree failed; inspect HEAD and the base"
+                                    + " worktree at " + baseWorktree + " manually");
+                        }
+                        return new MergeResult(false, held);
+                    }
+                }
             }
             return merge.exitCode == 0 ? new MergeResult(true, "Merged " + branch + " into " + baseBranch)
                     : new MergeResult(false, "Cannot integrate queue head: " + (merge.stdout + merge.stderr).trim());
         }
+    }
+
+    private boolean isContentChangingDescendant(Path repo, String verifiedSha, String sha) {
+        return sha != null && !sha.isBlank() && !verifiedSha.equals(sha)
+                && containsCommit(repo, verifiedSha, sha) && !treesEqual(repo, verifiedSha, sha);
+    }
+
+    private MergeResult advancedPastVerified(Path baseWorktree, String verifiedSha, String newerSha) {
+        String held = "Base branch advanced past verified head " + shortSha(verifiedSha)
+                + " with content changes (now " + shortSha(newerSha) + ")";
+        if (!matchesTree(baseWorktree, newerSha)) held += " and base worktree has tracked modifications";
+        return new MergeResult(false, held + "; inspect " + baseWorktree + " manually");
+    }
+
+    /** Restores the index and working tree before re-attaching HEAD; false on any failure. */
+    private boolean restoreBaseWorktree(Path repo, Path baseWorktree, String baseBranch, String baseSha,
+                                        String verifiedSha) {
+        try {
+            if (!baseSha.equals(localBranchHead(repo, baseBranch).orElse(null))) return false;
+            if (runGit(baseWorktree, List.of("read-tree", "-m", "-u", verifiedSha, baseSha)).exitCode != 0) {
+                return false;
+            }
+            return runGit(baseWorktree, List.of("symbolic-ref", "HEAD", "refs/heads/" + baseBranch)).exitCode == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Fail-closed tree identity check: any git error or blank output counts as different. */
+    private boolean treesEqual(Path repo, String shaA, String shaB) {
+        if (!isHexObjectId(shaA) || !isHexObjectId(shaB)) return false;
+        try {
+            CmdOut a = runGit(repo, List.of("rev-parse", "--verify", "--quiet", "--end-of-options", shaA + "^{tree}"));
+            CmdOut b = runGit(repo, List.of("rev-parse", "--verify", "--quiet", "--end-of-options", shaB + "^{tree}"));
+            if (a.exitCode != 0 || b.exitCode != 0) return false;
+            String treeA = trimmed(a.stdout);
+            return !treeA.isEmpty() && treeA.equals(trimmed(b.stdout));
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** True only if both the index and the tracked working tree are identical to the commit's tree. */
+    private boolean matchesTree(Path worktree, String sha) {
+        if (!isHexObjectId(sha)) return false;
+        try {
+            return runGit(worktree, List.of("diff", "--quiet", "--no-ext-diff", "--end-of-options", sha, "--"))
+                    .exitCode == 0
+                    && runGit(worktree, List.of("diff", "--cached", "--quiet", "--no-ext-diff",
+                            "--end-of-options", sha, "--")).exitCode == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Reports the first untracked or ignored path that blocks restoration, or a Git failure. */
+    private Optional<String> restorationPathProblem(Path repo, Path baseWorktree, String baseSha, String verifiedSha) {
+        String failure = "could not check for conflicting untracked or ignored files";
+        if (!isHexObjectId(baseSha) || !isHexObjectId(verifiedSha)) return Optional.of(failure);
+        try {
+            // Report both ends of a rename so restoring the old path is checked too.
+            CmdOut diff = runGit(repo, List.of("diff", "--no-renames", "--name-only", "-z", "--end-of-options",
+                    baseSha, verifiedSha, "--"));
+            if (diff.exitCode != 0) return Optional.of(failure);
+            // With no exclusion rules, --others includes ignored files.
+            CmdOut others = runGit(baseWorktree, List.of("ls-files", "-z", "--others"));
+            if (others.exitCode != 0) return Optional.of(failure);
+            if (diff.stdout.isEmpty() || others.stdout.isEmpty()) return Optional.empty();
+
+            String[] changedPaths = diff.stdout.split("\0");
+            for (String other : others.stdout.split("\0")) {
+                // Git lists an embedded repository as a directory with a trailing slash.
+                String path = other.endsWith("/") ? other.substring(0, other.length() - 1) : other;
+                for (String changed : changedPaths) {
+                    if (path.equals(changed) || path.startsWith(changed + "/") || changed.startsWith(path + "/")) {
+                        return Optional.of("conflicting untracked or ignored path '" + other + "' blocks restoration");
+                    }
+                }
+            }
+            return Optional.empty();
+        } catch (RuntimeException e) {
+            return Optional.of(failure);
+        }
+    }
+
+    /** Fail-closed ancestry check: any git error or missing commit counts as not contained. */
+    private boolean containsCommit(Path repo, String ancestorSha, String headSha) {
+        if (!isHexObjectId(ancestorSha) || !isHexObjectId(headSha)) return false;
+        try {
+            return isAncestor(repo, ancestorSha, headSha);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean isHexObjectId(String sha) {
+        return sha != null && sha.matches("[0-9a-fA-F]{40,64}");
+    }
+
+    private static String shortSha(String sha) {
+        return sha == null ? "unknown" : sha.substring(0, Math.min(7, sha.length()));
+    }
+
+    private static String trimmed(String text) {
+        return text == null ? "" : text.trim();
     }
 
     public boolean isTrackedTreeClean(Path worktree) throws IOException {
@@ -281,20 +479,59 @@ public final class WorktreeManager {
     }
 
     public String workspaceDiff(Path repoRoot, String baseRef, int maxChars) {
-        CmdOut diff;
-        if (baseRef != null && !baseRef.isBlank()) {
-            diff = runGit(repoRoot, List.of("diff", baseRef.trim()));
-        } else {
-            diff = runGit(repoRoot, List.of("diff", "HEAD"));
-            if (diff.stdout.isBlank()) {
-                diff = runGit(repoRoot, List.of("show", "--stat", "--patch", "-1", "HEAD"));
+        WorkspaceDiff result = workspaceDiffWithSource(repoRoot, baseRef, maxChars);
+        if (result.error() != null) {
+            throw new IllegalStateException(result.error());
+        }
+        return result.diff();
+    }
+
+    public WorkspaceDiff workspaceDiffWithSource(Path repoRoot, String baseRef, int maxChars) {
+        String base = baseRef == null || baseRef.isBlank() ? "HEAD" : baseRef.trim();
+        CmdOut diff = runGit(repoRoot, List.of("diff", "--end-of-options", base, "--"));
+        if (diff.exitCode != 0) {
+            return new WorkspaceDiff("", false, workspaceDiffError("compute git diff", diff));
+        }
+        boolean reviewedHeadCommit = false;
+        if ((baseRef == null || baseRef.isBlank()) && diff.stdout.isBlank()) {
+            diff = runGit(repoRoot, List.of("show", "--stat", "--patch", "-1", "HEAD"));
+            if (diff.exitCode != 0) {
+                return new WorkspaceDiff("", false, workspaceDiffError("read HEAD with git show", diff));
             }
+            reviewedHeadCommit = true;
         }
         String text = diff.stdout.trim();
         if (text.length() > maxChars) {
-            return text.substring(0, maxChars) + "\n...[diff truncated]";
+            text = text.substring(0, maxChars) + "\n...[diff truncated]";
         }
-        return text;
+        return new WorkspaceDiff(text, reviewedHeadCommit);
+    }
+
+    private static String workspaceDiffError(String operation, CmdOut result) {
+        String detail = result.stderr.isBlank() ? "exit code " + result.exitCode : result.stderr.strip();
+        return "Failed to " + operation + ": " + detail;
+    }
+
+    /** Resolves the baseline of a review diff to a commit before reading its tree. */
+    public Optional<String> resolveTrustedBaseCommit(Path repoRoot, String baseRef) {
+        if (repoRoot == null || baseRef == null || baseRef.isBlank()) return Optional.empty();
+        String ref = baseRef.trim();
+        try {
+            int symmetric = ref.indexOf("...");
+            if (symmetric >= 0) {
+                String left = symmetric == 0 ? "HEAD" : ref.substring(0, symmetric);
+                String right = symmetric + 3 == ref.length() ? "HEAD" : ref.substring(symmetric + 3);
+                CmdOut base = runGit(repoRoot, List.of("merge-base", "--",
+                        commitSha(repoRoot, left), commitSha(repoRoot, right)));
+                String sha = trimmed(base.stdout);
+                return base.exitCode == 0 && isHexObjectId(sha) ? Optional.of(sha) : Optional.empty();
+            }
+            int range = ref.indexOf("..");
+            String left = range < 0 ? ref : (range == 0 ? "HEAD" : ref.substring(0, range));
+            return Optional.of(commitSha(repoRoot, left));
+        } catch (IOException e) {
+            return Optional.empty();
+        }
     }
 
     /**
@@ -375,6 +612,85 @@ public final class WorktreeManager {
         return Optional.of(out.stdout == null ? "" : out.stdout);
     }
 
+    /**
+     * Reads a regular file, resolving symlinks only through the selected Git tree.
+     * Absolute targets, repository escapes, and paths beyond the symlink or component limits are rejected.
+     */
+    public Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath) {
+        if (repoRoot == null || relativePath == null || relativePath.isBlank()) {
+            return Optional.empty();
+        }
+        return showResolvedFileAtRef(repoRoot, ref, relativePath, WorktreeManager::runGitBounded);
+    }
+
+    /** Output cap for single-object {@code rev-parse} and single-path {@code ls-tree} lookups. */
+    private static final int TREE_LOOKUP_MAX_BYTES = 1024 * 1024;
+    private static final int MAX_TREE_STEPS = 128;
+
+    static Optional<String> showResolvedFileAtRef(Path repoRoot, String ref, String relativePath,
+                                                 BoundedGitRunner git) {
+        if (repoRoot == null || ref == null || ref.isBlank() || relativePath == null || relativePath.isBlank()) {
+            return Optional.empty();
+        }
+        if (relativePath.startsWith("/")) return Optional.empty();
+        CmdOut tree = git.run(repoRoot, List.of("rev-parse", "--verify", "--end-of-options", ref + "^{tree}"),
+                TREE_LOOKUP_MAX_BYTES);
+        if (tree.exitCode != 0 || tree.stdout == null) return Optional.empty();
+        String treeSha = tree.stdout.trim();
+        var pending = new ArrayDeque<>(Arrays.asList(relativePath.split("/", -1)));
+        var directory = new ArrayList<String>();
+        int hops = 0;
+        int steps = 0;
+        while (!pending.isEmpty()) {
+            if (++steps > MAX_TREE_STEPS) return Optional.empty();
+            String name = pending.removeFirst();
+            if (name.isEmpty() || name.equals(".")) continue;
+            if (name.equals("..")) {
+                if (directory.isEmpty()) return Optional.empty();
+                directory.removeLast();
+                continue;
+            }
+            String path = directory.isEmpty() ? name : String.join("/", directory) + "/" + name;
+            CmdOut entry = git.run(repoRoot, List.of("--literal-pathspecs", "ls-tree", "-z", treeSha, "--", path),
+                    TREE_LOOKUP_MAX_BYTES);
+            if (entry.exitCode != 0 || entry.stdout == null) return Optional.empty();
+            int tab = entry.stdout.indexOf('\t');
+            if (tab < 0 || !(path + "\0").equals(entry.stdout.substring(tab + 1))) {
+                return Optional.empty();
+            }
+            String[] metadata = entry.stdout.substring(0, tab).split(" ");
+            if (metadata.length != 3) return Optional.empty();
+            switch (metadata[0]) {
+                case "040000" -> directory.add(name);
+                case "100644", "100755" -> {
+                    if (!pending.isEmpty()) return Optional.empty();
+                    int limit = io.speedle.steam.agent.PromptRulesLoader.CHAR_COUNT_SCAN_LIMIT * 4;
+                    CmdOut blob = git.run(repoRoot, List.of("cat-file", "blob", metadata[2]), limit);
+                    return blob.exitCode == 0 ? Optional.ofNullable(blob.stdout) : Optional.empty();
+                }
+                case "120000" -> {
+                    if (++hops > 16) return Optional.empty();
+                    int maxTargetBytes = 4096;
+                    CmdOut link = git.run(repoRoot, List.of("cat-file", "blob", metadata[2]), maxTargetBytes + 1);
+                    if (link.exitCode != 0 || link.stdout == null) return Optional.empty();
+                    String target = link.stdout;
+                    if (target.isEmpty() || target.startsWith("/") || target.contains("\\")
+                            || target.contains("\0") || target.contains("\uFFFD")
+                            || target.getBytes(StandardCharsets.UTF_8).length > maxTargetBytes) {
+                        return Optional.empty();
+                    }
+                    for (String component : Arrays.asList(target.split("/", -1)).reversed()) {
+                        pending.addFirst(component);
+                    }
+                }
+                default -> {
+                    return Optional.empty();
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
     public MergeResult mergeBranch(Path repoRoot, String branchName, String mergeTitle) {
         synchronized (gitMutationLock) {
             CmdOut merge = runGit(repoRoot, List.of(
@@ -447,7 +763,12 @@ public final class WorktreeManager {
         }
     }
 
-    private record CmdOut(int exitCode, String stdout, String stderr) {}
+    record CmdOut(int exitCode, String stdout, String stderr) {}
+
+    @FunctionalInterface
+    interface BoundedGitRunner {
+        CmdOut run(Path cwd, List<String> args, int maxStdoutBytes);
+    }
 
     /**
      * Runs git while draining stdout and stderr concurrently. Reading only after

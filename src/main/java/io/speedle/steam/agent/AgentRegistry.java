@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -36,9 +37,14 @@ public final class AgentRegistry {
     private final Map<String, AgentSpec> specsById;
     private final CooldownStore cooldownStore;
     private final List<Path> searchDirs;
+    private final Set<String> explicitSelectionRequired;
 
     public AgentRegistry(CooldownStore cooldownStore, Path workspaceDir) {
-        this(cooldownStore, loadMergedSpecs(workspaceDir), defaultSearchDirs());
+        this(cooldownStore, workspaceDir, TeamConfigStore.defaultConfigHome());
+    }
+
+    AgentRegistry(CooldownStore cooldownStore, Path workspaceDir, Path configHome) {
+        this(cooldownStore, loadMergedSpecs(workspaceDir, configHome), defaultSearchDirs());
     }
 
     public AgentRegistry(
@@ -52,17 +58,33 @@ public final class AgentRegistry {
             this.specsById.put(spec.id(), spec);
         }
         this.searchDirs = List.copyOf(searchDirs);
+        this.explicitSelectionRequired = Set.of();
+    }
+
+    private AgentRegistry(AgentRegistry registry, Set<String> explicitSelectionRequired) {
+        this.specsById = registry.specsById;
+        this.cooldownStore = registry.cooldownStore;
+        this.searchDirs = registry.searchDirs;
+        this.explicitSelectionRequired = Set.copyOf(explicitSelectionRequired);
     }
 
     public List<AgentSpec> allSpecs() {
         return List.copyOf(specsById.values());
     }
 
+    AgentRegistry requiringExplicitSelection(Set<String> ids) {
+        return ids.equals(explicitSelectionRequired) ? this : new AgentRegistry(this, ids);
+    }
+
+    public boolean requiresExplicitSelection(String id) {
+        return explicitSelectionRequired.contains(id);
+    }
+
     public Optional<AgentSpec> findSpec(String idOrAlias) {
         if (idOrAlias == null || idOrAlias.isBlank()) {
             return Optional.empty();
         }
-        return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase())));
+        return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase(Locale.ROOT))));
     }
 
     private static String canonicalId(String normalized) {
@@ -233,16 +255,12 @@ public final class AgentRegistry {
         return List.copyOf(dirs);
     }
 
-    private static List<AgentSpec> loadMergedSpecs(Path workspaceDir) {
+    private static List<AgentSpec> loadMergedSpecs(Path workspaceDir, Path configHome) {
         Map<String, AgentSpec> merged = new LinkedHashMap<>();
         for (AgentSpec spec : BuiltInAgents.defaults()) {
             merged.put(spec.id(), spec);
         }
-        String xdg = System.getenv("XDG_CONFIG_HOME");
-        Path userCfg = (xdg != null && !xdg.isBlank()
-                ? Path.of(xdg)
-                : Path.of(System.getProperty("user.home"), ".config"))
-                .resolve("steam").resolve("agents.json");
+        Path userCfg = configHome.resolve("steam").resolve("agents.json");
         mergeFromFile(merged, userCfg, false);
         if (workspaceDir != null) {
             mergeFromFile(merged, workspaceDir.resolve(".steam").resolve("agents.json"), true);

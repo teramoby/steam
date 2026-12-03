@@ -216,6 +216,64 @@ class TeamPersistenceJvmTest {
     }
 
     @Test
+    void replCanSelectRestrictedProfilesWhileProjectAndAutoRoutingCannot() throws Exception {
+        Path project = Files.createDirectories(tmp.resolve("profile-project"));
+        Path projectConfig = Files.createDirectory(project.resolve(".steam")).resolve("team.json");
+        Files.writeString(projectConfig, """
+                {"coordinator":"claude-bedrock","workers":["claude-bedrock","claude-unscrubbed","claude-aws"]}
+                """);
+        Path claude = script(tmp.resolve("bin/claude"), """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                printf '%s\\n' "$ROUTING_LABEL" >> "$FAKE_LOG"
+                printf 'ok\\n'
+                """);
+        Files.writeString(xdg.resolve("steam/agents.json"), """
+                [
+                  {"id":"routing-safe","executable":"%1$s","enabled":true,
+                   "strengths":{"EXPLORE":1000,"CODE":1000},"env":{"ROUTING_LABEL":"safe"}},
+                  {"id":"claude-bedrock","executable":"%1$s","enabled":true,
+                   "strengths":{"EXPLORE":2000,"CODE":2000},
+                   "env":{"ROUTING_LABEL":"bedrock","CLAUDE_CODE_USE_BEDROCK":"1"}},
+                  {"id":"claude-unscrubbed","executable":"%1$s","enabled":true,"envScrub":"OFF",
+                   "strengths":{"EXPLORE":2000,"CODE":2000},"env":{"ROUTING_LABEL":"scrub-off"}},
+                  {"id":"claude-aws","executable":"%1$s","enabled":true,"passEnv":["AWS_*"],
+                   "strengths":{"EXPLORE":2000,"CODE":2000},"env":{"ROUTING_LABEL":"pass-env"}}
+                ]
+                """.formatted(claude));
+
+        Result repl = steam("""
+                /ask auto explore
+                /direct auto code
+                /workers claude-bedrock
+                /direct bedrock worker
+                /workers auto
+                /coordinator claude-bedrock
+                /ask bedrock coordinator
+                /coordinator auto
+                /prefer claude-bedrock
+                /ask bedrock preferred
+                /prefer auto
+                /ask auto again
+                /workers claude-unscrubbed
+                /direct unscrubbed worker
+                /workers claude-aws
+                /direct worker with passthrough
+                /workers auto
+                /direct auto restored
+                /quit
+                """, "repl", "-C", project.toString());
+
+        assertThat(repl.exit()).as(repl.output()).isZero();
+        assertThat(repl.output()).doesNotContain("未知的 CLI id").contains(
+                "ignoring project team selection 'claude-bedrock'",
+                "ignoring project team selection 'claude-unscrubbed'",
+                "ignoring project team selection 'claude-aws'");
+        assertThat(Files.readAllLines(fakeLog)).as(repl.output()).containsExactly(
+                "safe", "safe", "bedrock", "bedrock", "bedrock", "safe", "scrub-off", "pass-env", "safe");
+    }
+
+    @Test
     void invalidInputAndWriteFailuresDoNotReportSuccessOrChangeTheSession() throws Exception {
         Path invalid = Files.createDirectories(tmp.resolve("project-i"));
         Result bad = steam("/coordinator nosuch\n/workers kiro,nosuch\n/coordinator\n/workers\n/quit\n",

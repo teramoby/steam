@@ -8,6 +8,7 @@ import io.speedle.steam.agent.IsolationPolicy;
 import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.agent.PromptRulesLoader;
 import io.speedle.steam.agent.TeamConfigStore;
+import io.speedle.steam.agent.TeamConfigStore.EffectiveTeam;
 import io.speedle.steam.agent.TerminalText;
 import io.speedle.steam.model.AgentHealth;
 import io.speedle.steam.model.AgentSpec;
@@ -65,6 +66,7 @@ import picocli.CommandLine.Spec;
                 SteamCommand.RulesSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
                 QueueCommand.class,
+                PatrolCommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
                 CommandLine.HelpCommand.class
@@ -268,6 +270,14 @@ public final class SteamCommand implements Callable<Integer> {
         @Option(names = {"-t", "--timeout"}, defaultValue = "300", description = "单步 CLI 执行超时秒数（默认 ${DEFAULT-VALUE}s）")
         long timeoutSeconds = 300;
 
+        @Option(names = "--stall-timeout", paramLabel = "<seconds>",
+                description = "Worker silence timeout in seconds (disabled if omitted or nonpositive).")
+        Long stallTimeoutSeconds;
+
+        Duration stallTimeout() {
+            return stallTimeoutSeconds == null ? null : Duration.ofSeconds(stallTimeoutSeconds);
+        }
+
         @Option(names = {"-v", "--verbose"}, description = "实时打印子 CLI 流式输出明细")
         boolean verbose;
 
@@ -296,22 +306,31 @@ public final class SteamCommand implements Callable<Integer> {
             return Set.copyOf(set);
         }
 
-        TeamConfig loadTeam(AgentRegistry registry) {
+        EffectiveTeam loadTeam(AgentRegistry registry) {
             Map<String, ModelOptions> coordOverrides = parseCoordinatorOptions(registry);
             Map<String, ModelOptions> workerOverrides = parseWorkerOptions(registry);
-            return new TeamConfigStore().loadEffective(
+            Set<String> cliSelections = new LinkedHashSet<>(normalizedAllowedAgents(registry));
+            if (prefer != null && !prefer.isBlank()) {
+                cliSelections.add(prefer);
+            }
+            EffectiveTeam effective = new TeamConfigStore().loadForRouting(
                     resolvedWorkspace(),
                     coordinator,
                     (workers == null || workers.isEmpty()) ? null : workers,
                     maxParallel,
                     coordOverrides,
                     workerOverrides,
-                    registry
+                    registry,
+                    cliSelections
             );
+            return new EffectiveTeam(normalizeTeam(registry, effective.config()), effective.registry());
         }
 
         TeamConfig normalizedTeam(AgentRegistry registry) {
-            TeamConfig raw = loadTeam(registry);
+            return loadTeam(registry).config();
+        }
+
+        private static TeamConfig normalizeTeam(AgentRegistry registry, TeamConfig raw) {
             return new TeamConfig(
                     normalizeAgentId(registry, raw.coordinator()),
                     normalizeAgentIdList(registry, raw.backupCoordinators()),
@@ -343,11 +362,11 @@ public final class SteamCommand implements Callable<Integer> {
             return Math.max(1, maxDesignRounds);
         }
 
-        OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
+        OrchestratorEngine.OrchestrationOptions toEngineOptions(EffectiveTeam effective, int raceTop, boolean applyWinner) {
             OrchestratorEngine.DesignGateMode designMode = resolvedDesignGateMode();
-            TeamConfig team = normalizedTeam(registry);
+            TeamConfig team = effective.config();
             return new OrchestratorEngine.OrchestrationOptions(
-                    normalizedAllowedAgents(registry),
+                    normalizedAllowedAgents(effective.registry()),
                     prefer,
                     !noReview,
                     !noWorktree,
@@ -363,7 +382,8 @@ public final class SteamCommand implements Callable<Integer> {
                     team.coordinatorOptions(),
                     team.workerOptions(),
                     designMode,
-                    resolvedMaxDesignRounds()
+                    resolvedMaxDesignRounds(),
+                    stallTimeout()
             );
         }
 
@@ -399,9 +419,9 @@ public final class SteamCommand implements Callable<Integer> {
     public Integer call() throws Exception {
         Path ws = common.resolvedWorkspace();
         CooldownStore cooldowns = new CooldownStore();
-        AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+        EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
         ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-        OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+        OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
 
         // Validate design-flag mutual exclusion before entering REPL or a one-shot run.
         OrchestratorEngine.DesignGateMode designGateMode = common.resolvedDesignGateMode();
@@ -409,12 +429,13 @@ public final class SteamCommand implements Callable<Integer> {
 
         if (promptWords == null || promptWords.isEmpty()) {
             SteamRepl repl = new SteamRepl(
-                    ws, registry, cooldowns, engine, ui,
-                    common.normalizedAllowedAgents(registry),
+                    ws, team.registry(), cooldowns, engine, ui,
+                    common.normalizedAllowedAgents(team.registry()),
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry),
+                    common.stallTimeout(),
+                    team.config(),
                     designGateMode,
                     maxDesignRounds
             );
@@ -423,7 +444,7 @@ public final class SteamCommand implements Callable<Integer> {
 
         String goal = String.join(" ", promptWords).trim();
         OrchestratorEngine.RunOutcome outcome = engine.run(
-                goal, List.of(), common.toEngineOptions(registry, 2, true));
+                goal, List.of(), common.toEngineOptions(team, 2, true));
         if (common.json) {
             System.out.println(JSON.writeValueAsString(outcome));
         } else {
@@ -562,12 +583,12 @@ public final class SteamCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             String goal = String.join(" ", words).trim();
             OrchestratorEngine.RunOutcome out = engine.run(
-                    goal, List.of(), common.toEngineOptions(registry, 2, true));
+                    goal, List.of(), common.toEngineOptions(team, 2, true));
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(out));
             } else {
@@ -590,13 +611,13 @@ public final class SteamCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             ExecutionResult res = engine.ask(
                     String.join(" ", words).trim(),
                     List.of(),
-                    common.toEngineOptions(registry, 2, false)
+                    common.toEngineOptions(team, 2, false)
             );
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(res));
@@ -620,13 +641,13 @@ public final class SteamCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             TaskPlan plan = engine.plan(
                     String.join(" ", words).trim(),
                     List.of(),
-                    common.toEngineOptions(registry, 2, false)
+                    common.toEngineOptions(team, 2, false)
             );
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(plan));
@@ -657,11 +678,11 @@ public final class SteamCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             ReviewVerdict verdict = engine.reviewCurrentChanges(
-                    baseRef, common.toEngineOptions(registry, 2, false));
+                    baseRef, common.toEngineOptions(team, 2, false));
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(verdict));
             } else {
@@ -694,12 +715,12 @@ public final class SteamCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             RaceOutcome out = engine.race(
                     String.join(" ", words).trim(),
-                    common.toEngineOptions(registry, top, !noApply)
+                    common.toEngineOptions(team, top, !noApply)
             );
             if (common.json) {
                 System.out.println(JSON.writeValueAsString(out));
@@ -836,19 +857,20 @@ public final class SteamCommand implements Callable<Integer> {
         public Integer call() {
             Path ws = common.resolvedWorkspace();
             CooldownStore cooldowns = new CooldownStore();
-            AgentRegistry registry = new AgentRegistry(cooldowns, ws);
+            EffectiveTeam team = common.loadTeam(new AgentRegistry(cooldowns, ws));
             ConsoleUi ui = ConsoleUi.defaults(common.quiet, common.verbose);
-            OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            OrchestratorEngine engine = new OrchestratorEngine(ws, team.registry(), cooldowns, ui);
             // Validate mutual exclusion before entering interactive REPL.
             OrchestratorEngine.DesignGateMode designGateMode = common.resolvedDesignGateMode();
             int maxDesignRounds = common.resolvedMaxDesignRounds();
             SteamRepl repl = new SteamRepl(
-                    ws, registry, cooldowns, engine, ui,
-                    common.normalizedAllowedAgents(registry),
+                    ws, team.registry(), cooldowns, engine, ui,
+                    common.normalizedAllowedAgents(team.registry()),
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry),
+                    common.stallTimeout(),
+                    team.config(),
                     designGateMode,
                     maxDesignRounds
             );
@@ -970,24 +992,18 @@ public final class SteamCommand implements Callable<Integer> {
 
             boolean cliOverride = (coordinator != null && !coordinator.isBlank())
                     || (workers != null && !workers.isEmpty());
-            TeamConfig effective = store.loadEffective(
+            EffectiveTeam effective = store.loadForRouting(
                     ws,
                     coordinator,
                     (workers == null || workers.isEmpty()) ? null : workers,
                     null,
                     Map.of(),
                     Map.of(),
-                    registry
+                    registry,
+                    Set.of()
             );
-            TeamConfig team = new TeamConfig(
-                    CommonOptions.normalizeAgentId(registry, effective.coordinator()),
-                    CommonOptions.normalizeAgentIdList(registry, effective.backupCoordinators()),
-                    CommonOptions.normalizeAgentIdList(registry, effective.workers()),
-                    effective.maxParallelWorkers(),
-                    effective.coordinatorOptions(),
-                    effective.workerOptions()
-            );
-            Map<String, Object> payload = teamPayload(registry, store, ws, team, cliOverride);
+            TeamConfig team = CommonOptions.normalizeTeam(registry, effective.config());
+            Map<String, Object> payload = teamPayload(effective.registry(), store, ws, team, cliOverride);
             if (json) {
                 System.out.println(JSON.writeValueAsString(payload));
             } else if (!reset && !hasUpdates) {
@@ -1007,7 +1023,9 @@ public final class SteamCommand implements Callable<Integer> {
                 boolean cliOverride
         ) {
             long now = Instant.now().getEpochSecond();
-            List<AgentHealth> health = registry.inspectFast();
+            List<AgentHealth> health = registry.inspectFast().stream()
+                    .filter(h -> !registry.requiresExplicitSelection(h.spec().id()))
+                    .toList();
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("source", store.describeSource(ws, cliOverride));
             payload.put("coordinator", team.isAutoCoordinator() ? "auto" : team.coordinator());

@@ -54,6 +54,13 @@ public final class FailoverExecutor {
             Duration timeout,
             Map<String, ModelOptions> modelOptionsByAgent
     ) {
+        return executeWithFailover(criteria, prompt, workingDir, allowWrite, timeout, null, modelOptionsByAgent);
+    }
+
+    public ExecutionResult executeWithFailover(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, boolean allowWrite,
+            Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent
+    ) {
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
             throw new IllegalStateException(
@@ -84,6 +91,7 @@ public final class FailoverExecutor {
                         allowWrite,
                         modelOptions,
                         timeout,
+                        stallTimeout,
                         ui.liveLineListener(spec.id(), progress)
                 );
             }
@@ -97,10 +105,18 @@ public final class FailoverExecutor {
             trail.add(spec.id() + ":" + fk.name().toLowerCase());
             lastFailure = res.withFailoverTrail(trail);
 
+            if (fk == FailureKind.CANCELLED) {
+                // Cancellation is never cooldown-eligible; do not try another candidate.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
+            }
+
             boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
             String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
             if (fk.isCooldownEligible()) {
+                // Record a genuine provider outage before honouring a late interrupt, so the
+                // circuit breaker still trips even when cancellation arrives during teardown.
                 CooldownEntry cd = cooldownStore.record(
                         spec.id(),
                         fk,
@@ -122,6 +138,12 @@ public final class FailoverExecutor {
             } else {
                 String summary = modelDetail != null ? modelDetail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
                 ui.error(badge, summary);
+            }
+
+            if (Thread.currentThread().isInterrupted()) {
+                // Stop the chain after any cooldown above; do not start the next candidate.
+                ui.warn(badge, "执行已取消，停止后续自动切换");
+                break;
             }
         }
 

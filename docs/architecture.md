@@ -20,13 +20,14 @@ Shared engineering rules are optional Markdown files loaded by `PromptRulesLoade
 
 | Package | Contents |
 | --- | --- |
-| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
+| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `patrol`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
 | `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
 | `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
 | `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
 | `merge` | `MergeQueueStore`, `MergeTrainExecutor`, and `MergeChecksConfig`: persistent queue state, serial integration, and queue-head check configuration. |
+| `patrol` | A read-only inspector for worktrees, run artifacts, cooldowns, queue state, and optional GitHub PR health. |
 | `history` | `RunHistoryStore` appends run records to `<repo>/.steam/history.jsonl`. |
 | `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`. |
 
@@ -65,6 +66,12 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 `io.speedle.steam.merge` is a local, opt-in integration path for already-reviewed branches. `.steam/merge-queue.json` preserves arrival order; a separate file lock serializes queue operations across processes in the same checkout. A run holds that lock from selection until the item is removed or held, so checks execute only at the queue head.
 
 The train pins the reviewed source and target SHAs and merges the target into a temporary worktree. It requires the same stable patch ID before and after a refresh and then runs the integration checkout's `.steam/checks.json` as direct argv commands with bounded diagnostics and timeouts. The result records refresh equivalence and the exact verified SHA. Integration fast-forwards the checked-out target (or compare-and-swaps its ref when not checked out); a target that moves during checks is held rather than merged without verification. The reviewed source branch is not updated.
+
+## Patrol and worker timeouts
+
+`CliRunner` can enforce a worker silence limit independently of the hard step timeout. Reads on either pipe refresh a monotonic activity timestamp, including partial lines. On a stall it terminates the process tree and reports `TIMEOUT`, allowing worker failover. The default remains hard-timeout-only.
+
+Patrol uses read-only Git commands and an atomic merge queue snapshot that does not acquire or create the queue lock. Age is advisory: a stale directory may still be in use. Only `--github` queries `gh`, with a bounded timeout. Only `--summarize` invokes an agent, in `EXPLORE` with tools disabled, using fixed finding labels and suggestions rather than artifact bodies, paths, or free-form metadata.
 
 ## Safety notes
 

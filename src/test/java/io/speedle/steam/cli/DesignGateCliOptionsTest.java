@@ -8,6 +8,7 @@ import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.orchestrator.OrchestratorEngine;
 import io.speedle.steam.orchestrator.OrchestratorEngine.DesignGateMode;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,22 +25,27 @@ class DesignGateCliOptionsTest {
         AgentRegistry registry = new AgentRegistry(store, List.of(), List.of(tempDir));
 
         SteamCommand.CommonOptions require = new SteamCommand.CommonOptions();
+        require.cwd = tempDir;
         require.requireDesign = true;
-        OrchestratorEngine.OrchestrationOptions requireOpts = require.toEngineOptions(registry, 2, true);
+        require.stallTimeoutSeconds = 60L;
+        OrchestratorEngine.OrchestrationOptions requireOpts = require.toEngineOptions(require.loadTeam(registry), 2, true);
         assertThat(requireOpts.designGateMode()).isEqualTo(DesignGateMode.REQUIRE);
         assertThat(requireOpts.maxDesignRounds()).isEqualTo(3);
+        assertThat(requireOpts.stallTimeout()).isEqualTo(Duration.ofSeconds(60));
 
         SteamCommand.CommonOptions skip = new SteamCommand.CommonOptions();
+        skip.cwd = tempDir;
         skip.skipDesign = true;
         skip.maxDesignRounds = 5;
-        OrchestratorEngine.OrchestrationOptions skipOpts = skip.toEngineOptions(registry, 2, true);
+        OrchestratorEngine.OrchestrationOptions skipOpts = skip.toEngineOptions(skip.loadTeam(registry), 2, true);
         assertThat(skipOpts.designGateMode()).isEqualTo(DesignGateMode.SKIP);
         assertThat(skipOpts.maxDesignRounds()).isEqualTo(5);
 
         SteamCommand.CommonOptions both = new SteamCommand.CommonOptions();
+        both.cwd = tempDir;
         both.requireDesign = true;
         both.skipDesign = true;
-        assertThatThrownBy(() -> both.toEngineOptions(registry, 2, true))
+        assertThatThrownBy(() -> both.toEngineOptions(both.loadTeam(registry), 2, true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("mutually exclusive");
         assertThatThrownBy(both::resolvedDesignGateMode)

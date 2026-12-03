@@ -225,6 +225,19 @@ class WorkerIsolationArgvTest {
     }
 
     @Test
+    void promptOnlyAgentsIgnoreCustomDenyEntriesInGuardrail() {
+        for (String id : List.of("kiro", "codex", "cursor", "dsh")) {
+            AgentSpec base = spec(id);
+            AgentSpec custom = base.withAddedDenials(List.of("WebFetch"), List.of("curl *"));
+
+            assertThat(IsolationPolicy.guardrailPreamble(custom)).as(id)
+                    .isEqualTo(IsolationPolicy.guardrailPreamble(base))
+                    .doesNotContain("curl", "WebFetch");
+            assertThat(CliRunner.nativeDenyArguments(custom, "/h", null)).as(id).isEmpty();
+        }
+    }
+
+    @Test
     void denyTokensSurviveModelOverrideAndStayBeforeTemplate() {
         ExecutionResult r = runner.executeConfigured(spec("claude"), TaskPhase.CODE, "x", workDir, true,
                 new ModelOptions("some-model", "high"), TIMEOUT, null);

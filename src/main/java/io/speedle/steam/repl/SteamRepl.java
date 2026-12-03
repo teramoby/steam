@@ -79,6 +79,7 @@ public final class SteamRepl {
     private final ConsoleUi ui;
     private final Set<String> allowedAgents;
     private final Duration timeout;
+    private final Duration stallTimeout;
     private final List<String> backupCoordinators;
     private final int maxParallelWorkers;
     private String preferredAgent;
@@ -118,13 +119,22 @@ public final class SteamRepl {
             TeamConfig team
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
-                initialPreferredAgent, crossReviewEnabled, timeout, team,
+                initialPreferredAgent, crossReviewEnabled, timeout, null, team);
+    }
+
+    public SteamRepl(
+            Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
+            ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
+            Duration timeout, Duration stallTimeout, TeamConfig team
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, stallTimeout, team,
                 OrchestratorEngine.DesignGateMode.AUTO, 3);
     }
 
     /**
      * CLI entry that propagates {@code --require-design} / {@code --skip-design} /
-     * {@code --max-design-rounds} into interactive runs.
+     * {@code --max-design-rounds} into interactive runs, along with the stall timeout.
      */
     public SteamRepl(
             Path workspace,
@@ -141,8 +151,20 @@ public final class SteamRepl {
             int maxDesignRounds
     ) {
         this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
-                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace),
+                initialPreferredAgent, crossReviewEnabled, timeout, null, team,
                 designGateMode, maxDesignRounds);
+    }
+
+    public SteamRepl(
+            Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
+            ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
+            Duration timeout, Duration stallTimeout, TeamConfig team,
+            OrchestratorEngine.DesignGateMode designGateMode, int maxDesignRounds
+    ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, createIntake(workspace),
+                (goal, history, opts) -> engine.run(goal, history, opts), new PromptRulesLoader(),
+                designGateMode, maxDesignRounds, stallTimeout);
     }
 
     /** A null intake keeps the original behavior without a DeepSeek key: every turn goes to the engine. */
@@ -262,6 +284,18 @@ public final class SteamRepl {
             OrchestratorEngine.DesignGateMode designGateMode,
             int maxDesignRounds
     ) {
+        this(workspace, registry, cooldownStore, engine, ui, allowedAgents,
+                initialPreferredAgent, crossReviewEnabled, timeout, team, intake, runStep,
+                rulesLoader, designGateMode, maxDesignRounds, null);
+    }
+
+    private SteamRepl(
+            Path workspace, AgentRegistry registry, CooldownStore cooldownStore, OrchestratorEngine engine,
+            ConsoleUi ui, Set<String> allowedAgents, String initialPreferredAgent, boolean crossReviewEnabled,
+            Duration timeout, TeamConfig team, IntakeAgent intake, RunStep runStep, PromptRulesLoader rulesLoader,
+            OrchestratorEngine.DesignGateMode designGateMode, int maxDesignRounds,
+            Duration stallTimeout
+    ) {
         this.intake = intake;
         this.runStep = runStep;
         this.workspace = workspace;
@@ -273,6 +307,7 @@ public final class SteamRepl {
         this.preferredAgent = initialPreferredAgent;
         this.crossReviewEnabled = crossReviewEnabled;
         this.timeout = timeout;
+        this.stallTimeout = stallTimeout;
         this.rulesLoader = rulesLoader == null ? new PromptRulesLoader() : rulesLoader;
         TeamConfig effective = team == null ? TeamConfig.autoDefaults() : team;
         this.coordinatorAgent = effective.isAutoCoordinator() ? null : effective.coordinator();
@@ -683,7 +718,8 @@ public final class SteamRepl {
                 coordinatorOptions,
                 workerOptions,
                 designGateMode,
-                maxDesignRounds
+                maxDesignRounds,
+                stallTimeout
         );
     }
 

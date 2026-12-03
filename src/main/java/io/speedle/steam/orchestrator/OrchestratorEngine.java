@@ -290,10 +290,12 @@ public final class OrchestratorEngine {
         try {
             return runTaskPlan(taskPlan, plannerId, runId, opts, rules);
         } finally {
-            try {
-                inbox.finishRun(runId);
-            } catch (IOException e) {
-                ui.warn("inbox", "Could not remove inbox signing key for run " + runId);
+            if (runId != null) {
+                try {
+                    inbox.finishRun(runId);
+                } catch (IOException e) {
+                    ui.warn("inbox", "Could not remove signing key or directive ledger for run " + runId);
+                }
             }
         }
     }
@@ -308,15 +310,17 @@ public final class OrchestratorEngine {
             } catch (FileAlreadyExistsException e) {
                 // Never reuse a previous run's inbox.
             } catch (IOException e) {
-                throw new UncheckedIOException("Could not start task inbox for run " + runId, e);
+                ui.warn("inbox", "Mid-run task inbox disabled for this run: " + e.getMessage());
+                return null;
             }
         }
-        throw new IllegalStateException("Could not allocate a fresh task inbox run ID");
+        ui.warn("inbox", "Mid-run task inbox disabled for this run: could not allocate a fresh inbox run ID");
+        return null;
     }
 
     private RunOutcome runTaskPlan(TaskPlan taskPlan, String plannerId, String runId,
                                    OrchestrationOptions opts, PromptRulesLoader.LoadedRules rules) {
-        ui.step("inbox", "Run " + runId + " — steam inbox --run " + runId);
+        if (runId != null) ui.step("inbox", "Run " + runId + " — steam inbox --run " + runId);
         ui.success(ConsoleUi.formatAgentPhase(plannerId, TaskPhase.PLAN),
                 "已拆解 " + taskPlan.tasks().size() + " 个协作子任务");
         for (TaskNode t : taskPlan.tasks()) {
@@ -344,7 +348,8 @@ public final class OrchestratorEngine {
                     rec.summary()));
         }
         try {
-            for (TaskInboxStore.InboxStatus status : inbox.statuses(runId)) {
+            for (TaskInboxStore.InboxStatus status : runId == null
+                    ? List.<TaskInboxStore.InboxStatus>of() : inbox.statuses(runId)) {
                 if (!status.messages().isEmpty()) {
                     int pending = status.pending().size();
                     summary.append(String.format("- Inbox %s/%s: %d ACKed, %d pending%n",
@@ -726,6 +731,8 @@ public final class OrchestratorEngine {
             OrchestrationOptions opts,
             PromptRulesLoader.LoadedRules rules
     ) {
+        String worktreeRunId = runId != null ? runId
+                : UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         Map<String, TaskNode> byId = new LinkedHashMap<>();
         for (TaskNode t : tasks) {
             byId.put(t.id(), t);
@@ -792,7 +799,7 @@ public final class OrchestratorEngine {
                     callables.add(() -> {
                         WorktreeManager.WorktreeHandle handle = null;
                         if (gitCtx != null) {
-                            handle = worktreeManager.createWorktree(gitCtx, runId, node.id(), waveBaseSha);
+                            handle = worktreeManager.createWorktree(gitCtx, worktreeRunId, node.id(), waveBaseSha);
                             createdHandles.add(handle);
                         }
                         TaskExecutionRecord rec;
@@ -851,6 +858,7 @@ public final class OrchestratorEngine {
             TaskNode node, TaskExecutionRecord rec, WorktreeManager.GitContext gitCtx,
             WorktreeManager.WorktreeHandle handle, String runId, ReviewedInbox reviewedInbox
     ) {
+        if (runId == null) return mergeApprovedTask(node, rec, gitCtx, handle);
         try {
             // Directives arriving while a task waits for its wave must block integration.
             return inbox.withTaskLock(runId, node.id(), () -> {
@@ -868,25 +876,30 @@ public final class OrchestratorEngine {
                     return reviewBlocked(node, rec.authorAgentId(), rec.reviewerAgentId(),
                             rec.reviewRounds(), rec.failoverTrail(), "Inbox directives changed before integration");
                 }
-                if (gitCtx == null || handle == null) {
-                    return rec;
-                }
-                WorktreeManager.MergeResult merge = worktreeManager.mergeBranch(
-                        gitCtx.repoRoot(), handle.branchName(), node.id() + " - " + node.title());
-                if (merge.merged()) {
-                    ui.success("git:merge", "任务 [" + node.id() + "] 已合入分支 " + gitCtx.currentBranch());
-                } else {
-                    ui.warn("git:merge", merge.message());
-                }
-                return new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
-                        rec.reviewerAgentId(), true, merge.merged(), rec.reviewRounds(), rec.failoverTrail(),
-                        merge.merged() ? rec.summary() : rec.summary() + " (" + merge.message() + ")");
+                return mergeApprovedTask(node, rec, gitCtx, handle);
             });
         } catch (IOException | UncheckedIOException | IllegalArgumentException e) {
             return new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
                     rec.reviewerAgentId(), false, false, rec.reviewRounds(), rec.failoverTrail(),
                     "Task not approved: could not verify inbox ACKs");
         }
+    }
+
+    private TaskExecutionRecord mergeApprovedTask(
+            TaskNode node, TaskExecutionRecord rec, WorktreeManager.GitContext gitCtx,
+            WorktreeManager.WorktreeHandle handle
+    ) {
+        if (gitCtx == null || handle == null) return rec;
+        WorktreeManager.MergeResult merge = worktreeManager.mergeBranch(
+                gitCtx.repoRoot(), handle.branchName(), node.id() + " - " + node.title());
+        if (merge.merged()) {
+            ui.success("git:merge", "任务 [" + node.id() + "] 已合入分支 " + gitCtx.currentBranch());
+        } else {
+            ui.warn("git:merge", merge.message());
+        }
+        return new TaskExecutionRecord(rec.taskId(), rec.title(), rec.authorAgentId(),
+                rec.reviewerAgentId(), true, merge.merged(), rec.reviewRounds(), rec.failoverTrail(),
+                merge.merged() ? rec.summary() : rec.summary() + " (" + merge.message() + ")");
     }
 
     private TaskExecutionRecord executeSingleTaskWithReview(
@@ -907,8 +920,8 @@ public final class OrchestratorEngine {
         String lastReviewer = "";
         int maxRounds = opts.enableCrossReview() ? Math.max(1, opts.maxReviewRounds()) : 1;
         int inboxRetries = Math.max(1, opts.maxReviewRounds());
-        TaskInboxStore.InboxStatus status = inbox.status(runId, node.id());
-        var inboxAccess = new CliRunner.InboxAccess(status.inboxPath(), status.ackPath());
+        TaskInboxStore.InboxStatus status = runId == null ? null : inbox.status(runId, node.id());
+        var inboxAccess = status == null ? null : new CliRunner.InboxAccess(status.inboxPath(), status.ackPath());
 
         for (int round = 1, reviewRound = 1; ; round++) {
             String hint = node.title() + " " + node.description() + " " + (node.preferredSpecialty() == null ? "" : node.preferredSpecialty());
@@ -936,8 +949,8 @@ public final class OrchestratorEngine {
             boolean hasDiff = handle != null && worktreeManager.commitPendingAndCheckChanges(
                     handle.worktreePath(), handle.baseSha(),
                     "steam(" + node.id() + "): " + node.title());
-            status = inbox.status(runId, node.id());
-            if (!status.pending().isEmpty()) {
+            if (runId != null) status = inbox.status(runId, node.id());
+            if (status != null && !status.pending().isEmpty()) {
                 if (inboxRetries-- == 0) {
                     return inboxBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, status);
                 }
@@ -945,7 +958,7 @@ public final class OrchestratorEngine {
                 continue;
             }
 
-            boolean hasDirectives = !status.messages().isEmpty();
+            boolean hasDirectives = status != null && !status.messages().isEmpty();
             if (hasDirectives && (!opts.enableCrossReview() || gitCtx == null || handle == null)) {
                 return reviewBlocked(node, lastAuthor, "", round, combinedTrail,
                         "Independent review is required for tasks with inbox directives");
@@ -980,7 +993,7 @@ public final class OrchestratorEngine {
             if (hasDirectives && !hasDiff) {
                 taskSpec += "\nThere is no diff. Verify the existing worktree satisfies the task and directives before approving.";
             }
-            var reviewedDirectives = status.messages();
+            List<TaskInboxStore.InboxMessage> reviewedDirectives = status == null ? List.of() : status.messages();
             String reviewPrompt = buildReviewPrompt(
                     taskSpec, node.acceptance(), diff, rules, reviewedDirectives);
             StrengthRouter.RoutingCriteria reviewCriteria = reviewCriteriaFor(hint, opts, lastAuthor, lastAuthorVendor);
@@ -1007,14 +1020,14 @@ public final class OrchestratorEngine {
             }
             String reviewBadge = ConsoleUi.formatAgentPhase(lastReviewer, TaskPhase.REVIEW);
             // A directive can also arrive while the independent reviewer is running.
-            status = inbox.status(runId, node.id());
-            if (!status.pending().isEmpty()) {
+            if (runId != null) status = inbox.status(runId, node.id());
+            if (status != null && !status.pending().isEmpty()) {
                 if (inboxRetries-- == 0) {
                     return inboxBlocked(node, lastAuthor, lastReviewer, round, combinedTrail, status);
                 }
                 continue;
             }
-            if (!status.messages().equals(reviewedDirectives)) {
+            if (status != null && !status.messages().equals(reviewedDirectives)) {
                 if (inboxRetries-- == 0) {
                     return reviewBlocked(node, lastAuthor, lastReviewer, round, combinedTrail,
                             "Inbox directives changed during independent review");

@@ -25,7 +25,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -38,6 +37,8 @@ public final class TaskInboxStore {
     private static final String LATEST_RUN = "latest-run.txt";
     private static final String INBOX_SUFFIX = ".inbox.md";
     private static final String ACK_SUFFIX = ".inbox-ack.md";
+    private static final String LEDGER_SUFFIX = ".directives";
+    private static final String LOCK_SUFFIX = ".inbox.lock";
     private static final Pattern ID = Pattern.compile("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}");
     private static final Pattern MESSAGE = Pattern.compile(
             "^([1-9][0-9]*)\\. (\\S+) \\[token:([0-9a-f]{16})\\] \\[sig:([0-9a-f]{64})\\] (.+)$");
@@ -47,7 +48,6 @@ public final class TaskInboxStore {
     private static final HexFormat HEX = HexFormat.of();
     private static final String HMAC = "HmacSHA256";
     private static final int KEY_BYTES = 32;
-    private static final System.Logger LOG = System.getLogger(TaskInboxStore.class.getName());
     // FileChannel rejects overlapping locks in the same JVM, even across store instances.
     private static final Object[] JVM_LOCKS = IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
 
@@ -77,21 +77,44 @@ public final class TaskInboxStore {
         Path run = runsDirectory(true).resolve(runId);
         Files.createDirectory(run);
         Path key = createRunKey(runId);
+        Path ledger = key.resolveSibling(runId + ".ledger");
+        boolean ledgerCreated = false;
         boolean published = false;
         try {
+            Files.createDirectory(ledger);
+            ledgerCreated = true;
             for (String taskId : new TreeSet<>(taskIds)) {
+                Files.createFile(ledger.resolve(taskId + LOCK_SUFFIX));
+                Files.createFile(ledger.resolve(taskId + LEDGER_SUFFIX));
                 Files.createFile(run.resolve(taskId + INBOX_SUFFIX));
             }
             atomicWrite(run.getParent().resolve(LATEST_RUN), runId + "\n");
             published = true;
         } finally {
-            if (!published) Files.deleteIfExists(key);
+            if (!published) {
+                Files.deleteIfExists(key);
+                if (ledgerCreated) removeLedger(ledger);
+            }
         }
     }
 
-    /** Retire the signing key; historical raw files are no longer a trusted status source. */
+    /** Retire trusted run state; the workspace mirrors are left for reference only. */
     public void finishRun(String runId) throws IOException {
         Files.deleteIfExists(keyPath(runId));
+        removeLedger(ledgerDirectory(runId));
+    }
+
+    private static void removeLedger(Path ledger) throws IOException {
+        if (Files.notExists(ledger, NOFOLLOW_LINKS)) return;
+        try (var locks = Files.newDirectoryStream(ledger, "*" + LOCK_SUFFIX)) {
+            for (Path lock : locks) {
+                String name = lock.getFileName().toString();
+                String taskId = name.substring(0, name.length() - LOCK_SUFFIX.length());
+                lockTask(ledger, taskId, () -> Files.deleteIfExists(ledger.resolve(taskId + LEDGER_SUFFIX)));
+                Files.delete(lock);
+            }
+        }
+        Files.delete(ledger);
     }
 
     public String resolveRunId(String runId) throws IOException {
@@ -112,17 +135,26 @@ public final class TaskInboxStore {
         if (text.isBlank()) {
             throw new IllegalArgumentException("Inbox instruction must not be blank.");
         }
-        Path path = inboxPath(runId, taskId);
-        return lockTask(path.getParent(), taskId, () -> {
-            String content = readRequiredFile(path);
+        inboxPath(runId, taskId);
+        Path ledger = ledgerDirectory(runId);
+        Path records = ledger.resolve(taskId + LEDGER_SUFFIX);
+        return lockTask(ledger, taskId, () -> {
             Mac mac = runMac(runId);
-            int sequence = Math.incrementExact(parseMessages(content, mac, runId, taskId).stream()
-                    .mapToInt(entry -> entry.message().sequence()).max().orElse(0));
+            String content = readRequiredFile(records);
+            int sequence = Math.incrementExact(parseMessages(content, mac, runId, taskId).size());
             InboxMessage message = new InboxMessage(sequence, Instant.now(), text);
             String token = HEX.formatHex(randomBytes(8));
             String sig = HEX.formatHex(sign(mac, runId, taskId, sequence, token, text));
-            atomicWrite(path, newlineTerminated(content) + sequence + ". " + message.timestampUtc()
-                    + " [token:" + token + "] [sig:" + sig + "] " + text + "\n");
+            String updated = content + sequence + ". " + message.timestampUtc()
+                    + " [token:" + token + "] [sig:" + sig + "] " + text + "\n";
+            atomicWrite(records, updated);
+            try {
+                // Regenerate the mirror from trusted records, never from worker-edited content.
+                atomicWrite(registeredRun(runId).resolve(taskId + INBOX_SUFFIX), updated);
+            } catch (IOException | IllegalArgumentException e) {
+                throw new IOException("Directive #" + sequence + " was recorded but could not be mirrored for "
+                        + runId + "/" + taskId, e);
+            }
             return message;
         });
     }
@@ -134,8 +166,8 @@ public final class TaskInboxStore {
     public Path inboxPath(String runId, String taskId) throws IOException {
         validateId(taskId, "taskId");
         Path path = registeredRun(runId).resolve(taskId + INBOX_SUFFIX);
-        requireRegularFile(path);
-        if (Files.notExists(path, NOFOLLOW_LINKS)) {
+        runKeyAvailable(runId);
+        if (Files.notExists(ledgerDirectory(runId).resolve(taskId + LEDGER_SUFFIX), NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Unknown inbox task: " + taskId + " (run " + runId + ")");
         }
         return path;
@@ -143,11 +175,12 @@ public final class TaskInboxStore {
 
     public List<InboxStatus> statuses(String runId) throws IOException {
         Path run = registeredRun(runId);
+        runKeyAvailable(runId);
         TreeSet<String> taskIds = new TreeSet<>();
-        try (var files = Files.newDirectoryStream(run, "*" + INBOX_SUFFIX)) {
+        try (var files = Files.newDirectoryStream(ledgerDirectory(runId), "*" + LEDGER_SUFFIX)) {
             for (Path path : files) {
                 String name = path.getFileName().toString();
-                String id = name.substring(0, name.length() - INBOX_SUFFIX.length());
+                String id = name.substring(0, name.length() - LEDGER_SUFFIX.length());
                 if (validId(id)) taskIds.add(id);
             }
         }
@@ -160,8 +193,8 @@ public final class TaskInboxStore {
 
     /** Serialize a final status check and integration with concurrent directive appends. */
     public <T> T withTaskLock(String runId, String taskId, Supplier<T> action) throws IOException {
-        Path path = inboxPath(runId, taskId);
-        return lockTask(path.getParent(), taskId, action::get);
+        inboxPath(runId, taskId);
+        return lockTask(ledgerDirectory(runId), taskId, action::get);
     }
 
     private Path registeredRun(String runId) throws IOException {
@@ -174,7 +207,9 @@ public final class TaskInboxStore {
 
     private InboxStatus readStatus(Path inbox, String runId, String taskId) throws IOException {
         Path ack = inbox.resolveSibling(taskId + ACK_SUFFIX);
-        List<StoredMessage> entries = parseMessages(readRequiredFile(inbox), runMac(runId), runId, taskId);
+        Mac mac = runMac(runId);
+        Path records = ledgerDirectory(runId).resolve(taskId + LEDGER_SUFFIX);
+        List<StoredMessage> entries = parseMessages(readRequiredFile(records), mac, runId, taskId);
         Map<Integer, String> tokens = new LinkedHashMap<>();
         entries.forEach(entry -> tokens.put(entry.message().sequence(), entry.token()));
         List<InboxMessage> messages = entries.stream().map(StoredMessage::message).toList();
@@ -183,31 +218,28 @@ public final class TaskInboxStore {
                 messages.stream().filter(message -> !acks.containsKey(message.sequence())).toList());
     }
 
-    private static List<StoredMessage> parseMessages(String content, Mac mac, String runId, String taskId) {
-        var entries = new TreeMap<Integer, StoredMessage>();
-        int rejected = 0;
+    private static List<StoredMessage> parseMessages(String content, Mac mac, String runId, String taskId)
+            throws IOException {
+        var entries = new ArrayList<StoredMessage>();
         for (String line : content.lines().toList()) {
-            if (line.isBlank()) continue;
             var m = MESSAGE.matcher(line);
             if (m.matches()) {
                 try {
                     int seq = Integer.parseInt(m.group(1));
                     String token = m.group(3);
                     String text = m.group(5);
-                    if (MessageDigest.isEqual(sign(mac, runId, taskId, seq, token, text), HEX.parseHex(m.group(4)))) {
-                        var entry = new StoredMessage(new InboxMessage(seq, Instant.parse(m.group(2)), text), token);
-                        if (entries.putIfAbsent(seq, entry) == null) continue;
+                    if (seq == entries.size() + 1
+                            && MessageDigest.isEqual(sign(mac, runId, taskId, seq, token, text), HEX.parseHex(m.group(4)))) {
+                        entries.add(new StoredMessage(new InboxMessage(seq, Instant.parse(m.group(2)), text), token));
+                        continue;
                     }
                 } catch (NumberFormatException | DateTimeParseException ignored) {
-                    // Malformed directives never enter the trusted snapshot.
+                    // Fall through to reject the entire snapshot.
                 }
             }
-            rejected++;
+            throw new IOException("Invalid directive ledger for " + runId + "/" + taskId);
         }
-        if (rejected > 0) {
-            LOG.log(System.Logger.Level.WARNING, "Ignored {0} invalid inbox line(s) for {1}/{2}", rejected, runId, taskId);
-        }
-        return List.copyOf(entries.values());
+        return List.copyOf(entries);
     }
 
     private static byte[] sign(Mac mac, String runId, String taskId, int seq, String token, String text) {
@@ -220,7 +252,7 @@ public final class TaskInboxStore {
         try (var in = Files.newInputStream(keyPath(runId), NOFOLLOW_LINKS)) {
             key = in.readNBytes(KEY_BYTES + 1);
         } catch (NoSuchFileException e) {
-            throw new IllegalArgumentException("Inbox signing key unavailable for run " + runId + " (the run may have ended).");
+            throw unavailableKey(runId);
         }
         if (key.length != KEY_BYTES) throw new IOException("Invalid inbox signing key for run " + runId);
         try {
@@ -238,7 +270,9 @@ public final class TaskInboxStore {
         Path ancestor = keyDir;
         while (Files.notExists(ancestor, NOFOLLOW_LINKS)) ancestor = ancestor.getParent();
         Path resolved = ancestor.toRealPath().resolve(ancestor.relativize(keyDir));
-        if (resolved.startsWith(root)) throw new IOException("Inbox signing keys must be outside the workspace");
+        if (keyDir.startsWith(workspace) || resolved.startsWith(root)) {
+            throw new IOException("Inbox signing keys must be outside the workspace");
+        }
         Files.createDirectories(keyDir.getParent());
         if (Files.getFileStore(keyDir.getParent()).supportsFileAttributeView("posix")) {
             try {
@@ -251,6 +285,10 @@ public final class TaskInboxStore {
         }
         Path key = keyPath(runId);
         if (Files.getFileStore(keyDir).supportsFileAttributeView("posix")) {
+            var permissions = Files.getPosixFilePermissions(keyDir, NOFOLLOW_LINKS);
+            if (!PosixFilePermissions.fromString("rwx------").containsAll(permissions)) {
+                throw new IOException("Inbox key directory must have owner-only permissions: " + keyDir);
+            }
             Files.createFile(key, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         } else {
             Files.createFile(key);
@@ -266,6 +304,20 @@ public final class TaskInboxStore {
 
     private Path keyPath(String runId) throws IOException {
         return directory(keyDir, false).resolve(validateId(runId, "runId") + ".key");
+    }
+
+    private Path ledgerDirectory(String runId) throws IOException {
+        return directory(keyPath(runId).resolveSibling(runId + ".ledger"), false);
+    }
+
+    private void runKeyAvailable(String runId) throws IOException {
+        Path key = keyPath(runId);
+        requireRegularFile(key);
+        if (Files.notExists(key, NOFOLLOW_LINKS)) throw unavailableKey(runId);
+    }
+
+    private static IllegalArgumentException unavailableKey(String runId) {
+        return new IllegalArgumentException("Inbox signing key unavailable for run " + runId + " (the run may have ended).");
     }
 
     private static byte[] randomBytes(int size) {
@@ -363,13 +415,12 @@ public final class TaskInboxStore {
     }
 
     private static <T> T lockTask(Path run, String taskId, IoAction<T> action) throws IOException {
-        Path lockPath = run.resolve(taskId + ".inbox.lock");
+        Path lockPath = run.resolve(taskId + LOCK_SUFFIX);
         // Case-fold the mutex index for case-insensitive filesystems.
         int stripe = Math.floorMod(lockPath.toString().toLowerCase(Locale.ROOT).hashCode(),
                 JVM_LOCKS.length);
         synchronized (JVM_LOCKS[stripe]) {
-            try (var channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE, NOFOLLOW_LINKS);
+            try (var channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, NOFOLLOW_LINKS);
                  var lock = channel.lock()) {
                 return action.run();
             }
@@ -379,10 +430,6 @@ public final class TaskInboxStore {
     @FunctionalInterface
     private interface IoAction<T> {
         T run() throws IOException;
-    }
-
-    private static String newlineTerminated(String content) {
-        return content.isEmpty() || content.endsWith("\n") ? content : content + "\n";
     }
 
     private static String singleLine(String text) {

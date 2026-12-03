@@ -20,15 +20,15 @@ Shared engineering rules are optional Markdown files loaded by `PromptRulesLoade
 
 | Package | Contents |
 | --- | --- |
-| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
-| `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
-| `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. |
+| `cli` | `SteamCommand` (Picocli root) with subcommands `agents` (alias `doctor`), `run`, `ask`, `plan`, `review`, `race`, `team`, `queue`, `rules`, `tell`, `inbox`, `cooldowns`, `repl` and `completion`. One-shot CLI commands do not call DeepSeek intake. |
+| `repl` | `SteamRepl`, the interactive shell with slash commands such as `/team`, `/coordinator`, `/workers`, `/rules`, `/ask`, `/plan`, `/run`, `/direct`, `/race`, `/review`, `/tell`, `/inbox`, `/clear` and `/quit`. Conversation context stays in the current process; Steam does not write a global user transcript across workspaces. |
+| `orchestrator` | `OrchestratorEngine`: planning, DAG wave execution, review rounds, merging and racing. `TaskInboxStore`: directive publishing and acknowledgment tracking. |
 | `router` | `StrengthRouter` ranks agents. `FailoverExecutor` runs a phase along the ranked list. See [router.md](router.md). |
 | `agent` | `AgentRegistry`, `BuiltInAgents`, `CliRunner`, `FailureClassifier`, `CooldownStore`, `TeamConfigStore`, `PromptRulesLoader`, and the intake classes `IntakeAgent` and `DeepSeekClient`. See [agents.md](agents.md). |
 | `git` | `WorktreeManager`: worktrees, commits, diffs and merges. |
 | `merge` | `MergeQueueStore`, `MergeTrainExecutor`, and `MergeChecksConfig`: persistent queue state, serial integration, and queue-head check configuration. |
 | `history` | `RunHistoryStore` appends run records to `<repo>/.steam/history.jsonl`. |
-| `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`. |
+| `util` | `RagExtractor`, `JsonExtractor`, `ConsoleUi`, `TaskInboxText`. |
 
 ## Conversational intake
 
@@ -65,7 +65,9 @@ Executable DAG runs publish their ID in `<workspace>/.steam/runs/latest-run.txt`
 
 The task inbox is `<runId>/<taskId>.inbox.md` under `.steam/runs/`. Steam registers task inboxes before execution and rejects unknown runs or tasks. A JVM mutex and file lock serialize writes with the final pending check and branch merge, and atomic replacement lets readers see only whole snapshots. Workers check the file at task, commit and finish checkpoints. Newer directives override earlier task requirements, not worker guardrails. Workers copy each directive's token into `ACK <seq> <token> <UTC-ISO> <summary>` in `<taskId>.inbox-ack.md`. Steam ignores stdout ACKs; if a sandbox blocks writing the file, the directive stays pending. Steam schedules bounded follow-up rounds without interrupting a running worker. Unresolved directives block integration, and tasks with directives require independent review even if there is no diff. The run summary reports ACK and pending counts.
 
-Steam signs directives with a per-run HMAC-SHA256 key stored outside the workspace in `$XDG_CONFIG_HOME/steam/inbox-keys/` (default `~/.config/steam/inbox-keys/`), with owner-only permissions on POSIX. Invalid lines are ignored. Only authenticated directives reach the reviewer, as supplemental scope notes that cannot override acceptance criteria or the review contract. A changed inbox invalidates an in-flight verdict. The signing key is removed when the run ends, so use `steam inbox` during execution and the run summary afterward. Worktrees and same-user file permissions are not a sandbox; a worker that can access the key or invoke the coordinator CLI must be isolated separately.
+With `--no-worktree`, any mid-run directive causes the task to fail closed rather than count unreviewed changes as complete.
+
+Steam signs directives with a per-run HMAC-SHA256 key and records them in an authoritative ledger before updating the workspace mirror. The key, ledger and task locks live outside the workspace in `$XDG_CONFIG_HOME/steam/inbox-keys/` (default `~/.config/steam/inbox-keys/`), with owner-only permissions on POSIX. Editing or deleting the mirror cannot remove a directive from the ACK or review checks. Only authenticated directives reach the reviewer, as supplemental scope notes that cannot override acceptance criteria or the review contract. New directives invalidate an in-flight verdict. Steam removes the signing key and ledger when the run ends, so use `steam inbox` during execution and the run summary afterward. If inbox initialization fails, Steam warns and continues the DAG without an inbox. Worktrees and same-user file permissions are not a sandbox; a worker that can access the trusted directory or invoke the coordinator CLI must be isolated separately.
 
 ## Serial merge queue
 

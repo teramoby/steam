@@ -153,6 +153,45 @@ class WorktreeAndOrchestratorTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void runsAndMergesWhenInboxCannotBeInitialized(boolean symlink) throws Exception {
+        Path repo = Files.createDirectory(tempDir.resolve("blocked-inbox-repo"));
+        initRepo(repo);
+        Path steam = repo.resolve(".steam");
+        if (symlink) {
+            Files.createSymbolicLink(steam, Files.createDirectory(tempDir.resolve("outside")));
+        } else {
+            Files.writeString(steam, "existing project file");
+        }
+        Path cli = writeExecutable(tempDir.resolve("cli"), """
+                #!/bin/sh
+                prompt=$(cat)
+                if printf '%s' "$prompt" | grep -q '\\.inbox\\.md'; then exit 1; fi
+                if printf '%s' "$prompt" | grep -q 'code reviewer'; then
+                  echo '{"decision":"APPROVE","summary":"Reviewed","issues":[]}'
+                else
+                  echo implemented > result.txt
+                fi
+                """);
+        AgentSpec alpha = agent("alpha", "vendor-a", cli, Map.of(TaskPhase.CODE, 99));
+        AgentSpec beta = agent("beta", "vendor-b", cli, Map.of(TaskPhase.REVIEW, 99));
+        ByteArrayOutputStream uiOut = new ByteArrayOutputStream();
+        var ui = new ConsoleUi(new PrintStream(uiOut, true, StandardCharsets.UTF_8), false, false, false);
+        var engine = engine(repo, tempDir.resolve("cooldowns.json"), ui, alpha, beta);
+        var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, true, true,
+                1, 1, 2, true, Duration.ofSeconds(10));
+
+        var outcome = engine.run("Implement result", List.of(), opts);
+
+        assertThat(outcome.allSucceeded()).isTrue();
+        assertThat(record(outcome, "task-1").reviewerAgentId()).isEqualTo("beta");
+        assertThat(repo.resolve("result.txt")).content().isEqualTo("implemented\n");
+        assertThat(uiOut.toString(StandardCharsets.UTF_8)).contains("Mid-run task inbox disabled for this run")
+                .doesNotContain("steam inbox --run");
+        assertThat(tempDir.resolve("inbox-keys")).doesNotExist();
+    }
+
+    @ParameterizedTest
     @CsvSource({"true, true", "false, true", "false, false"})
     void deliversMidRunDirectiveAndRequiresIndependentReviewEvenWithoutADiff(
             boolean editFiles, boolean crossReview
@@ -200,7 +239,7 @@ class WorktreeAndOrchestratorTest {
         var engine = engine(repo, tempDir.resolve("inbox-cooldowns.json"), alpha, beta);
         var opts = new OrchestratorEngine.OrchestrationOptions(Set.of(), null, true, crossReview, true,
                 1, 1, 2, true, Duration.ofSeconds(10));
-        var store = new TaskInboxStore(repo);
+        var store = new TaskInboxStore(repo, tempDir.resolve("inbox-keys"));
         try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
             var future = pool.submit(() -> engine.run("Implement result", List.of(), opts));
             try {
@@ -244,8 +283,8 @@ class WorktreeAndOrchestratorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void directiveArrivingDuringReviewInvalidatesTheVerdict(boolean acknowledge) throws Exception {
+    @CsvSource({"true, false", "false, false", "false, true"})
+    void directiveArrivingDuringReviewInvalidatesTheVerdict(boolean acknowledge, boolean deleteMirror) throws Exception {
         Path repo = Files.createDirectory(tempDir.resolve("in-flight-repo"));
         initRepo(repo);
         Path waiting = tempDir.resolve("review-waiting");
@@ -256,11 +295,12 @@ class WorktreeAndOrchestratorTest {
                 set -e
                 prompt=$(cat)
                 if printf '%%s' "$prompt" | grep -q 'UNACKNOWLEDGED DIRECTIVES TO ADDRESS'; then
-                  printf '%%s' "$prompt" | grep -q '1. Include the late scope note'
-                  printf 'updated\\n' > result.txt
-                  if %s; then
-                    runs="%s/.steam/runs"
-                    inbox="$runs/$(cat "$runs/latest-run.txt")/task-1"
+                   printf '%%s' "$prompt" | grep -q '1. Include the late scope note'
+                   printf 'updated\\n' > result.txt
+                   runs="%s/.steam/runs"
+                   inbox="$runs/$(cat "$runs/latest-run.txt")/task-1"
+                   if %s; then rm "$inbox.inbox.md"; fi
+                   if %s; then
                     token=$(sed -n 's/.*\\[token:\\([0-9a-f]*\\)\\].*/\\1/p' "$inbox.inbox.md")
                     test -n "$token"
                     printf 'ACK 1 %%s 2026-01-01T00:00:00Z Updated\\n' "$token" >> "$inbox.inbox-ack.md"
@@ -268,7 +308,7 @@ class WorktreeAndOrchestratorTest {
                 else
                   printf 'original\\n' > result.txt
                 fi
-                """.formatted(acknowledge, repo));
+                """.formatted(repo, deleteMirror, acknowledge));
         Path reviewer = writeExecutable(tempDir.resolve("in-flight-reviewer"), """
                 #!/bin/sh
                 set -e
@@ -327,7 +367,10 @@ class WorktreeAndOrchestratorTest {
                 assertThat(git(repo, "status", "--porcelain")).isBlank();
                 assertThat(git(repo, "show", "steam/" + runId + "/task-1:result.txt")).isEqualTo("updated\n");
             }
-            assertThat(tempDir.resolve("inbox-keys").resolve(runId + ".key")).doesNotExist();
+            if (deleteMirror) {
+                assertThat(repo.resolve(".steam/runs").resolve(runId).resolve("task-1.inbox.md")).doesNotExist();
+            }
+            assertThat(tempDir.resolve("inbox-keys")).isEmptyDirectory();
         }
     }
 
@@ -636,7 +679,8 @@ class WorktreeAndOrchestratorTest {
     private static OrchestratorEngine engine(Path repo, Path cooldownFile, ConsoleUi ui, AgentSpec... specs) {
         CooldownStore store = new CooldownStore(cooldownFile);
         AgentRegistry registry = new AgentRegistry(store, List.of(specs), List.of(repo.getParent()));
-        return new OrchestratorEngine(repo, registry, store, ui);
+        return new OrchestratorEngine(repo, registry, store, ui, null,
+                new TaskInboxStore(repo, repo.getParent().resolve("inbox-keys")));
     }
 
     private static OrchestratorEngine.OrchestrationOptions options(int raceCompetitors) {

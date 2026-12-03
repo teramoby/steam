@@ -92,14 +92,20 @@ class SteamReplRulesTest {
     }
 
     @Test
-    void inboxSlashCommandsSendAndDisplayDirectivesWithoutStartingAWorker() throws Exception {
-        var store = new TaskInboxStore(tmp);
-        String runId = java.util.UUID.randomUUID().toString();
-        store.startRun(runId, java.util.List.of("task-1", "task-2"));
+    void inboxSlashCommandsSendAndDisplayDirectivesWithoutStartingAWorker(@TempDir Path configHome) throws Exception {
+        String previous = System.setProperty("steam.config.home", configHome.toString());
         try {
-            verifyInboxSlashCommands(store, runId);
+            var store = new TaskInboxStore(tmp);
+            String runId = "test-run";
+            store.startRun(runId, java.util.List.of("task-1", "task-2"));
+            try {
+                verifyInboxSlashCommands(store, runId);
+            } finally {
+                store.finishRun(runId);
+            }
         } finally {
-            store.finishRun(runId);
+            if (previous == null) System.clearProperty("steam.config.home");
+            else System.setProperty("steam.config.home", previous);
         }
     }
 

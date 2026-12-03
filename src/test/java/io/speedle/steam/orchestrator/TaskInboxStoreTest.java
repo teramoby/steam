@@ -36,6 +36,40 @@ class TaskInboxStoreTest {
     }
 
     @Test
+    void erasedMirrorDoesNotHidePendingDirectivesOrResetSequences() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        store.startRun("run", List.of("task"));
+        var first = store.append("run", "task", "original");
+        Path mirror = store.inboxPath("run", "task");
+        Files.writeString(mirror, "");
+        assertThat(store.status("run", "task").pending()).containsExactly(first);
+        Files.delete(mirror);
+        assertThat(store.statuses("run")).singleElement()
+                .satisfies(status -> assertThat(status.pending()).containsExactly(first));
+
+        var second = store.append("run", "task", "follow-up");
+        assertThat(second.sequence()).isEqualTo(2);
+        assertThat(store.status("run", "task").pending()).containsExactly(first, second);
+        assertThat(Files.readString(mirror)).contains("original", "follow-up");
+        store.finishRun("run");
+        assertThat(keyDir).isEmptyDirectory();
+    }
+
+    @Test
+    void failedMirrorWriteLeavesPublishedDirectivePending() throws Exception {
+        var store = new TaskInboxStore(workspace, keyDir);
+        store.startRun("run", List.of("task"));
+        Path mirror = store.inboxPath("run", "task");
+        Files.delete(mirror);
+        Files.createDirectory(mirror);
+
+        assertThatThrownBy(() -> store.append("run", "task", "must remain pending"))
+                .isInstanceOf(IOException.class).hasMessageContaining("was recorded but could not be mirrored");
+        assertThat(store.status("run", "task").pending()).extracting(InboxMessage::instruction)
+                .containsExactly("must remain pending");
+    }
+
+    @Test
     void concurrentVirtualThreadsAppendAndReadAtomicSnapshotsAcrossStoreInstances() throws Exception {
         var store = new TaskInboxStore(workspace, keyDir);
         store.startRun("run-1", List.of("task-1", "waiting-task"));
@@ -190,5 +224,13 @@ class TaskInboxStoreTest {
         assertThat(store.status("run", "task").messages()).containsExactly(sent);
         assertThat(store.status("run", "other").messages()).isEmpty();
         assertThat(store.status("other-run", "task").messages()).isEmpty();
+
+        Files.writeString(keyDir.resolve("run.ledger/task.directives"), signed.replace("authentic", "tampered"));
+        Files.writeString(keyDir.resolve("run.ledger/other.directives"), signed);
+        Files.writeString(keyDir.resolve("other-run.ledger/task.directives"), signed);
+        for (var target : List.of(List.of("run", "task"), List.of("run", "other"), List.of("other-run", "task"))) {
+            assertThatThrownBy(() -> store.status(target.get(0), target.get(1)))
+                    .isInstanceOf(IOException.class).hasMessageContaining("Invalid directive ledger");
+        }
     }
 }

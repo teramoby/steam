@@ -19,14 +19,19 @@ import io.speedle.steam.router.StrengthRouter;
 import io.speedle.steam.util.ConsoleUi;
 import io.speedle.steam.util.JsonExtractor;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1100,42 +1105,101 @@ public final class OrchestratorEngine {
         return new DesignGateOutcome(false, lastDesign, exhausted, trail, lastAuthor, lastAuthorVendor, lastReviewer, maxRounds);
     }
 
-    private void persistDesignProposal(String runId, String taskId, String designText) throws IOException {
+    /**
+     * Persists a design proposal under {@code <workspace>/.steam/runs/<runId>/<task>.design.md}.
+     * Rejects symlinked {@code .steam} / {@code runs} / run-dir / target file paths and requires the
+     * resolved run directory to stay inside the real workspace.
+     */
+    void persistDesignProposal(String runId, String taskId, String designText) throws IOException {
         String safeRunId = sanitizePathSegment(runId, "run");
         String safeTaskId = sanitizePathSegment(taskId, "task");
-        Path runsRoot = workspace.resolve(".steam").resolve("runs").toAbsolutePath().normalize();
+
+        Path realWorkspace = workspace.toRealPath();
+        Path steamDir = workspace.resolve(".steam").toAbsolutePath().normalize();
+        ensureWritableRealDirectory(steamDir, ".steam");
+
+        Path runsRoot = steamDir.resolve("runs").normalize();
+        ensureWritableRealDirectory(runsRoot, ".steam/runs");
+
         Path runDir = runsRoot.resolve(safeRunId).normalize();
         if (!runDir.startsWith(runsRoot)) {
             throw new IOException("拒绝写入 run 目录外的路径: " + runDir);
         }
-        Files.createDirectories(runDir);
+        ensureWritableRealDirectory(runDir, "runId");
+
+        Path realRunDir = runDir.toRealPath();
+        if (!realRunDir.startsWith(realWorkspace)) {
+            throw new IOException("拒绝写入工作区外的设计产物目录: " + realRunDir);
+        }
+
         Path designFile = runDir.resolve(safeTaskId + ".design.md").normalize();
         if (!designFile.startsWith(runDir)) {
             throw new IOException("拒绝写入任务设计文件路径: " + designFile);
         }
-        Files.writeString(designFile, designText == null ? "" : designText);
+        rejectIfSymbolicLink(designFile, "design file");
+        Files.writeString(designFile, designText == null ? "" : designText, StandardCharsets.UTF_8);
+        rejectIfSymbolicLink(designFile, "design file");
+    }
+
+    private static void ensureWritableRealDirectory(Path dir, String label) throws IOException {
+        rejectIfSymbolicLink(dir, label);
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(dir);
+        } else if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("设计产物路径不是目录 (" + label + "): " + dir);
+        }
+        rejectIfSymbolicLink(dir, label);
+    }
+
+    private static void rejectIfSymbolicLink(Path path, String label) throws IOException {
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(path)) {
+            throw new IOException("拒绝通过符号链接写入设计产物 (" + label + "): " + path);
+        }
     }
 
     /**
      * Sanitizes a path segment against traversal / separator injection for {@code .steam/runs} artifacts.
+     * When the raw id contains sanitized characters, path separators, or exceeds the max prefix length,
+     * appends a deterministic short SHA-256 suffix so distinct ids never collide on disk.
      */
     static String sanitizePathSegment(String raw, String fallback) {
         String base = fallback == null || fallback.isBlank() ? "item" : fallback.trim();
         if (raw == null || raw.isBlank()) {
             return base;
         }
-        String cleaned = raw.strip()
+        String stripped = raw.strip();
+        boolean needsHash = stripped.indexOf('/') >= 0
+                || stripped.indexOf('\\') >= 0
+                || stripped.length() > 64
+                || !stripped.matches("[A-Za-z0-9._-]+");
+
+        String cleaned = stripped
                 .replace('\\', '/')
                 .replaceAll(".*/", "");
         cleaned = cleaned.replaceAll("[^A-Za-z0-9._-]", "_");
         cleaned = cleaned.replaceAll("^\\.+", "");
         if (cleaned.isBlank() || ".".equals(cleaned) || "..".equals(cleaned) || cleaned.contains("..")) {
-            return base;
+            cleaned = base;
+            needsHash = true;
         }
         if (cleaned.length() > 64) {
             cleaned = cleaned.substring(0, 64);
+            needsHash = true;
+        }
+        if (needsHash) {
+            return cleaned + "-" + shortSha256Hex(stripped);
         }
         return cleaned;
+    }
+
+    private static String shortSha256Hex(String raw) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(raw.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, 8);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private static List<TaskNode> selectDisjointBatch(List<TaskNode> ready, int maxParallel) {

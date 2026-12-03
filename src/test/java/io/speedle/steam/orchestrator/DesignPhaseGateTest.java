@@ -1,6 +1,7 @@
 package io.speedle.steam.orchestrator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.agent.AgentRegistry;
@@ -11,6 +12,7 @@ import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.model.TaskPlan;
 import io.speedle.steam.orchestrator.OrchestratorEngine.DesignGateMode;
 import io.speedle.steam.util.ConsoleUi;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -96,12 +98,69 @@ class DesignPhaseGateTest {
     @Test
     void sanitizePathSegmentBlocksTraversal() {
         assertThat(OrchestratorEngine.sanitizePathSegment("../etc/passwd", "task"))
-                .isEqualTo("passwd");
-        assertThat(OrchestratorEngine.sanitizePathSegment("..", "task")).isEqualTo("task");
-        assertThat(OrchestratorEngine.sanitizePathSegment("../../x", "task")).isEqualTo("x");
+                .startsWith("passwd-")
+                .matches("passwd-[a-f0-9]{8}");
+        assertThat(OrchestratorEngine.sanitizePathSegment("..", "task"))
+                .startsWith("task-")
+                .matches("task-[a-f0-9]{8}");
+        assertThat(OrchestratorEngine.sanitizePathSegment("../../x", "task"))
+                .matches("x-[a-f0-9]{8}");
         assertThat(OrchestratorEngine.sanitizePathSegment("ok-task_1", "task")).isEqualTo("ok-task_1");
-        assertThat(OrchestratorEngine.sanitizePathSegment("a/b\\c", "task")).isEqualTo("c");
+        assertThat(OrchestratorEngine.sanitizePathSegment("a/b\\c", "task"))
+                .matches("c-[a-f0-9]{8}");
         assertThat(OrchestratorEngine.sanitizePathSegment(null, "task")).isEqualTo("task");
+    }
+
+    @Test
+    void sanitizePathSegmentAppendsHashToAvoidCollisions() {
+        String mod1 = OrchestratorEngine.sanitizePathSegment("模块一", "task");
+        String mod2 = OrchestratorEngine.sanitizePathSegment("模块二", "task");
+        assertThat(mod1).isNotEqualTo(mod2);
+        assertThat(mod1).matches("_{3}-[a-f0-9]{8}");
+        assertThat(mod2).matches("_{3}-[a-f0-9]{8}");
+
+        String ab = OrchestratorEngine.sanitizePathSegment("a/b", "task");
+        String xb = OrchestratorEngine.sanitizePathSegment("x/b", "task");
+        assertThat(ab).isNotEqualTo(xb);
+        assertThat(ab).matches("b-[a-f0-9]{8}");
+        assertThat(xb).matches("b-[a-f0-9]{8}");
+
+        String longA = "a".repeat(80) + "-one";
+        String longB = "a".repeat(80) + "-two";
+        String sanitizedA = OrchestratorEngine.sanitizePathSegment(longA, "task");
+        String sanitizedB = OrchestratorEngine.sanitizePathSegment(longB, "task");
+        assertThat(sanitizedA).isNotEqualTo(sanitizedB);
+        assertThat(sanitizedA).matches("a{64}-[a-f0-9]{8}");
+        assertThat(sanitizedB).matches("a{64}-[a-f0-9]{8}");
+
+        // Clean ids stay stable without a hash suffix.
+        assertThat(OrchestratorEngine.sanitizePathSegment("clean_id.1", "task")).isEqualTo("clean_id.1");
+    }
+
+    @Test
+    void persistDesignProposalRejectsSymlinkedRunsDirectory() throws Exception {
+        Path repo = tempDir.resolve("design-symlink-repo");
+        Files.createDirectories(repo);
+        Path outside = tempDir.resolve("outside-runs");
+        Files.createDirectories(outside);
+        Path steam = repo.resolve(".steam");
+        Files.createDirectories(steam);
+        Path runsLink = steam.resolve("runs");
+        try {
+            Files.createSymbolicLink(runsLink, outside);
+        } catch (UnsupportedOperationException | IOException ex) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "symlinks unsupported: " + ex);
+        }
+
+        OrchestratorEngine engine = bareEngine(repo);
+        assertThatThrownBy(() -> engine.persistDesignProposal("run-1", "task-1", "# design"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("符号链接");
+
+        assertThat(outside.resolve("run-1").resolve("task-1.design.md")).doesNotExist();
+        try (var stream = Files.list(outside)) {
+            assertThat(stream.toList()).isEmpty();
+        }
     }
 
     @Test

@@ -322,13 +322,29 @@ public final class SteamCommand implements Callable<Integer> {
             );
         }
 
-        OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
+        /**
+         * Resolves the design-gate override. Validates mutual exclusion of
+         * {@code --require-design} / {@code --skip-design} before REPL or engine entry.
+         */
+        OrchestratorEngine.DesignGateMode resolvedDesignGateMode() {
             if (requireDesign && skipDesign) {
                 throw new IllegalArgumentException("--require-design and --skip-design are mutually exclusive");
             }
-            OrchestratorEngine.DesignGateMode designMode = requireDesign
-                    ? OrchestratorEngine.DesignGateMode.REQUIRE
-                    : (skipDesign ? OrchestratorEngine.DesignGateMode.SKIP : OrchestratorEngine.DesignGateMode.AUTO);
+            if (requireDesign) {
+                return OrchestratorEngine.DesignGateMode.REQUIRE;
+            }
+            if (skipDesign) {
+                return OrchestratorEngine.DesignGateMode.SKIP;
+            }
+            return OrchestratorEngine.DesignGateMode.AUTO;
+        }
+
+        int resolvedMaxDesignRounds() {
+            return Math.max(1, maxDesignRounds);
+        }
+
+        OrchestratorEngine.OrchestrationOptions toEngineOptions(AgentRegistry registry, int raceTop, boolean applyWinner) {
+            OrchestratorEngine.DesignGateMode designMode = resolvedDesignGateMode();
             TeamConfig team = normalizedTeam(registry);
             return new OrchestratorEngine.OrchestrationOptions(
                     normalizedAllowedAgents(registry),
@@ -347,7 +363,7 @@ public final class SteamCommand implements Callable<Integer> {
                     team.coordinatorOptions(),
                     team.workerOptions(),
                     designMode,
-                    Math.max(1, maxDesignRounds)
+                    resolvedMaxDesignRounds()
             );
         }
 
@@ -387,6 +403,10 @@ public final class SteamCommand implements Callable<Integer> {
         ConsoleUi ui = ConsoleUi.defaults(common.quiet || common.json, common.verbose);
         OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
 
+        // Validate design-flag mutual exclusion before entering REPL or a one-shot run.
+        OrchestratorEngine.DesignGateMode designGateMode = common.resolvedDesignGateMode();
+        int maxDesignRounds = common.resolvedMaxDesignRounds();
+
         if (promptWords == null || promptWords.isEmpty()) {
             SteamRepl repl = new SteamRepl(
                     ws, registry, cooldowns, engine, ui,
@@ -394,7 +414,9 @@ public final class SteamCommand implements Callable<Integer> {
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry)
+                    common.normalizedTeam(registry),
+                    designGateMode,
+                    maxDesignRounds
             );
             return repl.runLoop();
         }
@@ -817,13 +839,18 @@ public final class SteamCommand implements Callable<Integer> {
             AgentRegistry registry = new AgentRegistry(cooldowns, ws);
             ConsoleUi ui = ConsoleUi.defaults(common.quiet, common.verbose);
             OrchestratorEngine engine = new OrchestratorEngine(ws, registry, cooldowns, ui);
+            // Validate mutual exclusion before entering interactive REPL.
+            OrchestratorEngine.DesignGateMode designGateMode = common.resolvedDesignGateMode();
+            int maxDesignRounds = common.resolvedMaxDesignRounds();
             SteamRepl repl = new SteamRepl(
                     ws, registry, cooldowns, engine, ui,
                     common.normalizedAllowedAgents(registry),
                     common.prefer,
                     !common.noReview,
                     Duration.ofSeconds(Math.max(5L, common.timeoutSeconds)),
-                    common.normalizedTeam(registry)
+                    common.normalizedTeam(registry),
+                    designGateMode,
+                    maxDesignRounds
             );
             return repl.runLoop();
         }

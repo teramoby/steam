@@ -42,6 +42,9 @@ class DesignGateCliOptionsTest {
         assertThatThrownBy(() -> both.toEngineOptions(registry, 2, true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("mutually exclusive");
+        assertThatThrownBy(both::resolvedDesignGateMode)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("mutually exclusive");
     }
 
     @Test
@@ -56,5 +59,22 @@ class DesignGateCliOptionsTest {
         assertThat(root.common.requireDesign).isTrue();
         assertThat(root.common.skipDesign).isFalse();
         assertThat(root.common.maxDesignRounds).isEqualTo(4);
+        assertThat(root.common.resolvedDesignGateMode()).isEqualTo(DesignGateMode.REQUIRE);
+        assertThat(root.common.resolvedMaxDesignRounds()).isEqualTo(4);
+    }
+
+    @Test
+    void replSubcommandParsesDesignFlagsAndMutualExclusion() {
+        SteamCommand.ReplSubcommand repl = new SteamCommand.ReplSubcommand();
+        new CommandLine(repl).parseArgs("--require-design", "--max-design-rounds=6");
+        assertThat(repl.common.requireDesign).isTrue();
+        assertThat(repl.common.resolvedDesignGateMode()).isEqualTo(DesignGateMode.REQUIRE);
+        assertThat(repl.common.resolvedMaxDesignRounds()).isEqualTo(6);
+
+        SteamCommand.ReplSubcommand both = new SteamCommand.ReplSubcommand();
+        new CommandLine(both).parseArgs("--require-design", "--skip-design");
+        assertThatThrownBy(both.common::resolvedDesignGateMode)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("mutually exclusive");
     }
 }

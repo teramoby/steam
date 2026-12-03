@@ -63,6 +63,7 @@ import picocli.CommandLine.Spec;
                 SteamCommand.TeamSubcommand.class,
                 SteamCommand.RulesSubcommand.class,
                 SteamCommand.CooldownsSubcommand.class,
+                QueueCommand.class,
                 SteamCommand.ReplSubcommand.class,
                 SteamCommand.CompletionSubcommand.class,
                 CommandLine.HelpCommand.class

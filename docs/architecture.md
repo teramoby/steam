@@ -58,6 +58,12 @@ DeepSeek requests use JSON mode with thinking disabled. The response must be one
 4. A `REVISE` verdict sends the issues back to the Worker. The default is 2 review rounds (`--max-rounds`). An `APPROVE` verdict allows the branch to be merged into the current branch. If the rounds run out, the branch stays for manual inspection.
 5. `steam race` runs the top N agents on the same goal in separate worktrees. A judge picks a winner, and the winning branch is merged.
 
+## Serial merge queue
+
+`io.speedle.steam.merge` is a local, opt-in integration path for already-reviewed branches. `.steam/merge-queue.json` preserves arrival order; a separate file lock serializes queue operations across processes in the same checkout. A run holds that lock from selection until the item is removed or held, so checks execute only at the queue head.
+
+The train pins the reviewed source and target SHAs and merges the target into a temporary worktree. It requires the same stable patch ID before and after a refresh and then runs the integration checkout's `.steam/checks.json` as direct argv commands with bounded diagnostics and timeouts. The result records refresh equivalence and the exact verified SHA. Integration fast-forwards the checked-out target (or compare-and-swaps its ref when not checked out); a target that moves during checks is held rather than merged without verification. The reviewed source branch is not updated.
+
 ## Safety notes
 
 Agent CLIs run non-interactively, and Workers need write access. Worktrees isolate local files only. They do not stop a command that touches a remote, such as `git push`. Run Steam only in repositories and with credentials that you trust it to use. Steam sets `GIT_TERMINAL_PROMPT=0` and `NO_COLOR=1` for child processes and removes `CLAUDECODE` so that Claude Code can be started from inside another Claude Code session. Agent execution, version probes, git subprocesses and terminal size probing omit `DEEPSEEK_API_KEY` from the child environment, while the parent process retains it for intake. Workers backed by DeepSeek need their own independently scoped configuration.

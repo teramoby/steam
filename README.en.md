@@ -233,6 +233,12 @@ source <(steam completion)
 
 If Cursor CLI reports `Error: Authentication required. Please run 'cursor agent login' first.`, Steam records `AUTH_REQUIRED` and tries the next healthy CLI.
 
+## Serial merge queue
+
+From the integration checkout, use `steam queue add <branch> [--base main] [--priority] [--summary "..."]` after reviewing the local branch. Use `steam queue list [--json]`, `hold <id> [--reason "..."]`, `release <id>`, `priority <id> [--clear]`, and `remove <id>` under `steam queue`. Ready priority items run first; held items keep their place without blocking others.
+
+`steam queue run [--all] [--json]` verifies one ready item at a time and fast-forwards the local base. It refreshes in a temporary worktree without changing the source branch and holds items on head drift, refresh conflicts, changed patches, or failed checks. Review a changed branch again, then remove and re-add it. Optional `.steam/checks.json` contains argv arrays, for example `{"checks":[["mvn","-B","test"]]}`. Checks have a 10-minute timeout each and run local project code; use a trusted checkout, since worktree isolation is not a sandbox.
+
 ## Custom CLIs
 
 Register a local CLI, or override built-in arguments, in `~/.config/steam/agents.json` or the project's `.steam/agents.json`. The built-in agent ID remains `cursor`, while its executable is `cursor-agent`. Both `cursor-cli` and `cursor-agent` aliases resolve to `cursor`.

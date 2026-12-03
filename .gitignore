@@ -4,6 +4,10 @@ target/
 .DS_Store
 .steam/worktrees/
 .steam/runs/
+.steam/merge-queue.json
+.steam/merge-queue.json.lock
+.steam/.merge-queue-*.tmp
+/.worker-report.md
 
 __pycache__/
 *.py[cod]

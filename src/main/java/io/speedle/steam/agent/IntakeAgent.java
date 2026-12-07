@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Classifies conversational turns and keeps the context for one intake session. */
 public final class IntakeAgent {
@@ -56,25 +57,56 @@ public final class IntakeAgent {
             """);
 
     private final DeepSeekClient client;
-    private final Message systemPrompt;
+    private final Supplier<String> ragSupplier;
+    /** Resolved once, on the first turn (or immediately for an eagerly supplied context). */
+    private Message systemPrompt;
     private List<Message> history;
     private List<String> lastSnapshot = List.of();
     private String ownRecord;
     public IntakeAgent(DeepSeekClient client) {
-        this(client, null);
+        this(client, (String) null);
     }
 
     public IntakeAgent(DeepSeekClient client, String ragContext) {
         this.client = Objects.requireNonNull(client, "client");
-        systemPrompt = ragContext == null || ragContext.isBlank() ? SYSTEM_PROMPT
+        ragSupplier = null;
+        systemPrompt = promptWith(ragContext);
+        history = List.of(systemPrompt);
+    }
+
+    private IntakeAgent(DeepSeekClient client, Supplier<String> ragContextSupplier, boolean lazy) {
+        this.client = Objects.requireNonNull(client, "client");
+        ragSupplier = Objects.requireNonNull(ragContextSupplier, "ragContextSupplier");
+    }
+
+    /** Defers building the documentation context until the first turn. A failing supplier means no context. */
+    public static IntakeAgent withLazyContext(DeepSeekClient client, Supplier<String> ragContextSupplier) {
+        return new IntakeAgent(client, ragContextSupplier, true);
+    }
+
+    private static Message promptWith(String ragContext) {
+        return ragContext == null || ragContext.isBlank() ? SYSTEM_PROMPT
                 : new Message("system", SYSTEM_PROMPT.content()
                         + "\n\nLOCAL DOCUMENTATION CONTEXT (use this to answer questions about the project accurately):\n"
                         + ragContext.strip());
+    }
+
+    private void ensurePrompt() {
+        if (systemPrompt != null) {
+            return;
+        }
+        String context;
+        try {
+            context = ragSupplier.get();
+        } catch (RuntimeException e) {
+            context = null;
+        }
+        systemPrompt = promptWith(context);
         history = List.of(systemPrompt);
     }
 
     public synchronized void clearHistory() {
-        history = List.of(systemPrompt);
+        history = systemPrompt == null ? null : List.of(systemPrompt);
         lastSnapshot = List.of();
         ownRecord = null;
     }
@@ -152,6 +184,7 @@ public final class IntakeAgent {
         if (userMessage == null || userMessage.isBlank()) {
             throw new IllegalArgumentException("An intake message is required");
         }
+        ensurePrompt();
         List<String> snapshot = normalize(priorSessionHistory);
         List<String> fresh = new ArrayList<>(unseen(lastSnapshot, snapshot));
         if (ownRecord != null) {

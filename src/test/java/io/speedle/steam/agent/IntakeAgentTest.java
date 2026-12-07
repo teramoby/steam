@@ -472,6 +472,53 @@ class IntakeAgentTest {
         assertThat(retryMessages.at("/0/content").asText()).doesNotContain("SESSION ACTIVITY");
     }
 
+    @Test
+    void stringOverloadStillAcceptsNullWithoutAmbiguity() {
+        assertThat(new IntakeAgent(client(request -> completion("stop", CHAT)), null)).isNotNull();
+    }
+
+    @Test
+    void defersDocumentationContextUntilTheFirstTurnAndBuildsItOnce() throws Exception {
+        List<HttpRequest> requests = new ArrayList<>();
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        IntakeAgent agent = IntakeAgent.withLazyContext(client(request -> {
+            requests.add(request);
+            return completion("stop", CHAT);
+        }), () -> {
+            calls.incrementAndGet();
+            entered.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return "DOC-CONTEXT";
+        });
+
+        // Construction and clearHistory neither build the context nor send anything.
+        agent.clearHistory();
+        assertThat(calls).hasValue(0);
+        assertThat(requests).isEmpty();
+
+        var turn = java.util.concurrent.CompletableFuture.supplyAsync(() -> agent.converse("What is steam?"));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(requests).isEmpty();
+        assertThat(turn).isNotDone();
+        release.countDown();
+        assertThat(turn.get(5, TimeUnit.SECONDS).succeeded()).isTrue();
+
+        assertThat(body(requests.getFirst()).at("/messages/0/content").asText())
+                .contains("LOCAL DOCUMENTATION CONTEXT").endsWith("DOC-CONTEXT");
+
+        agent.clearHistory();
+        agent.converse("Again");
+        assertThat(calls).hasValue(1);
+        assertThat(body(requests.getLast()).at("/messages/0/content").asText()).endsWith("DOC-CONTEXT");
+        assertThat(body(requests.getLast()).path("messages")).hasSize(2);
+    }
+
     private static DeepSeekClient client(DeepSeekClient.Transport transport) {
         return new DeepSeekClient("test-key", ENDPOINT, "test-model", transport);
     }

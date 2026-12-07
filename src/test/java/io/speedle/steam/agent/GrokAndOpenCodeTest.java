@@ -42,11 +42,27 @@ class GrokAndOpenCodeTest {
         assertThat(argv(grok, false, null)).containsExactly("grok", "--disable-web-search",
                 "--permission-mode", "plan", "--single", "one prompt\nwith two lines");
         assertThat(argv(grok, true, "example-model")).containsExactly("grok", "--model", "example-model",
-                "--disable-web-search", "--permission-mode", "acceptEdits", "--single", "one prompt\nwith two lines");
+                "--disable-web-search", "--permission-mode", "acceptEdits",
+                "--allow", "Write", "--allow", "Edit", "--single", "one prompt\nwith two lines");
         assertThat(argv(opencode, false, "openai/example-model")).containsExactly("opencode", "--standalone", "run",
                 "-m", "openai/example-model", "--archived", "--agent", "plan", "one prompt\nwith two lines");
         assertThat(argv(opencode, true, null)).containsExactly("opencode", "--standalone", "run",
                 "--archived", "--agent", "build", "one prompt\nwith two lines");
+    }
+
+    @Test
+    void grokCodingAllowsCaseSensitiveWriteAndEditAndReadOnlyDoesNot() {
+        AgentSpec grok = registry().findSpec("grok").orElseThrow();
+        assertThat(grok.writeArgs()).containsSequence("--permission-mode", "acceptEdits")
+                .containsSequence("--allow", "Write")
+                .containsSequence("--allow", "Edit")
+                .doesNotContain("--always-approve", "Bash", "write", "edit");
+        assertThat(grok.readOnlyArgs()).containsSequence("--permission-mode", "plan")
+                .doesNotContain("--allow", "Write", "Edit", "write", "edit", "acceptEdits", "--always-approve", "Bash");
+        assertThat(argv(grok, true, null)).containsSequence("--allow", "Write").containsSequence("--allow", "Edit")
+                .doesNotContain("--always-approve", "Bash", "write", "edit");
+        assertThat(argv(grok, false, null)).containsSequence("--permission-mode", "plan")
+                .doesNotContain("--allow", "Write", "Edit", "write", "edit", "acceptEdits", "--always-approve");
     }
 
     @Test

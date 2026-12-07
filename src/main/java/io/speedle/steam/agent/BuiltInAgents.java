@@ -207,7 +207,10 @@ public final class BuiltInAgents {
                         "xai",
                         "grok",
                         List.of("--disable-web-search", "--permission-mode", "plan", "--single", "{prompt}"),
-                        List.of("--disable-web-search", "--permission-mode", "acceptEdits", "--single", "{prompt}"),
+                        // Headless acceptEdits exits 0 but still cancels file tools unless each one is
+                        // pre-approved by its case-sensitive name. Write and Edit only; no Bash or --always-approve.
+                        List.of("--disable-web-search", "--permission-mode", "acceptEdits",
+                                "--allow", "Write", "--allow", "Edit", "--single", "{prompt}"),
                         List.of("--version"),
                         "--model",
                         null,

@@ -49,7 +49,7 @@ Strengths are listed as PLAN / DESIGN / CODE / REVIEW / EXPLORE / JUDGE.
 | `gemini` | `gemini` | `google-gemini` | 91 / 90 / 88 / 89 / 95 / 90 | `--skip-trust --approval-mode plan -p ...` | `--skip-trust --approval-mode yolo -p ...` |
 | `dsh` | `dsh` | `deepseek` | 89 / 86 / 90 / 88 / 87 / 88 | `--profile headless --permission-mode plan --approval-policy never -` | `--permission-mode danger-full-access` instead of `plan` |
 | `cursor` | `cursor-agent` | `cursor` | 92 / 91 / 95 / 92 / 90 / 92 | `--trust --print --output-format text --mode plan {prompt}` | `--trust --force --print --output-format text {prompt}` |
-| `grok` | `grok` | `xai` | 88 / 88 / 92 / 89 / 88 / 88 | `--disable-web-search --permission-mode plan --single {prompt}` | `--permission-mode acceptEdits` instead of `plan` |
+| `grok` | `grok` | `xai` | 88 / 88 / 92 / 89 / 88 / 88 | `--disable-web-search --permission-mode plan --single {prompt}` | `--permission-mode acceptEdits --allow Write --allow Edit` instead of `plan` |
 | `opencode` | `opencode` | `opencode` | 89 / 89 / 92 / 89 / 88 / 88 | `--standalone run --archived --agent plan {prompt}` | `--agent build` instead of `plan` |
 
 The aliases `kiro-cli` (for `kiro`), `cursor-agent` and `cursor-cli` (for `cursor`), `claude-code` (for `claude`), and `grok-build` (for `grok`) resolve to the canonical IDs. `cursor` always uses the standalone `cursor-agent` binary, not the IDE shim.
@@ -61,6 +61,7 @@ The `dsh` agent is the DeepSeek Harness command-line tool. It is unrelated to th
 `--coordinator-model AGENT=MODEL`, `--coordinator-effort AGENT=LEVEL`, `--worker-model` and `--worker-effort` can be repeated. `steam team` stores them in `team.json`. Other commands apply them for one run only. Options are keyed by the canonical agent that actually runs, so a failover or backup coordinator uses its own settings. The `effort` syntax differs by agent: a flag (`--effort`) for `claude`, `kiro` and `agy`, a config override for `codex`, a model-name parameter for `cursor` and a process-level patch for `dsh`. `gemini` has no effort option.
 
 Grok Build uses its CLI default unless overridden with `--worker-model grok=MODEL`.
+Headless `--permission-mode acceptEdits` still cancels file tools, so the coding invocation also passes case-sensitive `--allow Write` and `--allow Edit`. Read-only phases stay on `plan` and do not pass those allows. Steam does not pass `--always-approve` or a broad Bash allow.
 OpenCode takes a `provider/model` ID, for example `--worker-model opencode=provider/model`,
 or uses its own configured default when omitted. Neither adapter has a Steam effort override.
 Both send CLI text output directly to Steam's existing strict JSON verdict parser when reviewing.

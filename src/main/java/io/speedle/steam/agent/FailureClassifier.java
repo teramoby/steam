@@ -25,8 +25,9 @@ public final class FailureClassifier {
                     + "(?:(\\d+)\\s*m(?:in(?:ute)?s?)?)?\\s*"
                     + "(?:(\\d+)\\s*s(?:ec(?:ond)?s?)?)?"
     );
-    /** Upper bound for untrusted absolute reset times, consistent with a monthly quota. */
-    private static final long MAX_ABSOLUTE_RESET_SECONDS = 31L * 24L * 3600L;
+    /** Bounds applied to every CLI-supplied reset hint, relative or absolute. */
+    private static final long MIN_RESET_SECONDS = 15L;
+    private static final long MAX_RESET_SECONDS = 4L * 3600L;
     private static final Pattern RESET_AT_PATTERN = Pattern.compile(
             "(?i)\\b(?:resets?|retry|renews?|available\\s+again)\\s+(?:at|on)\\s+"
                     + "(\\d{4}-\\d{2}-\\d{2})[T\\s]+(\\d{2}:\\d{2}(?::\\d{2})?)\\s*(Z|[+-]\\d{2}:?\\d{2})(?![A-Za-z0-9:])"
@@ -133,20 +134,21 @@ public final class FailureClassifier {
     }
 
     /**
-     * Parses a relative reset window ("Resets in 1h36m25s") or, failing that, an explicit absolute
-     * timestamp with a required UTC offset ("reset at 2040-01-15 12:00:00 +0800") relative to
-     * {@code clock}. Absolute waits are kept exactly up to 31 days. Returns 0 when nothing usable is
-     * found; missing/malformed offsets, stale or over-31-day timestamps yield 0 (default cooldown).
+     * Parses a reset window relative to {@code clock}. A valid explicit absolute timestamp with a
+     * required UTC offset ("reset at 2040-01-15 12:00:00 +0800") takes precedence over a relative
+     * hint ("Resets in 1h36m25s"). Both forms are clamped to the same bounds: at least 15 seconds
+     * and at most four hours. Returns 0 when nothing usable is found; malformed offsets and
+     * elapsed timestamps are ignored, so a malformed absolute can fall back to a valid relative hint.
      */
     public static long parseResetSeconds(String text, Clock clock) {
         if (text == null || text.isBlank()) {
             return 0L;
         }
-        long relative = parseRelativeResetSeconds(text);
-        if (relative > 0L) {
-            return relative;
+        long absolute = parseAbsoluteResetSeconds(text, clock == null ? Clock.systemUTC() : clock);
+        if (absolute > 0L) {
+            return absolute;
         }
-        return parseAbsoluteResetSeconds(text, clock == null ? Clock.systemUTC() : clock);
+        return parseRelativeResetSeconds(text);
     }
 
     private static long parseAbsoluteResetSeconds(String text, Clock clock) {
@@ -160,8 +162,8 @@ public final class FailureClassifier {
                 ZoneId zone = ZoneOffset.of(m.group(3).toUpperCase(Locale.ROOT));
                 Instant target = local.atZone(zone).toInstant();
                 long seconds = Duration.between(clock.instant(), target).getSeconds();
-                if (seconds > 0L && seconds <= MAX_ABSOLUTE_RESET_SECONDS) {
-                    return Math.max(seconds, 15L);
+                if (seconds > 0L) {
+                    return Math.clamp(seconds, MIN_RESET_SECONDS, MAX_RESET_SECONDS);
                 }
             } catch (DateTimeException | ArithmeticException ignored) {
                 // invalid timestamp: try the next candidate, else fall back to the default cooldown
@@ -184,7 +186,7 @@ public final class FailureClassifier {
             if (min != null) total += Long.parseLong(min) * 60L;
             if (sec != null) total += Long.parseLong(sec);
             if (total > 0L) {
-                return Math.clamp(total, 15L, 14400L);
+                return Math.clamp(total, MIN_RESET_SECONDS, MAX_RESET_SECONDS);
             }
         }
         return 0L;

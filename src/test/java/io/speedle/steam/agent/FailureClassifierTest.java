@@ -41,17 +41,41 @@ class FailureClassifierTest {
         assertThat(FailureClassifier.parseResetSeconds("retry at 2040-01-15T12:00+08:00", CLOCK))
                 .isEqualTo(3600L);
         assertThat(FailureClassifier.parseResetSeconds("reset at 2040-01-15 12:00:00 Z", CLOCK))
-                .isEqualTo(9L * 3600L);
+                .isEqualTo(4L * 3600L);
     }
 
     @Test
-    void preservesManyHoursAheadButBoundsToThirtyOneDays() {
+    void clampsAbsoluteResetToFifteenSecondsAndFourHours() {
         assertThat(FailureClassifier.parseResetSeconds("reset at 2040-01-16 03:00:00 +0000", CLOCK))
-                .isEqualTo(86400L);
-        assertThat(FailureClassifier.parseResetSeconds("reset at 2040-02-14 03:00:00 +0000", CLOCK))
-                .isEqualTo(30L * 86400L);
+                .isEqualTo(14400L);
         assertThat(FailureClassifier.parseResetSeconds("reset at 2040-03-15 03:00:00 +0000", CLOCK))
-                .isZero();
+                .isEqualTo(14400L);
+        assertThat(FailureClassifier.parseResetSeconds("reset at 2040-01-15 03:00:05 +0000", CLOCK))
+                .isEqualTo(15L);
+    }
+
+    @Test
+    void validAbsoluteWindowBeatsIncidentalRelativeHint() {
+        assertThat(FailureClassifier.parseResetSeconds(
+                "retry in 5s. Quota resets at 2040-01-15 04:00:00 +0000", CLOCK)).isEqualTo(3600L);
+        assertThat(FailureClassifier.parseResetSeconds(
+                "retry in 5s. Quota resets at 2040-01-16 03:00:00 +0000", CLOCK)).isEqualTo(14400L);
+    }
+
+    @Test
+    void malformedAbsoluteFallsBackToRelative() {
+        assertThat(FailureClassifier.parseResetSeconds(
+                "retry in 90s. reset at 2040-01-15 12:00:00 +2500", CLOCK)).isEqualTo(90L);
+        assertThat(FailureClassifier.parseResetSeconds(
+                "retry in 90s. reset at 2039-01-15 12:00:00 +0000", CLOCK)).isEqualTo(90L);
+    }
+
+    @Test
+    void briefFutureAbsoluteRateLimitsBareParenthesized429() {
+        var cls = FailureClassifier.classify(
+                1, "", "API Error: Request rejected (429). It will reset at 2040-01-15 03:01:00 +0000", false, CLOCK);
+        assertThat(cls.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(cls.cooldownSeconds()).isEqualTo(60L);
     }
 
     @Test

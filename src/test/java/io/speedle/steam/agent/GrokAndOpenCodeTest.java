@@ -197,8 +197,20 @@ class GrokAndOpenCodeTest {
         assertThat(result.isSuccess()).isTrue();
         assertThat(result.stdout().lines()).containsExactly("key present",
                 "<--standalone>", "<run>", "<--print-logs>", "<--log-level>", "<INFO>", "<--worktree>",
-                "<-mopenai/example>", "<-c>", "<--share>", "<--format=json>", "<-f>", "<input.txt>", "<-->",
+                "<-m>", "<openai/example>", "<-c>", "<--share>", "<--format=json>", "<-f>", "<input.txt>", "<-->",
                 "<" + prompt + ">");
+
+        AgentSpec shortForms = openCodeProfile(List.of("run", "--worktree", "review", "-w", "-fa.txt", "-sabc",
+                "-w=two", "--worktree", "--format=json", "-mopenai/example", "{prompt}"), null, null, List.of());
+        ExecutionResult shorts = run(shortForms, TaskPhase.REVIEW, prompt, null, HOST, null);
+        assertThat(shorts.isSuccess()).isTrue();
+        assertThat(shorts.stdout().lines()).containsExactly("key present", "<run>", "<--worktree>", "<review>",
+                "<-w>", "<-f>", "<a.txt>", "<-s>", "<abc>", "<-w=two>", "<--worktree>", "<--format=json>",
+                "<-m>", "<openai/example>", "<-->", "<" + prompt + ">");
+
+        // A following separator or placeholder is never a worktree name.
+        assertConfigurationError(openCodeProfile(List.of("run", "--worktree", "--", "{prompt}", "--format=json"),
+                null, null, List.of()), null, "keep the OpenCode prompt last");
 
         AgentSpec namedWorktree = openCodeProfile(List.of("--print-logs", "--log-level=DEBUG", "run", "{prompt}"),
                 "-m", "openai/example", List.of("--worktree=review"));
@@ -213,6 +225,29 @@ class GrokAndOpenCodeTest {
         assertThat(noKey.isSuccess()).isTrue();
         assertThat(noKey.stdout().lines()).containsExactly("key absent", "<run>",
                 "<--worktree=--model=openai/not-a-selector>", "<-->", "<--model=openai/from-prompt>");
+    }
+
+    @Test
+    void openCodeRejectsNonFinalPromptsRegardlessOfProvider() throws IOException {
+        install("opencode", "printf 'started' > \"$0.started\"\nexit 1\n");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "--format=json"),
+                null, null, List.of()), null, "keep the OpenCode prompt last");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "--format=json"),
+                "-m", "anthropic/example", List.of()), null, "keep the OpenCode prompt last");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "--format=json"),
+                "-m", "openai/example", List.of()), null, "keep the OpenCode prompt last");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "--format=json"),
+                null, null, List.of("--model=openai/extra")), null, "keep the OpenCode prompt last");
+    }
+
+    @Test
+    void openCodeNormalizesAttachedShortOptionsAndWorktreeAliasBeforeTheChild() throws IOException {
+        install("opencode", "printf '<%s>\\n' \"$@\"\n");
+        AgentSpec profile = openCodeProfile(List.of("run", "-w", "-fin.txt", "-sid", "-manthropic/x", "{prompt}"),
+                null, null, List.of());
+        ExecutionResult result = run(profile, TaskPhase.REVIEW, "p", null, HOST, null);
+        assertThat(result.stdout().lines()).containsExactly("<run>", "<-w>", "<-f>", "<in.txt>", "<-s>", "<id>",
+                "<-m>", "<anthropic/x>", "<-->", "<p>");
     }
 
     @Test

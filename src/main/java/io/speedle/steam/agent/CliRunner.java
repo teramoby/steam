@@ -251,6 +251,7 @@ public class CliRunner {
                 if (promptAt >= 0 && !cmd.subList(1, promptAt).contains("--")) {
                     cmd.add(promptAt, "--");
                 }
+                normalizeOpenCodeShortOptions(cmd);
                 // Steam does not add native policy flags to OpenCode. Validate all option
                 // tokens rather than bypassing any span of the assembled argv.
                 OpenCodeModel model = openCodeModel(cmd, configuredModel);
@@ -488,21 +489,49 @@ public class CliRunner {
 
     private record OpenCodeModel(boolean passKey, String error) {}
 
+    /**
+     * OpenCode's parser rejects attached short values (-fvalue, -mvalue, -svalue). Split them into
+     * the separated form before validation so the child receives valid argv.
+     */
+    private static void normalizeOpenCodeShortOptions(List<String> cmd) {
+        int end = cmd.indexOf(null);
+        if (end < 0) end = cmd.size();
+        int run = openCodeRunIndex(cmd, 1, end);
+        if (run < 0) return;
+        for (int i = run + 1; i < end; i++) {
+            String arg = cmd.get(i);
+            if ("--".equals(arg)) return;
+            if (arg.length() > 2 && arg.charAt(0) == '-' && arg.charAt(2) != '='
+                    && (arg.charAt(1) == 'f' || arg.charAt(1) == 'm' || arg.charAt(1) == 's')) {
+                cmd.set(i, arg.substring(0, 2));
+                cmd.add(i + 1, arg.substring(2));
+                end++;
+                i++;
+                continue;
+            }
+            OpenCodeOption option = openCodeOption(arg);
+            if (option.inline() == null && (OPENCODE_RUN_VALUES.contains(option.flag())
+                    || isModelFlag(option.flag())) && i + 1 < end) {
+                i++; // the separated value is data, never an option to rewrite
+            }
+        }
+    }
+
     /** Validate the assembled argv with the literal prompt still represented by its null slot. */
     private static OpenCodeModel openCodeModel(List<String> cmd, String configuredModel) {
         int promptAt = cmd.indexOf(null);
         boolean configuredOpenAi = hasOpenAiPrefix(configuredModel);
         boolean explicitOpenAi = configuredOpenAi || hasOpenAiSelector(cmd, promptAt);
         boolean requireBoundary = promptAt >= 0;
-        if (!requireBoundary && !explicitOpenAi) {
-            return new OpenCodeModel(false, null);
-        }
-        if (explicitOpenAi && requireBoundary && promptAt != cmd.size() - 1) {
+        if (requireBoundary && promptAt != cmd.size() - 1) {
             boolean modelAfterPrompt = cmd.subList(promptAt + 1, cmd.size()).stream()
                     .anyMatch(arg -> arg != null && isModelFlag(openCodeOption(arg).flag()));
             return invalidOpenCodeModel(modelAfterPrompt
                     ? "move the OpenCode model selector before the prompt."
-                    : "keep the OpenCode prompt last, after all run options.");
+                    : "keep the OpenCode prompt last, after all run options such as --format=json.");
+        }
+        if (!requireBoundary && !explicitOpenAi) {
+            return new OpenCodeModel(false, null);
         }
         int end = requireBoundary ? promptAt : cmd.size();
         int run = openCodeRunIndex(cmd, 1, end);
@@ -527,9 +556,15 @@ public class CliRunner {
             if (OPENCODE_RUN_SWITCHES.contains(flag) && option.isSwitch()) {
                 continue;
             }
-            // An optional worktree name is safe only in the same token; never skip a later flag.
-            if ("--worktree".equals(flag) && (inline == null || !inline.isBlank())) {
-                continue;
+            // An optional worktree name is consumed only when it is a plain value, never a flag,
+            // separator or placeholder.
+            if ("--worktree".equals(flag) || "-w".equals(flag)) {
+                if (inline != null) {
+                    if (!inline.isBlank()) continue;
+                } else {
+                    if (i + 1 < end && isUsableSeparatedValue(cmd.get(i + 1))) i++;
+                    continue;
+                }
             }
             boolean modelFlag = isModelFlag(flag);
             if (!modelFlag && !OPENCODE_RUN_VALUES.contains(flag)) {

@@ -94,8 +94,7 @@ public final class FailureClassifier {
                 && (out.isBlank() || out.trim().startsWith("AGY_ERROR:") || out.trim().startsWith("Error:"));
 
         if (exitCode != 0 || suspiciousZeroExit) {
-            String diagnostics = hasProviderDiagnostic(err) ? err : combined;
-            long parsedReset = parseClassifiedResetSeconds(diagnostics, clock);
+            long parsedReset = parseStreamsResetSeconds(out, err, combined, clock);
 
             if (QUOTA_PATTERN.matcher(combined).find()) {
                 long ttl = parsedReset > 0 ? parsedReset : FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds();
@@ -152,6 +151,48 @@ public final class FailureClassifier {
     }
 
     /**
+     * Streams are parsed independently so a diagnostic line at the end of one stream is never
+     * joined with a reset-only line at the start of the other. A usable stderr hint wins; stdout
+     * is consulted only when stderr yields nothing. Without a stderr diagnostic, absolute hints
+     * come from either stream's own provenance and relative hints from the combined text.
+     */
+    private static long parseStreamsResetSeconds(String out, String err, String combined, Clock clock) {
+        if (hasProviderDiagnostic(err)) {
+            long fromErr = parseClassifiedResetSeconds(err, clock);
+            return fromErr > 0L ? fromErr : parseClassifiedResetSeconds(out, clock);
+        }
+        Clock c = clock == null ? Clock.systemUTC() : clock;
+        long abs = parseDiagnosticAbsoluteResetSeconds(err, c);
+        if (abs <= 0L) {
+            abs = parseDiagnosticAbsoluteResetSeconds(out, c);
+        }
+        return abs > 0L ? abs : parseRelativeResetSeconds(combined);
+    }
+
+    private static long parseDiagnosticAbsoluteResetSeconds(String text, Clock clock) {
+        if (text == null || text.isBlank()) {
+            return 0L;
+        }
+        String[] lines = text.split("\\R");
+        for (int i = 0; i < lines.length; i++) {
+            if (!isDiagnosticLine(lines[i])) {
+                continue;
+            }
+            long abs = parseAbsoluteResetSeconds(lines[i], clock);
+            if (abs > 0L) {
+                return abs;
+            }
+            if (i + 1 < lines.length && RESET_ONLY_PATTERN.matcher(lines[i + 1]).matches()) {
+                abs = parseAbsoluteResetSeconds(lines[i + 1], clock);
+                if (abs > 0L) {
+                    return abs;
+                }
+            }
+        }
+        return 0L;
+    }
+
+    /**
      * Classification-path parsing: an absolute hint counts only on a provider quota/429
      * diagnostic line or on the reset-only line immediately following it. Otherwise the
      * legacy relative hint applies.
@@ -160,24 +201,8 @@ public final class FailureClassifier {
         if (text == null || text.isBlank()) {
             return 0L;
         }
-        Clock c = clock == null ? Clock.systemUTC() : clock;
-        String[] lines = text.split("\\R");
-        for (int i = 0; i < lines.length; i++) {
-            if (!isDiagnosticLine(lines[i])) {
-                continue;
-            }
-            long abs = parseAbsoluteResetSeconds(lines[i], c);
-            if (abs > 0L) {
-                return abs;
-            }
-            if (i + 1 < lines.length && RESET_ONLY_PATTERN.matcher(lines[i + 1]).matches()) {
-                abs = parseAbsoluteResetSeconds(lines[i + 1], c);
-                if (abs > 0L) {
-                    return abs;
-                }
-            }
-        }
-        return parseRelativeResetSeconds(text);
+        long abs = parseDiagnosticAbsoluteResetSeconds(text, clock == null ? Clock.systemUTC() : clock);
+        return abs > 0L ? abs : parseRelativeResetSeconds(text);
     }
 
     public static long parseResetSeconds(String text) {

@@ -23,6 +23,13 @@ class FailureClassifierTest {
     }
 
     @Test
+    void parsesCodexRelativeResetOnStdoutWith429OnStderr() {
+        var cls = FailureClassifier.classify(1, "Resets in 1h36m25s", "HTTP 429 Too Many Requests", false);
+        assertThat(cls.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(cls.cooldownSeconds()).isEqualTo(5785L);
+    }
+
+    @Test
     void classifiesRateLimit429WithShortRetryAfter() {
         var cls = FailureClassifier.classify(1, "", "HTTP 429 Too Many Requests. Retry after 45s", false);
         assertThat(cls.kind()).isEqualTo(FailureKind.RATE_LIMITED);
@@ -93,6 +100,43 @@ class FailureClassifierTest {
         assertThat(stdoutProvider.cooldownSeconds()).isEqualTo(3600L);
         String noise = "Error: quota exceeded. Retry in 5s.\nunrelated\nreset at 2040-01-15 04:00:00 +0000\n";
         assertThat(FailureClassifier.classify(1, "", noise, false, CLOCK).cooldownSeconds()).isEqualTo(15L);
+    }
+
+    @Test
+    void stdoutHintIsUsedWhenStderrHasOnlyShortMarker() {
+        String err = "API Error: Request rejected (429)";
+        var relative = FailureClassifier.classify(
+                1, "Rate limit hit. Retry in 90s.\n", err, false, CLOCK);
+        assertThat(relative.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(relative.cooldownSeconds()).isEqualTo(90L);
+        var absolute = FailureClassifier.classify(
+                1, "Error: usage quota exceeded.\nResets at 2040-01-15 04:00:00 +0000\n", err, false, CLOCK);
+        assertThat(absolute.cooldownSeconds()).isEqualTo(3600L);
+    }
+
+    @Test
+    void usableStderrHintBeatsStdout() {
+        String out = "Error: usage quota exceeded. Resets at 2040-01-15 05:00:00 +0000\nretry in 5s\n";
+        var rel = FailureClassifier.classify(
+                1, out, "Error: Request rejected (429). Retry in 90s.", false, CLOCK);
+        assertThat(rel.cooldownSeconds()).isEqualTo(90L);
+        var abs = FailureClassifier.classify(
+                1, out, "Error: usage quota exceeded. Resets at 2040-01-15 04:00:00 +0000", false, CLOCK);
+        assertThat(abs.cooldownSeconds()).isEqualTo(3600L);
+    }
+
+    @Test
+    void streamsAreNeverJoinedToCreateAbsoluteProvenance() {
+        long dflt = FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds();
+        // stdout diagnostic + stderr reset-only continuation
+        var a = FailureClassifier.classify(
+                1, "Error: usage quota exceeded.", "Resets at 2040-01-15 04:00:00 +0000\n", false, CLOCK);
+        assertThat(a.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(a.cooldownSeconds()).isEqualTo(dflt);
+        // stderr diagnostic + stdout reset-only continuation
+        var b = FailureClassifier.classify(
+                1, "Resets at 2040-01-15 04:00:00 +0000\n", "Error: usage quota exceeded.", false, CLOCK);
+        assertThat(b.cooldownSeconds()).isEqualTo(dflt);
     }
 
     @Test

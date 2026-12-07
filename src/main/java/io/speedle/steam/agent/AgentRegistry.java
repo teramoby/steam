@@ -87,7 +87,7 @@ public final class AgentRegistry {
         return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase(Locale.ROOT))));
     }
 
-    private static String canonicalId(String normalized) {
+    static String canonicalId(String normalized) {
         return switch (normalized) {
             case "kiro-cli" -> "kiro";
             case "claude-code" -> "claude";

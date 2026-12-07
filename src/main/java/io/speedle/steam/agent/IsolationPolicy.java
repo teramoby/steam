@@ -246,13 +246,16 @@ public final class IsolationPolicy {
         }
 
         static CredentialScope resolve(AgentSpec spec, Path binary) {
-            CredentialScope id = recognized(spec == null || spec.id() == null
+            String id = AgentRegistry.canonicalId(spec == null || spec.id() == null
                     ? "" : spec.id().trim().toLowerCase(Locale.ROOT));
-            CredentialScope executable = recognized(executableBasename(binary == null
+            String provider = BuiltInAgents.providerForExecutable(executableBasename(binary == null
                     ? (spec == null ? null : spec.executable()) : binary.toString()));
-            if (id == UNSCOPED) return executable;
-            // Built-in IDs keep their boundary even when configured to use a differently named wrapper.
-            return executable == UNSCOPED || executable == id ? id : MISMATCH;
+            CredentialScope idScope = recognized(id);
+            CredentialScope executableScope = recognized(provider);
+            if (idScope == UNSCOPED && executableScope == UNSCOPED) return UNSCOPED;
+            if (!provider.isEmpty() && !provider.equals(id) && BuiltInAgents.isBuiltInId(id)) return MISMATCH;
+            // A scoped built-in ID retains its boundary for unknown wrappers; custom IDs follow the executable.
+            return idScope == UNSCOPED ? executableScope : idScope;
         }
 
         List<String> keys() {

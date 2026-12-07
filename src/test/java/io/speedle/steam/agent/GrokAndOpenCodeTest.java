@@ -167,8 +167,9 @@ class GrokAndOpenCodeTest {
 
         assertOpenAiKey(openCodeProfile(defaults, null, null, List.of()), null, false);
         assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of()), "anthropic/role-model", false);
-        assertOpenAiKey(openCodeProfile(defaults, null, "anthropic/example", List.of("--unrecognized")), null, false);
-        assertOpenAiKey(openCodeProfile(List.of("run", "-m", "{prompt}"), null, null, List.of()), null, false);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "anthropic/example", List.of("--thinking")), null, false);
+        assertOpenAiKey(openCodeProfile(List.of("run", "--title", "Review", "--file=input.txt", "--thinking",
+                "--", "{prompt}"), null, null, List.of()), null, false);
         assertOpenAiKey(openCodeProfile(List.of("run", "--", "--model=openai/not-a-flag", "{prompt}"),
                 null, null, List.of()), null, false);
         assertOpenAiKey(openCodeProfile(List.of("run", "--model=openai/stdin"),
@@ -211,16 +212,55 @@ class GrokAndOpenCodeTest {
 
     @Test
     void mismatchedBuiltInProviderIdsDoNotStartAnInvocationOrVersionProbe() throws IOException {
-        for (String binary : List.of("grok", "opencode")) {
+        List<String> binaries = new ArrayList<>(BuiltInAgents.defaults().stream().map(AgentSpec::executable).toList());
+        binaries.addAll(List.of("Claude-Code.EXE", "cursor-cli", "grok-build"));
+        for (String binary : binaries) {
             install(binary, "printf 'started' > \"$0.started\"\nprintf '401 Unauthorized' >&2\nexit 1\n");
-            String mismatchedId = binary.equals("grok") ? "opencode" : "grok";
-            List<String> args = List.of("run", "{prompt}");
-            AgentSpec profile = new AgentSpec(mismatchedId, "Mismatched", "custom-vendor", binary,
-                    args, args, List.of("--version"), "-m", null, Map.of(), List.of(), true);
-            ExecutionResult result = assertConfigurationError(profile, null, "does not match the executable's provider");
-            assertThat(AgentRegistry.probeVersion(dir.resolve(binary), profile, HOST)).isEqualTo(result.stderr());
+            for (String id : List.of("grok", "opencode")) {
+                if (binary.equals(id) || (id.equals("grok") && binary.equals("grok-build"))) continue;
+                List<String> args = List.of("run", "{prompt}");
+                AgentSpec profile = new AgentSpec(id, "Mismatched", "custom-vendor", binary,
+                        args, args, List.of("--version"), "-m", null, Map.of(), List.of(), true);
+                ExecutionResult result = assertConfigurationError(profile, null,
+                        "does not match the executable's provider");
+                assertThat(AgentRegistry.probeVersion(dir.resolve(binary), profile, HOST)).isEqualTo(result.stderr());
+                AgentSpec wrapper = new AgentSpec(id, "Wrapper", "custom-vendor", "unknown-wrapper",
+                        args, args, List.of("--version"), "-m", null, Map.of(), List.of(), true);
+                assertThat(AgentRegistry.probeVersion(dir.resolve(binary), wrapper, HOST)).isEqualTo(result.stderr());
+            }
             assertThat(dir.resolve(binary + ".started")).doesNotExist();
         }
+    }
+
+    @Test
+    void legacyBuiltInCombinationsRemainUnscoped() {
+        AgentSpec claude = registry().findSpec("claude").orElseThrow();
+        assertThat(CredentialScope.resolve(claude, dir.resolve("kiro-cli"))).isEqualTo(CredentialScope.UNSCOPED);
+        assertThat(CredentialScope.resolve(claude.withId("grok-work"), dir.resolve("codex")))
+                .isEqualTo(CredentialScope.UNSCOPED);
+    }
+
+    @Test
+    void aMatchingProviderAliasKeepsItsScope() {
+        AgentSpec grok = registry().findSpec("grok").orElseThrow().withId("grok-build");
+        assertThat(CredentialScope.resolve(grok, dir.resolve("Grok-Build.EXE"))).isEqualTo(CredentialScope.GROK);
+    }
+
+    @Test
+    void openCodeRejectsAnUnsafePromptSeparatorEvenWithoutAnExplicitOpenAiModel() throws IOException {
+        install("opencode", "printf 'started' > \"$0.started\"\n");
+        for (String flag : List.of("-m", "--model", "--title", "--file", "-s")) {
+            for (List<String> template : List.of(List.of("run", flag, "{prompt}"),
+                    List.of("run", flag, "--", "{prompt}"))) {
+                assertConfigurationError(openCodeProfile(template, null, null, List.of()), null,
+                        "missing a usable value");
+            }
+        }
+        assertConfigurationError(openCodeProfile(List.of("run", "--unknown", "{prompt}"), null, null, List.of()),
+                null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(List.of("run", "--title", "{prompt}"), "-m", "anthropic/example",
+                List.of()), null, "missing a usable value");
+        assertThat(dir.resolve("opencode.started")).doesNotExist();
     }
 
     @Test

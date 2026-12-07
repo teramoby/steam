@@ -473,27 +473,35 @@ public class CliRunner {
         int promptAt = cmd.indexOf(null);
         boolean configuredOpenAi = hasOpenAiPrefix(configuredModel);
         boolean explicitOpenAi = configuredOpenAi || hasOpenAiSelector(cmd, promptAt);
-        if (promptAt >= 0 && promptAt != cmd.size() - 1) {
+        boolean requireBoundary = promptAt >= 0;
+        if (!requireBoundary && !explicitOpenAi) {
+            return new OpenCodeModel(false, null);
+        }
+        if (explicitOpenAi && requireBoundary && promptAt != cmd.size() - 1) {
             boolean modelAfterPrompt = cmd.subList(promptAt + 1, cmd.size()).stream()
                     .anyMatch(arg -> arg != null && isModelFlag(flagName(arg)));
-            return invalidOpenCodeModel(explicitOpenAi, modelAfterPrompt
+            return invalidOpenCodeModel(modelAfterPrompt
                     ? "move the OpenCode model selector before the prompt."
                     : "keep the OpenCode prompt last, after all run options.");
         }
-        int end = promptAt < 0 ? cmd.size() : promptAt;
+        int end = requireBoundary ? promptAt : cmd.size();
         int i = 1;
         if (i < end && "--standalone".equals(cmd.get(i))) i++;
         if (i >= end || !"run".equals(cmd.get(i++))) {
-            return invalidOpenCodeModel(explicitOpenAi, "use the OpenCode run command for an explicit OpenAI model.");
+            return invalidOpenCodeModel(explicitOpenAi
+                    ? "use the OpenCode run command for an explicit OpenAI model."
+                    : "use the OpenCode run command to delimit the prompt.");
         }
         String model = null;
         boolean separator = false;
         for (; i < end; i++) {
             String arg = cmd.get(i);
-            if ("--".equals(arg) && i == end - 1) {
+            if ("--".equals(arg) && (!explicitOpenAi || i == end - 1)) {
                 separator = true;
                 break;
             }
+            // Fixed positional text does not affect the delimiter. The credential check remains stricter.
+            if (!explicitOpenAi && (!arg.startsWith("-") || "-".equals(arg))) continue;
             String flag = flagName(arg);
             String inline = flag.length() == arg.length() ? null : arg.substring(flag.length() + 1);
             if (OPENCODE_RUN_SWITCHES.contains(flag)
@@ -502,32 +510,35 @@ public class CliRunner {
             }
             boolean modelFlag = isModelFlag(flag);
             if (!modelFlag && !OPENCODE_RUN_VALUES.contains(flag)) {
-                return invalidOpenCodeModel(explicitOpenAi,
+                return invalidOpenCodeModel(
                         "ambiguous OpenCode run arguments; use supported run flags followed by the prompt.");
             }
             String value = inline != null ? inline : ++i < end ? cmd.get(i) : "";
             // An equals-attached non-model value cannot be a separate flag.
             if (value.isBlank() || ((modelFlag || inline == null) && value.startsWith("-"))) {
-                return invalidOpenCodeModel(explicitOpenAi, "an OpenCode run option is missing a usable value.");
+                return invalidOpenCodeModel("an OpenCode run option is missing a usable value.");
             }
             if (modelFlag) {
-                if (model != null) {
-                    return invalidOpenCodeModel(explicitOpenAi,
+                if (model != null && explicitOpenAi) {
+                    return invalidOpenCodeModel(
                             "duplicate OpenCode model selectors; keep exactly one -m or --model.");
                 }
                 model = value;
             }
         }
-        if (promptAt >= 0 && !separator) {
-            return invalidOpenCodeModel(explicitOpenAi, "separate the OpenCode prompt from run flags with --.");
+        if (requireBoundary && !separator) {
+            return invalidOpenCodeModel("separate the OpenCode prompt from run flags with --.");
+        }
+        if (!explicitOpenAi) {
+            return new OpenCodeModel(false, null);
         }
         if (configuredOpenAi && !configuredModel.strip().equals(model)) {
-            return invalidOpenCodeModel(true, "the configured OpenAI model is missing from OpenCode argv; "
+            return invalidOpenCodeModel("the configured OpenAI model is missing from OpenCode argv; "
                     + "set modelFlag to -m or --model, or correct the fixed model selector.");
         }
         boolean passKey = model != null && OPENAI_MODEL.matcher(model).matches();
-        if (explicitOpenAi && !passKey) {
-            return invalidOpenCodeModel(true, "use one explicit -m or --model with a valid openai/<model> value.");
+        if (!passKey) {
+            return invalidOpenCodeModel("use one explicit -m or --model with a valid openai/<model> value.");
         }
         return new OpenCodeModel(passKey, null);
     }
@@ -565,8 +576,8 @@ public class CliRunner {
         return model != null && model.strip().startsWith("openai/");
     }
 
-    private static OpenCodeModel invalidOpenCodeModel(boolean explicitOpenAi, String reason) {
-        return new OpenCodeModel(false, explicitOpenAi ? reason : null);
+    private static OpenCodeModel invalidOpenCodeModel(String reason) {
+        return new OpenCodeModel(false, reason);
     }
 
     private static ExecutionResult configurationError(AgentSpec spec, TaskPhase phase, String message) {

@@ -156,6 +156,60 @@ public final class FailoverExecutor {
             Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent,
             Map<String, Integer> workerLimits, CliRunner.InboxAccess inbox
     ) {
+        return execute(criteria, prompt, workingDir, allowWrite, timeout, stallTimeout, modelOptionsByAgent,
+                workerLimits, inbox, null);
+    }
+
+    /**
+     * Read-only interactive form (REPL {@code /ask}, {@code steam ask}). {@code totalBudget} bounds the
+     * whole call: each subprocess attempt and retry backoff is clamped to the remaining budget, and a
+     * timed-out CLI is not restarted in place, so the next eligible candidate runs instead. Fast
+     * transport retries are unchanged. Once the budget is spent the last failure is returned promptly.
+     * This is not a hard wall-clock guarantee: {@link CliRunner} enforces a 1 second minimum per
+     * attempt and may wait a few seconds for a killed process to exit.
+     */
+    public ExecutionResult executeInteractive(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, Duration timeout,
+            Duration totalBudget, Map<String, ModelOptions> modelOptionsByAgent
+    ) {
+        Budget budget = null;
+        if (totalBudget != null && !totalBudget.isZero() && !totalBudget.isNegative()) {
+            long nanos;
+            try {
+                nanos = totalBudget.toNanos();
+            } catch (ArithmeticException tooLarge) {
+                nanos = Long.MAX_VALUE / 4; // about 73 years: effectively unbounded, no overflow
+            }
+            budget = new Budget(System.nanoTime() + Math.min(nanos, Long.MAX_VALUE / 4));
+        }
+        return execute(criteria, prompt, workingDir, false, timeout, null, modelOptionsByAgent, Map.of(), null,
+                budget);
+    }
+
+    /** Monotonic end-to-end deadline of an interactive call. */
+    private record Budget(long deadlineNanos) {
+        long remainingNanos() {
+            return deadlineNanos - System.nanoTime();
+        }
+
+        boolean exhausted() {
+            return remainingNanos() <= 0L;
+        }
+    }
+
+    private static Duration clamp(Duration d, Budget budget) {
+        if (budget == null) {
+            return d;
+        }
+        Duration rem = Duration.ofNanos(Math.max(1_000_000L, budget.remainingNanos()));
+        return d == null || d.compareTo(rem) > 0 ? rem : d;
+    }
+
+    private ExecutionResult execute(
+            StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, boolean allowWrite,
+            Duration timeout, Duration stallTimeout, Map<String, ModelOptions> modelOptionsByAgent,
+            Map<String, Integer> workerLimits, CliRunner.InboxAccess inbox, Budget budget
+    ) {
         Map<String, Integer> limits = workerLimits == null ? Map.of() : workerLimits;
         List<StrengthRouter.ScoredAgent> ranked = router.rankCandidates(criteria);
         if (ranked.isEmpty()) {
@@ -177,6 +231,11 @@ public final class FailoverExecutor {
                 return cancelledResult(spec, criteria.phase(), "execution interrupted", trail);
             }
             String badge = ConsoleUi.formatAgentPhase(spec.id(), criteria.phase());
+            if (budget != null && budget.exhausted() && lastFailure != null) {
+                trail.add(spec.id() + ":budget_exhausted");
+                ui.error(badge, "交互式时间预算已用尽，停止尝试其余候选");
+                return lastFailure.withFailoverTrail(trail);
+            }
             ui.step(badge, "路由评分 " + candidate.score() + " (" + candidate.reason() + ")");
 
             ModelOptions configured = optionsByAgent.getOrDefault(spec.id(), ModelOptions.EMPTY);
@@ -208,7 +267,7 @@ public final class FailoverExecutor {
                         ? "执行中 (候选 " + (i + 1) + "/" + ranked.size() + ")" : "执行中";
                 Attempt attempt = runWithRetries(spec, criteria, prompt, workingDir, allowWrite, model, chained,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
-                        timeout, stallTimeout, badge, attemptLabel, trail, limits, inbox);
+                        timeout, stallTimeout, badge, attemptLabel, trail, limits, inbox, budget);
                 if (attempt.agentCooldown() != null) {
                     // Another task cooled the whole CLI while this one was queued: skip it without recording.
                     agentSkip = attempt.agentCooldown();
@@ -422,7 +481,8 @@ public final class FailoverExecutor {
             String attemptLabel,
             List<String> trail,
             Map<String, Integer> limits,
-            CliRunner.InboxAccess inbox
+            CliRunner.InboxAccess inbox,
+            Budget budget
     ) {
         int retries = 0;
         String effectivePrompt = prompt;
@@ -455,6 +515,11 @@ public final class FailoverExecutor {
                     return Attempt.skippedModel(modelCooldown.get());
                 }
                 // The handle exists only while the CLI process runs, so queued or finished work never animates.
+                if (budget != null && budget.exhausted()) {
+                    return Attempt.ran(new ExecutionResult(spec.id(), spec.vendor(), criteria.phase(), -1, "",
+                            "Interactive time budget exhausted before '" + spec.id() + "' could run", 0L,
+                            FailureKind.TIMEOUT, 0L, List.of()), null);
+                }
                 try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
                     res = runner.executeConfigured(
                             spec,
@@ -463,8 +528,8 @@ public final class FailoverExecutor {
                             workingDir,
                             allowWrite,
                             options,
-                            timeout,
-                            stallTimeout,
+                            clamp(timeout, budget),
+                            stallTimeout == null ? null : clamp(stallTimeout, budget),
                             ui.liveLineListener(spec.id(), progress),
                             inbox
                     );
@@ -474,7 +539,8 @@ public final class FailoverExecutor {
                 }
                 // A late interrupt keeps the real failure so its cooldown is still recorded,
                 // but never triggers another attempt.
-                retry = !Thread.currentThread().isInterrupted() && retries < maxTransientRetries && isTransient(res);
+                retry = !Thread.currentThread().isInterrupted() && retries < maxTransientRetries && isTransient(res)
+                        && (budget == null || (res.failureKind() != FailureKind.TIMEOUT && !budget.exhausted()));
                 if (!retry) {
                     // Publish the cooldown before releasing the slot so queued tasks observe it.
                     recorded = recordCooldown(spec.id(), model, chained, res);
@@ -493,7 +559,7 @@ public final class FailoverExecutor {
             if (allowWrite && prompt != null) {
                 effectivePrompt = prompt + "\n\n" + RESUME_NOTICE;
             }
-            if (!sleepBackoff(retries)) {
+            if (!sleepBackoff(retries, budget)) {
                 return Attempt.ran(cancelledResult(
                         spec, criteria.phase(), "interrupted during retry backoff", List.of()), null);
             }
@@ -553,7 +619,7 @@ public final class FailoverExecutor {
         return workerPermits.computeIfAbsent(key + "#" + permits, k -> new Semaphore(permits, true));
     }
 
-    private boolean sleepBackoff(int retry) {
+    private boolean sleepBackoff(int retry, Budget budget) {
         if (Thread.currentThread().isInterrupted()) {
             return false;
         }
@@ -561,7 +627,11 @@ public final class FailoverExecutor {
             return true;
         }
         try {
-            Thread.sleep(retryBackoffMillis * retry);
+            long millis = retryBackoffMillis * retry;
+            if (budget != null) {
+                millis = Math.min(millis, Math.max(0L, budget.remainingNanos() / 1_000_000L));
+            }
+            Thread.sleep(millis);
             return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

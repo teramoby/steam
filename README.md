@@ -76,6 +76,7 @@
 - **模型备选链**：在 `workerOptions` / `coordinatorOptions` 中设置 `fallbackModels`，或使用 `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models AGENT=M1,M2`。遇到限流或配额错误时，仅对该 `(agent, model)` 记录冷却，并在同一 CLI 内换用下一个模型；只有备选链全部耗尽才切换到其他 CLI。
 - **临时错误重试**：超时与网络错误会在同一 Agent 和模型上最多重试 2 次。`CODE` 重试时提示词会要求 Worker 先查看 `git status` 与 `git log`，从已有 Worktree 进度继续。鉴权、模型无效、限流与配额错误不会在同一模型上重试。
 - **失败降级**：某 Agent 最近 5 次 `CODE` 中失败 3 次，会写入 `worker-failures.json` 并降级 10 分钟（可用 `STEAM_WORKER_FAILURE_WINDOW`、`STEAM_WORKER_FAILURE_THRESHOLD`、`STEAM_WORKER_DEMOTION_SECONDS` 调整）。降级的 Worker 最后才被选用，`steam team` 会显示当前降级状态。
+- **交互式提问总预算**：只读的 `steam ask` 与 `/ask` 在总预算用尽后不再尝试其余候选（默认为 `--timeout` 的两倍，可用 `STEAM_INTERACTIVE_BUDGET_SECONDS` 以秒为单位覆盖）。`--timeout` 限制单次 CLI 尝试，该预算限制整次提问。它是近似值，不是严格的墙钟上限：每次尝试至少 1 秒，被终止的进程可能还需几秒退出。
 
 ## 对话式入口（可选 DeepSeek）
 

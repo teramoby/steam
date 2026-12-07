@@ -77,6 +77,7 @@ Aliases (`kiro-cli` -> `kiro`, `cursor-agent` / `cursor-cli` -> `cursor`, `claud
 - **Model fallback chains**: set `fallbackModels` under `workerOptions` / `coordinatorOptions`, or pass `--worker-fallback-models AGENT=M1,M2` / `--coordinator-fallback-models AGENT=M1,M2`. On a rate limit or quota error, steam cools down that `(agent, model)` pair and tries the next model on the same CLI. It fails over to another CLI only when every model is exhausted.
 - **Transient retry**: timeouts and network errors are retried up to twice on the same agent and model. In `CODE`, the retry prompt tells the worker to check `git status` and `git log` and continue from the existing worktree. Auth, invalid-model, rate-limit and quota errors are never retried on the same model.
 - **Failure demotion**: 3 failed `CODE` runs within an agent's last 5 are persisted in `worker-failures.json` and demote that worker for 10 minutes (`STEAM_WORKER_FAILURE_WINDOW`, `STEAM_WORKER_FAILURE_THRESHOLD`, `STEAM_WORKER_DEMOTION_SECONDS`). Demoted workers are used last. `steam team` shows active demotions.
+- **Interactive ask budget**: read-only `steam ask` and `/ask` stop trying further candidates once a total budget is spent (default twice `--timeout`; override with `STEAM_INTERACTIVE_BUDGET_SECONDS`, in seconds). `--timeout` limits a single CLI attempt, while this budget limits the whole ask. It is approximate, not a hard wall-clock limit: each attempt has a 1 second minimum and killed processes may take a few seconds to exit.
 
 ## Conversational Intake (optional DeepSeek)
 

@@ -1,6 +1,15 @@
 package io.speedle.steam.agent;
 
 import io.speedle.steam.model.FailureKind;
+import java.time.Clock;
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -16,12 +25,25 @@ public final class FailureClassifier {
                     + "(?:(\\d+)\\s*m(?:in(?:ute)?s?)?)?\\s*"
                     + "(?:(\\d+)\\s*s(?:ec(?:ond)?s?)?)?"
     );
+    /** Bounds applied to every CLI-supplied reset hint, relative or absolute. */
+    private static final long MIN_RESET_SECONDS = 15L;
+    private static final long MAX_RESET_SECONDS = 4L * 3600L;
+    private static final Pattern RESET_AT_PATTERN = Pattern.compile(
+            "(?i)\\b(?:resets?|retry)\\s+(?:at|on)\\s+"
+                    + "(\\d{4}-\\d{2}-\\d{2})[T\\s]+(\\d{2}:\\d{2}(?::\\d{2})?)\\s*(Z|[+-]\\d{2}:?\\d{2})(?![A-Za-z0-9:])"
+    );
+    private static final Pattern RESET_ONLY_PATTERN = Pattern.compile(
+            "(?i)\\s*(?:resets?|retry)\\s+(?:at|on)\\s+"
+                    + "\\d{4}-\\d{2}-\\d{2}[T\\s]+\\d{2}:\\d{2}(?::\\d{2})?\\s*(?:Z|[+-]\\d{2}:?\\d{2})\\s*[.;]?\\s*"
+    );
     private static final Pattern STATUS_429_PATTERN = Pattern.compile(
             "(?i)(?:\\b(?:http(?:/[0-9.]+)?|status|error[_\\s]*code|code)\\s*[:=]?\\s*429\\b"
-                    + "|\\b429\\s+too\\s+many\\s+requests\\b|resource_exhausted)"
+                    + "|\\b429\\s+too\\s+many\\s+requests\\b|resource_exhausted"
+                    + "|\\brequest\\s+rejected\\s*\\(429\\))"
     );
     private static final Pattern QUOTA_PATTERN = Pattern.compile(
-            "(?i)(?:individual\\s+quota\\s+reached|quota\\s+exceeded|quota\\s+exhausted"
+            "(?i)(?:individual\\s+quota\\s+reached"
+                    + "|exceeded\\s+the\\s+(?:(?:daily|weekly|monthly)\\s+)?usage\\s+quota|quota\\s+exceeded|quota\\s+exhausted"
                     + "|insufficient[\\s_]+(?:balance|credits?|quota)|out\\s+of\\s+credits"
                     + "|payment\\s+required|\\bstatus\\s*[:=]?\\s*402\\b|usage[\\s_]+limit[\\s_]+reached"
                     + "|credit\\s+balance\\s+is\\s+too\\s+low)"
@@ -49,6 +71,11 @@ public final class FailureClassifier {
     public record Classification(FailureKind kind, long cooldownSeconds, String reason) {}
 
     public static Classification classify(int exitCode, String stdout, String stderr, boolean timedOut) {
+        return classify(exitCode, stdout, stderr, timedOut, Clock.systemUTC());
+    }
+
+    public static Classification classify(
+            int exitCode, String stdout, String stderr, boolean timedOut, Clock clock) {
         if (timedOut || exitCode == 124) {
             return new Classification(FailureKind.TIMEOUT, 0L, "subprocess timed out");
         }
@@ -67,7 +94,7 @@ public final class FailureClassifier {
                 && (out.isBlank() || out.trim().startsWith("AGY_ERROR:") || out.trim().startsWith("Error:"));
 
         if (exitCode != 0 || suspiciousZeroExit) {
-            long parsedReset = parseResetSeconds(combined);
+            long parsedReset = parseStreamsResetSeconds(out, err, combined, clock);
 
             if (QUOTA_PATTERN.matcher(combined).find()) {
                 long ttl = parsedReset > 0 ? parsedReset : FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds();
@@ -106,10 +133,122 @@ public final class FailureClassifier {
         return new Classification(FailureKind.NONE, 0L, "");
     }
 
-    public static long parseResetSeconds(String text) {
+    private static boolean isDiagnosticLine(String line) {
+        String lower = line.toLowerCase(Locale.ROOT);
+        return QUOTA_PATTERN.matcher(line).find()
+                || STATUS_429_PATTERN.matcher(line).find()
+                || lower.contains("rate limit")
+                || lower.contains("too many requests");
+    }
+
+    private static boolean hasProviderDiagnostic(String text) {
+        for (String line : text.split("\\R")) {
+            if (isDiagnosticLine(line)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Streams are parsed independently so a diagnostic line at the end of one stream is never
+     * joined with a reset-only line at the start of the other. A usable stderr hint wins; stdout
+     * is consulted only when stderr yields nothing. Without a stderr diagnostic, absolute hints
+     * come from either stream's own provenance and relative hints from the combined text.
+     */
+    private static long parseStreamsResetSeconds(String out, String err, String combined, Clock clock) {
+        if (hasProviderDiagnostic(err)) {
+            long fromErr = parseClassifiedResetSeconds(err, clock);
+            return fromErr > 0L ? fromErr : parseClassifiedResetSeconds(out, clock);
+        }
+        Clock c = clock == null ? Clock.systemUTC() : clock;
+        long abs = parseDiagnosticAbsoluteResetSeconds(err, c);
+        if (abs <= 0L) {
+            abs = parseDiagnosticAbsoluteResetSeconds(out, c);
+        }
+        return abs > 0L ? abs : parseRelativeResetSeconds(combined);
+    }
+
+    private static long parseDiagnosticAbsoluteResetSeconds(String text, Clock clock) {
         if (text == null || text.isBlank()) {
             return 0L;
         }
+        String[] lines = text.split("\\R");
+        for (int i = 0; i < lines.length; i++) {
+            if (!isDiagnosticLine(lines[i])) {
+                continue;
+            }
+            long abs = parseAbsoluteResetSeconds(lines[i], clock);
+            if (abs > 0L) {
+                return abs;
+            }
+            if (i + 1 < lines.length && RESET_ONLY_PATTERN.matcher(lines[i + 1]).matches()) {
+                abs = parseAbsoluteResetSeconds(lines[i + 1], clock);
+                if (abs > 0L) {
+                    return abs;
+                }
+            }
+        }
+        return 0L;
+    }
+
+    /**
+     * Classification-path parsing: an absolute hint counts only on a provider quota/429
+     * diagnostic line or on the reset-only line immediately following it. Otherwise the
+     * legacy relative hint applies.
+     */
+    private static long parseClassifiedResetSeconds(String text, Clock clock) {
+        if (text == null || text.isBlank()) {
+            return 0L;
+        }
+        long abs = parseDiagnosticAbsoluteResetSeconds(text, clock == null ? Clock.systemUTC() : clock);
+        return abs > 0L ? abs : parseRelativeResetSeconds(text);
+    }
+
+    public static long parseResetSeconds(String text) {
+        return parseResetSeconds(text, Clock.systemUTC());
+    }
+
+    /**
+     * Parses a reset window relative to {@code clock}. A valid explicit absolute timestamp with a
+     * required UTC offset ("reset at 2040-01-15 12:00:00 +0800") takes precedence over a relative
+     * hint ("Resets in 1h36m25s"). Both forms are clamped to the same bounds: at least 15 seconds
+     * and at most four hours. Returns 0 when nothing usable is found; malformed offsets and
+     * elapsed timestamps are ignored, so a malformed absolute can fall back to a valid relative hint.
+     */
+    public static long parseResetSeconds(String text, Clock clock) {
+        if (text == null || text.isBlank()) {
+            return 0L;
+        }
+        long absolute = parseAbsoluteResetSeconds(text, clock == null ? Clock.systemUTC() : clock);
+        if (absolute > 0L) {
+            return absolute;
+        }
+        return parseRelativeResetSeconds(text);
+    }
+
+    private static long parseAbsoluteResetSeconds(String text, Clock clock) {
+        Matcher m = RESET_AT_PATTERN.matcher(text);
+        while (m.find()) {
+            try {
+                LocalDate date = LocalDate.parse(m.group(1));
+                String time = m.group(2);
+                LocalTime localTime = LocalTime.parse(time.length() == 5 ? time + ":00" : time);
+                LocalDateTime local = LocalDateTime.of(date, localTime);
+                ZoneId zone = ZoneOffset.of(m.group(3).toUpperCase(Locale.ROOT));
+                Instant target = local.atZone(zone).toInstant();
+                long seconds = Duration.between(clock.instant(), target).getSeconds();
+                if (seconds > 0L) {
+                    return Math.clamp(seconds, MIN_RESET_SECONDS, MAX_RESET_SECONDS);
+                }
+            } catch (DateTimeException | ArithmeticException ignored) {
+                // invalid timestamp: try the next candidate, else fall back to the default cooldown
+            }
+        }
+        return 0L;
+    }
+
+    private static long parseRelativeResetSeconds(String text) {
         Matcher m = RESET_HMS_PATTERN.matcher(text);
         while (m.find()) {
             String h = m.group(1);
@@ -123,7 +262,7 @@ public final class FailureClassifier {
             if (min != null) total += Long.parseLong(min) * 60L;
             if (sec != null) total += Long.parseLong(sec);
             if (total > 0L) {
-                return Math.clamp(total, 15L, 14400L);
+                return Math.clamp(total, MIN_RESET_SECONDS, MAX_RESET_SECONDS);
             }
         }
         return 0L;

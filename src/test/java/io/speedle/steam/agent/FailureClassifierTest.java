@@ -3,6 +3,9 @@ package io.speedle.steam.agent;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.speedle.steam.model.FailureKind;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -24,6 +27,62 @@ class FailureClassifierTest {
         var cls = FailureClassifier.classify(1, "", "HTTP 429 Too Many Requests. Retry after 45s", false);
         assertThat(cls.kind()).isEqualTo(FailureKind.RATE_LIMITED);
         assertThat(cls.cooldownSeconds()).isEqualTo(45L);
+    }
+
+    private static final Clock CLOCK = Clock.fixed(Instant.parse("2040-01-15T03:00:00Z"), ZoneOffset.UTC);
+
+    @Test
+    void parsesCompleteSyntheticProviderErrorWithAbsoluteReset() {
+        String err = "API Error: Request rejected (429) \u00b7 You have exceeded the monthly usage quota. "
+                + "It will reset at 2040-01-15 12:00:00 +0800 TEST.";
+        var cls = FailureClassifier.classify(1, "", err, false, CLOCK);
+        assertThat(cls.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(cls.cooldownSeconds()).isEqualTo(3600L);
+        assertThat(FailureClassifier.parseResetSeconds("retry at 2040-01-15T12:00+08:00", CLOCK))
+                .isEqualTo(3600L);
+        assertThat(FailureClassifier.parseResetSeconds("reset at 2040-01-15 12:00:00 Z", CLOCK))
+                .isEqualTo(9L * 3600L);
+    }
+
+    @Test
+    void preservesManyHoursAheadButBoundsToThirtyOneDays() {
+        assertThat(FailureClassifier.parseResetSeconds("reset at 2040-01-16 03:00:00 +0000", CLOCK))
+                .isEqualTo(86400L);
+        assertThat(FailureClassifier.parseResetSeconds("reset at 2040-02-14 03:00:00 +0000", CLOCK))
+                .isEqualTo(30L * 86400L);
+        assertThat(FailureClassifier.parseResetSeconds("reset at 2040-03-15 03:00:00 +0000", CLOCK))
+                .isZero();
+    }
+
+    @Test
+    void rejectsMissingMalformedPastAndInvalidAbsoluteTimestamps() {
+        for (String when : List.of("2040-01-15 12:00:00", "2040-01-15 12:00:00 +08", "2040-01-15 12:00:00 +08:0",
+                "2040-01-15 12:00:00 +08000", "2040-01-15 12:00:00 +2500", "2040-01-15 12:00:00 Zulu",
+                "2039-01-15 12:00:00 +0800", "2040-13-45 12:00:00 +0800", "2040-01-15 25:99:00 +0800")) {
+            assertThat(FailureClassifier.parseResetSeconds("reset at " + when, CLOCK)).as(when).isZero();
+            var cls = FailureClassifier.classify(
+                    1, "", "Request rejected (429). Monthly usage quota exceeded. reset at " + when + ".", false, CLOCK);
+            assertThat(cls.kind()).as(when).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+            assertThat(cls.cooldownSeconds()).as(when)
+                    .isEqualTo(FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds());
+        }
+    }
+
+    @Test
+    void classifiesTerseParenthesizedRejection429ButNotProse() {
+        var terse = FailureClassifier.classify(1, "", "API Error: Request rejected (429)", false, CLOCK);
+        assertThat(terse.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        var prose = FailureClassifier.classify(1, "", "Build step (429) of 500 failed; usage was normal", false, CLOCK);
+        assertThat(prose.kind()).isEqualTo(FailureKind.EXECUTION_ERROR);
+    }
+
+    @Test
+    void unrelatedTextWithNumber429AndAuthStaysAuthRequired() {
+        Clock clock = Clock.fixed(Instant.parse("2040-01-15T03:00:00Z"), ZoneOffset.UTC);
+        var cls = FailureClassifier.classify(
+                1, "", "401 Unauthorized: build 429 failed, session expired. reset at 2040-01-15 12:00:00 +0800",
+                false, clock);
+        assertThat(cls.kind()).isEqualTo(FailureKind.AUTH_REQUIRED);
     }
 
     @Test

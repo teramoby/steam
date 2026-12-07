@@ -1,6 +1,15 @@
 package io.speedle.steam.agent;
 
 import io.speedle.steam.model.FailureKind;
+import java.time.Clock;
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -16,12 +25,20 @@ public final class FailureClassifier {
                     + "(?:(\\d+)\\s*m(?:in(?:ute)?s?)?)?\\s*"
                     + "(?:(\\d+)\\s*s(?:ec(?:ond)?s?)?)?"
     );
+    /** Upper bound for untrusted absolute reset times, consistent with a monthly quota. */
+    private static final long MAX_ABSOLUTE_RESET_SECONDS = 31L * 24L * 3600L;
+    private static final Pattern RESET_AT_PATTERN = Pattern.compile(
+            "(?i)\\b(?:resets?|retry|renews?|available\\s+again)\\s+(?:at|on)\\s+"
+                    + "(\\d{4}-\\d{2}-\\d{2})[T\\s]+(\\d{2}:\\d{2}(?::\\d{2})?)\\s*(Z|[+-]\\d{2}:?\\d{2})(?![A-Za-z0-9:])"
+    );
     private static final Pattern STATUS_429_PATTERN = Pattern.compile(
             "(?i)(?:\\b(?:http(?:/[0-9.]+)?|status|error[_\\s]*code|code)\\s*[:=]?\\s*429\\b"
-                    + "|\\b429\\s+too\\s+many\\s+requests\\b|resource_exhausted)"
+                    + "|\\b429\\s+too\\s+many\\s+requests\\b|resource_exhausted"
+                    + "|\\brequest\\s+rejected\\s*\\(429\\))"
     );
     private static final Pattern QUOTA_PATTERN = Pattern.compile(
-            "(?i)(?:individual\\s+quota\\s+reached|quota\\s+exceeded|quota\\s+exhausted"
+            "(?i)(?:individual\\s+quota\\s+reached"
+                    + "|exceeded\\s+the\\s+(?:(?:daily|weekly|monthly)\\s+)?usage\\s+quota|quota\\s+exceeded|quota\\s+exhausted"
                     + "|insufficient[\\s_]+(?:balance|credits?|quota)|out\\s+of\\s+credits"
                     + "|payment\\s+required|\\bstatus\\s*[:=]?\\s*402\\b|usage[\\s_]+limit[\\s_]+reached"
                     + "|credit\\s+balance\\s+is\\s+too\\s+low)"
@@ -49,6 +66,11 @@ public final class FailureClassifier {
     public record Classification(FailureKind kind, long cooldownSeconds, String reason) {}
 
     public static Classification classify(int exitCode, String stdout, String stderr, boolean timedOut) {
+        return classify(exitCode, stdout, stderr, timedOut, Clock.systemUTC());
+    }
+
+    public static Classification classify(
+            int exitCode, String stdout, String stderr, boolean timedOut, Clock clock) {
         if (timedOut || exitCode == 124) {
             return new Classification(FailureKind.TIMEOUT, 0L, "subprocess timed out");
         }
@@ -67,7 +89,7 @@ public final class FailureClassifier {
                 && (out.isBlank() || out.trim().startsWith("AGY_ERROR:") || out.trim().startsWith("Error:"));
 
         if (exitCode != 0 || suspiciousZeroExit) {
-            long parsedReset = parseResetSeconds(combined);
+            long parsedReset = parseResetSeconds(combined, clock);
 
             if (QUOTA_PATTERN.matcher(combined).find()) {
                 long ttl = parsedReset > 0 ? parsedReset : FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds();
@@ -107,9 +129,48 @@ public final class FailureClassifier {
     }
 
     public static long parseResetSeconds(String text) {
+        return parseResetSeconds(text, Clock.systemUTC());
+    }
+
+    /**
+     * Parses a relative reset window ("Resets in 1h36m25s") or, failing that, an explicit absolute
+     * timestamp with a required UTC offset ("reset at 2040-01-15 12:00:00 +0800") relative to
+     * {@code clock}. Absolute waits are kept exactly up to 31 days. Returns 0 when nothing usable is
+     * found; missing/malformed offsets, stale or over-31-day timestamps yield 0 (default cooldown).
+     */
+    public static long parseResetSeconds(String text, Clock clock) {
         if (text == null || text.isBlank()) {
             return 0L;
         }
+        long relative = parseRelativeResetSeconds(text);
+        if (relative > 0L) {
+            return relative;
+        }
+        return parseAbsoluteResetSeconds(text, clock == null ? Clock.systemUTC() : clock);
+    }
+
+    private static long parseAbsoluteResetSeconds(String text, Clock clock) {
+        Matcher m = RESET_AT_PATTERN.matcher(text);
+        while (m.find()) {
+            try {
+                LocalDate date = LocalDate.parse(m.group(1));
+                String time = m.group(2);
+                LocalTime localTime = LocalTime.parse(time.length() == 5 ? time + ":00" : time);
+                LocalDateTime local = LocalDateTime.of(date, localTime);
+                ZoneId zone = ZoneOffset.of(m.group(3).toUpperCase(Locale.ROOT));
+                Instant target = local.atZone(zone).toInstant();
+                long seconds = Duration.between(clock.instant(), target).getSeconds();
+                if (seconds > 0L && seconds <= MAX_ABSOLUTE_RESET_SECONDS) {
+                    return Math.max(seconds, 15L);
+                }
+            } catch (DateTimeException | ArithmeticException ignored) {
+                // invalid timestamp: try the next candidate, else fall back to the default cooldown
+            }
+        }
+        return 0L;
+    }
+
+    private static long parseRelativeResetSeconds(String text) {
         Matcher m = RESET_HMS_PATTERN.matcher(text);
         while (m.find()) {
             String h = m.group(1);

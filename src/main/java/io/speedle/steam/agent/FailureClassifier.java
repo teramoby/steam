@@ -29,8 +29,12 @@ public final class FailureClassifier {
     private static final long MIN_RESET_SECONDS = 15L;
     private static final long MAX_RESET_SECONDS = 4L * 3600L;
     private static final Pattern RESET_AT_PATTERN = Pattern.compile(
-            "(?i)\\b(?:resets?|retry|renews?|available\\s+again)\\s+(?:at|on)\\s+"
+            "(?i)\\b(?:resets?|retry)\\s+(?:at|on)\\s+"
                     + "(\\d{4}-\\d{2}-\\d{2})[T\\s]+(\\d{2}:\\d{2}(?::\\d{2})?)\\s*(Z|[+-]\\d{2}:?\\d{2})(?![A-Za-z0-9:])"
+    );
+    private static final Pattern RESET_ONLY_PATTERN = Pattern.compile(
+            "(?i)\\s*(?:resets?|retry)\\s+(?:at|on)\\s+"
+                    + "\\d{4}-\\d{2}-\\d{2}[T\\s]+\\d{2}:\\d{2}(?::\\d{2})?\\s*(?:Z|[+-]\\d{2}:?\\d{2})\\s*[.;]?\\s*"
     );
     private static final Pattern STATUS_429_PATTERN = Pattern.compile(
             "(?i)(?:\\b(?:http(?:/[0-9.]+)?|status|error[_\\s]*code|code)\\s*[:=]?\\s*429\\b"
@@ -90,7 +94,8 @@ public final class FailureClassifier {
                 && (out.isBlank() || out.trim().startsWith("AGY_ERROR:") || out.trim().startsWith("Error:"));
 
         if (exitCode != 0 || suspiciousZeroExit) {
-            long parsedReset = parseResetSeconds(combined, clock);
+            String diagnostics = hasProviderDiagnostic(err) ? err : combined;
+            long parsedReset = parseClassifiedResetSeconds(diagnostics, clock);
 
             if (QUOTA_PATTERN.matcher(combined).find()) {
                 long ttl = parsedReset > 0 ? parsedReset : FailureKind.QUOTA_EXHAUSTED.defaultCooldownSeconds();
@@ -127,6 +132,52 @@ public final class FailureClassifier {
         }
 
         return new Classification(FailureKind.NONE, 0L, "");
+    }
+
+    private static boolean isDiagnosticLine(String line) {
+        String lower = line.toLowerCase(Locale.ROOT);
+        return QUOTA_PATTERN.matcher(line).find()
+                || STATUS_429_PATTERN.matcher(line).find()
+                || lower.contains("rate limit")
+                || lower.contains("too many requests");
+    }
+
+    private static boolean hasProviderDiagnostic(String text) {
+        for (String line : text.split("\\R")) {
+            if (isDiagnosticLine(line)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Classification-path parsing: an absolute hint counts only on a provider quota/429
+     * diagnostic line or on the reset-only line immediately following it. Otherwise the
+     * legacy relative hint applies.
+     */
+    private static long parseClassifiedResetSeconds(String text, Clock clock) {
+        if (text == null || text.isBlank()) {
+            return 0L;
+        }
+        Clock c = clock == null ? Clock.systemUTC() : clock;
+        String[] lines = text.split("\\R");
+        for (int i = 0; i < lines.length; i++) {
+            if (!isDiagnosticLine(lines[i])) {
+                continue;
+            }
+            long abs = parseAbsoluteResetSeconds(lines[i], c);
+            if (abs > 0L) {
+                return abs;
+            }
+            if (i + 1 < lines.length && RESET_ONLY_PATTERN.matcher(lines[i + 1]).matches()) {
+                abs = parseAbsoluteResetSeconds(lines[i + 1], c);
+                if (abs > 0L) {
+                    return abs;
+                }
+            }
+        }
+        return parseRelativeResetSeconds(text);
     }
 
     public static long parseResetSeconds(String text) {

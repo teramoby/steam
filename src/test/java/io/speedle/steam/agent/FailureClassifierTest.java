@@ -71,6 +71,31 @@ class FailureClassifierTest {
     }
 
     @Test
+    void unrelatedStdoutRenewalDoesNotBeatRelativeProviderDiagnostic() {
+        String out = "[tool] certificate renews at 2040-01-15 04:00:00 +0000\n"
+                + "cert will reset at 2040-01-15 04:30:00 +0000\n";
+        String err = "Error: Request rejected (429). Rate limit hit. Retry in 90s.";
+        var cls = FailureClassifier.classify(1, out, err, false, CLOCK);
+        assertThat(cls.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(cls.cooldownSeconds()).isEqualTo(90L);
+        var combinedOnly = FailureClassifier.classify(
+                1, out + "Error: Request rejected (429). Retry in 90s.\n", "", false, CLOCK);
+        assertThat(combinedOnly.cooldownSeconds()).isEqualTo(90L);
+    }
+
+    @Test
+    void adjacentResetLineAfterQuotaDiagnosticIsHonoured() {
+        String err = "Error: You have exceeded the usage quota.\nResets at 2040-01-15 04:00:00 +0000\n";
+        var cls = FailureClassifier.classify(1, "", err, false, CLOCK);
+        assertThat(cls.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(cls.cooldownSeconds()).isEqualTo(3600L);
+        var stdoutProvider = FailureClassifier.classify(1, err, "", false, CLOCK);
+        assertThat(stdoutProvider.cooldownSeconds()).isEqualTo(3600L);
+        String noise = "Error: quota exceeded. Retry in 5s.\nunrelated\nreset at 2040-01-15 04:00:00 +0000\n";
+        assertThat(FailureClassifier.classify(1, "", noise, false, CLOCK).cooldownSeconds()).isEqualTo(15L);
+    }
+
+    @Test
     void briefFutureAbsoluteRateLimitsBareParenthesized429() {
         var cls = FailureClassifier.classify(
                 1, "", "API Error: Request rejected (429). It will reset at 2040-01-15 03:01:00 +0000", false, CLOCK);

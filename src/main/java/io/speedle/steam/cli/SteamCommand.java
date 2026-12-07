@@ -658,6 +658,9 @@ public final class SteamCommand implements Callable<Integer> {
                     m.put("healthy", h.isHealthy(now));
                     m.put("path", h.resolvedPath());
                     m.put("version", h.version());
+                    if (h.configurationError() != null) {
+                        m.put("configurationError", h.configurationError());
+                    }
                     m.put("strengths", h.spec().strengths());
                     m.put("specialties", h.spec().specialties());
                     m.put("cooldown", h.cooldown());
@@ -676,7 +679,9 @@ public final class SteamCommand implements Callable<Integer> {
             System.out.println("-".repeat(112));
             for (AgentHealth h : healthList) {
                 String status;
-                if (!h.installed()) {
+                if (h.configurationError() != null) {
+                    status = "CONFIG ERR";
+                } else if (!h.installed()) {
                     status = "MISSING";
                 } else if (h.cooldown() != null && h.cooldown().isActive(now)) {
                     status = "COOL(" + (h.cooldown().remainingSeconds(now) / 60 + 1) + "m)";
@@ -701,6 +706,9 @@ public final class SteamCommand implements Callable<Integer> {
                         scores,
                         ver,
                         h.resolvedPath() == null ? "-" : h.resolvedPath());
+                if (h.configurationError() != null) {
+                    System.out.println("          " + h.configurationError());
+                }
                 System.out.println("          isolation: " + IsolationPolicy.summary(h.spec()));
             }
             return 0;

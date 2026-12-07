@@ -942,7 +942,7 @@ public final class SteamRepl {
             if (!workerAgents.isEmpty() && workerAgents.stream().noneMatch(id -> id.equalsIgnoreCase(h.spec().id()))) {
                 continue;
             }
-            String state = !h.installed() ? "MISSING"
+            String state = h.configurationError() != null ? "CONFIG ERR" : !h.installed() ? "MISSING"
                     : (h.cooldown() != null && h.cooldown().isActive(now) ? "COOLDOWN" : "READY");
             System.out.printf("  %-12s %-18s %-10s CODE=%d PLAN=%d REVIEW=%d %s%n",
                     h.spec().id(),
@@ -1075,7 +1075,7 @@ public final class SteamRepl {
     private void printAgentsSummary() {
         long now = Instant.now().getEpochSecond();
         for (AgentHealth h : registry.inspectFast()) {
-            String state = !h.installed() ? "MISSING"
+            String state = h.configurationError() != null ? "CONFIG ERR" : !h.installed() ? "MISSING"
                     : (h.cooldown() != null && h.cooldown().isActive(now)
                     ? "COOLDOWN(" + h.cooldown().remainingSeconds(now) + "s)"
                     : "READY");

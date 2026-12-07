@@ -41,11 +41,12 @@ public class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final Pattern OPENAI_MODEL = Pattern.compile("openai/[^\\s\\p{Cntrl}]+",
             Pattern.UNICODE_CHARACTER_CLASS);
-    // Only options with known arity that leave model selection on the local run command.
+    // Only options with known arity that preserve the local run and message semantics.
+    // In particular, --attach and --command are not ordinary options for this invocation.
     private static final Set<String> OPENCODE_RUN_SWITCHES = Set.of("--archived", "--continue", "-c",
-            "--fork", "--thinking");
+            "--fork", "--thinking", "--share", "--print-logs");
     private static final Set<String> OPENCODE_RUN_VALUES = Set.of("--agent", "--format", "--variant",
-            "--title", "--dir", "--session", "-s", "--file", "-f");
+            "--title", "--dir", "--session", "-s", "--file", "-f", "--log-level");
     private static final String PROMPT_TOKEN = "{prompt}";
     private static final ThreadLocal<InboxAccess> PENDING_INBOX = new ThreadLocal<>();
 
@@ -250,6 +251,8 @@ public class CliRunner {
                 if (promptAt >= 0 && !cmd.subList(1, promptAt).contains("--")) {
                     cmd.add(promptAt, "--");
                 }
+                // Steam does not add native policy flags to OpenCode. Validate all option
+                // tokens rather than bypassing any span of the assembled argv.
                 OpenCodeModel model = openCodeModel(cmd, configuredModel);
                 if (model.error() != null) {
                     return configurationError(spec, phase, "Agent '" + spec.id() + "': " + model.error());
@@ -415,12 +418,29 @@ public class CliRunner {
     }
 
     private static int firstOptionIndex(List<String> template) {
-        // OpenCode V2 takes --standalone before `run`, but run-specific flags must follow it.
-        if (template.size() >= 2 && "--standalone".equals(template.get(0)) && "run".equals(template.get(1))) {
-            return 2;
-        }
+        // OpenCode V2 permits global options before `run`, but run-specific flags must follow it.
+        int run = openCodeRunIndex(template, 0, template.size());
+        if (run >= 0) return run + 1;
         return !template.isEmpty() && !template.getFirst().startsWith("-")
                 && !PROMPT_TOKEN.equals(template.getFirst()) ? 1 : 0;
+    }
+
+    private static int openCodeRunIndex(List<String> argv, int start, int end) {
+        for (int i = start; i < end; i++) {
+            String arg = argv.get(i);
+            if ("run".equals(arg)) return i;
+            OpenCodeOption option = openCodeOption(arg);
+            if ("--standalone".equals(arg) || ("--print-logs".equals(option.flag()) && option.isSwitch())) {
+                continue;
+            }
+            if (!"--log-level".equals(option.flag())) return -1;
+            if (option.inline() == null) {
+                if (++i == end || !isUsableSeparatedValue(argv.get(i))) return -1;
+            } else if (option.inline().isBlank()) {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     /** Native deny-list tokens for CLIs that accept them inline (claude, agy). */
@@ -479,22 +499,21 @@ public class CliRunner {
         }
         if (explicitOpenAi && requireBoundary && promptAt != cmd.size() - 1) {
             boolean modelAfterPrompt = cmd.subList(promptAt + 1, cmd.size()).stream()
-                    .anyMatch(arg -> arg != null && isModelFlag(flagName(arg)));
+                    .anyMatch(arg -> arg != null && isModelFlag(openCodeOption(arg).flag()));
             return invalidOpenCodeModel(modelAfterPrompt
                     ? "move the OpenCode model selector before the prompt."
                     : "keep the OpenCode prompt last, after all run options.");
         }
         int end = requireBoundary ? promptAt : cmd.size();
-        int i = 1;
-        if (i < end && "--standalone".equals(cmd.get(i))) i++;
-        if (i >= end || !"run".equals(cmd.get(i++))) {
+        int run = openCodeRunIndex(cmd, 1, end);
+        if (run < 0) {
             return invalidOpenCodeModel(explicitOpenAi
                     ? "use the OpenCode run command for an explicit OpenAI model."
                     : "use the OpenCode run command to delimit the prompt.");
         }
         String model = null;
         boolean separator = false;
-        for (; i < end; i++) {
+        for (int i = run + 1; i < end; i++) {
             String arg = cmd.get(i);
             if ("--".equals(arg) && (!explicitOpenAi || i == end - 1)) {
                 separator = true;
@@ -502,10 +521,14 @@ public class CliRunner {
             }
             // Fixed positional text does not affect the delimiter. The credential check remains stricter.
             if (!explicitOpenAi && (!arg.startsWith("-") || "-".equals(arg))) continue;
-            String flag = flagName(arg);
-            String inline = flag.length() == arg.length() ? null : arg.substring(flag.length() + 1);
-            if (OPENCODE_RUN_SWITCHES.contains(flag)
-                    && (inline == null || "true".equals(inline) || "false".equals(inline))) {
+            OpenCodeOption option = openCodeOption(arg);
+            String flag = option.flag();
+            String inline = option.inline();
+            if (OPENCODE_RUN_SWITCHES.contains(flag) && option.isSwitch()) {
+                continue;
+            }
+            // An optional worktree name is safe only in the same token; never skip a later flag.
+            if ("--worktree".equals(flag) && (inline == null || !inline.isBlank())) {
                 continue;
             }
             boolean modelFlag = isModelFlag(flag);
@@ -515,7 +538,7 @@ public class CliRunner {
             }
             String value = inline != null ? inline : ++i < end ? cmd.get(i) : "";
             // An equals-attached non-model value cannot be a separate flag.
-            if (value.isBlank() || ((modelFlag || inline == null) && value.startsWith("-"))) {
+            if (value.isBlank() || ((modelFlag || inline == null) && !isUsableSeparatedValue(value))) {
                 return invalidOpenCodeModel("an OpenCode run option is missing a usable value.");
             }
             if (modelFlag) {
@@ -551,21 +574,33 @@ public class CliRunner {
             if (arg == null) continue;
             if ("--".equals(arg)) positional = true;
             if (positional && (promptAt < 0 || i < promptAt)) continue;
-            String flag = flagName(arg);
-            if (isModelFlag(flag)) {
-                String value = flag.length() == arg.length()
-                        ? (i + 1 < cmd.size() ? cmd.get(i + 1) : null) : arg.substring(flag.length() + 1);
+            OpenCodeOption option = openCodeOption(arg);
+            if (isModelFlag(option.flag())) {
+                String value = option.inline() != null ? option.inline()
+                        : (i + 1 < cmd.size() ? cmd.get(i + 1) : null);
                 if (hasOpenAiPrefix(value)) return true;
-            } else if (arg.startsWith("-mopenai/")) {
-                return true;
             }
         }
         return false;
     }
 
-    private static String flagName(String arg) {
+    private record OpenCodeOption(String flag, String inline) {
+        boolean isSwitch() {
+            return inline == null || "true".equals(inline) || "false".equals(inline);
+        }
+    }
+
+    private static OpenCodeOption openCodeOption(String arg) {
+        if (arg.startsWith("-m") && arg.length() > 2 && arg.charAt(2) != '=') {
+            return new OpenCodeOption("-m", arg.substring(2));
+        }
         int equals = arg.indexOf('=');
-        return equals < 0 ? arg : arg.substring(0, equals);
+        return equals < 0 ? new OpenCodeOption(arg, null)
+                : new OpenCodeOption(arg.substring(0, equals), arg.substring(equals + 1));
+    }
+
+    private static boolean isUsableSeparatedValue(String value) {
+        return !value.isBlank() && !value.startsWith("-") && !PROMPT_TOKEN.equals(value);
     }
 
     private static boolean isModelFlag(String flag) {

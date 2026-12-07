@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -182,6 +183,39 @@ class GrokAndOpenCodeTest {
     }
 
     @Test
+    void openCodeAcceptsLoggingFlagsAndAttachedModelAndWorktreeWithoutConsumingThePrompt() throws IOException {
+        install("opencode", """
+                if [ -n "$OPENAI_API_KEY" ]; then printf 'key present\\n'; else printf 'key absent\\n'; fi
+                printf '<%s>\\n' "$@"
+                """);
+        AgentSpec profile = openCodeProfile(List.of("--standalone",
+                "run", "--print-logs", "--log-level", "INFO", "--worktree", "-mopenai/example",
+                "-c", "--share", "--format=json", "-f", "input.txt", "{prompt}"),
+                null, null, List.of());
+        String prompt = "--model=anthropic/from-prompt";
+        ExecutionResult result = run(profile, TaskPhase.REVIEW, prompt, null, HOST, null);
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.stdout().lines()).containsExactly("key present",
+                "<--standalone>", "<run>", "<--print-logs>", "<--log-level>", "<INFO>", "<--worktree>",
+                "<-mopenai/example>", "<-c>", "<--share>", "<--format=json>", "<-f>", "<input.txt>", "<-->",
+                "<" + prompt + ">");
+
+        AgentSpec namedWorktree = openCodeProfile(List.of("--print-logs", "--log-level=DEBUG", "run", "{prompt}"),
+                "-m", "openai/example", List.of("--worktree=review"));
+        ExecutionResult named = run(namedWorktree, TaskPhase.REVIEW, prompt, null, HOST, null);
+        assertThat(named.isSuccess()).isTrue();
+        assertThat(named.stdout().lines()).containsExactly("key present", "<--print-logs>", "<--log-level=DEBUG>", "<run>",
+                "<--worktree=review>", "<-m>", "<openai/example>", "<-->", "<" + prompt + ">");
+
+        AgentSpec noSelector = openCodeProfile(List.of("run", "--worktree=--model=openai/not-a-selector",
+                "{prompt}"), null, null, List.of());
+        ExecutionResult noKey = run(noSelector, TaskPhase.REVIEW, "--model=openai/from-prompt", null, HOST, null);
+        assertThat(noKey.isSuccess()).isTrue();
+        assertThat(noKey.stdout().lines()).containsExactly("key absent", "<run>",
+                "<--worktree=--model=openai/not-a-selector>", "<-->", "<--model=openai/from-prompt>");
+    }
+
+    @Test
     void invalidNamedOpenCodeProfilesReportConfigurationReasonsWithoutStartingTheChild() throws IOException {
         install("opencode", "printf 'started' > \"$0.started\"\nexit 1\n");
         List<String> defaults = List.of("--standalone", "run", "--archived", "--agent", "plan", "{prompt}");
@@ -207,6 +241,16 @@ class GrokAndOpenCodeTest {
                 "-m", null, List.of()), "openai/role-model", "move the OpenCode model selector before the prompt");
         assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "--model=openai/example"),
                 null, null, List.of()), null, "move the OpenCode model selector before the prompt");
+        assertConfigurationError(openCodeProfile(List.of("run", "--worktree", "-mopenai/example",
+                "-manthropic/other", "{prompt}"), null, null, List.of()), null, "duplicate OpenCode model selectors");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "-mopenai/example"),
+                null, null, List.of()), null, "move the OpenCode model selector before the prompt");
+        assertConfigurationError(openCodeProfile(List.of("run", "--log-level", "-mopenai/example", "{prompt}"),
+                null, null, List.of()), null, "missing a usable value");
+        assertConfigurationError(openCodeProfile(List.of("run", "--worktree", "--unknown", "-mopenai/example",
+                "{prompt}"), null, null, List.of()), null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(List.of("run", "--attach", "http://localhost:4096",
+                "-mopenai/example", "{prompt}"), null, null, List.of()), null, "ambiguous OpenCode run arguments");
         assertThat(dir.resolve("opencode.started")).doesNotExist();
     }
 
@@ -223,10 +267,18 @@ class GrokAndOpenCodeTest {
                         args, args, List.of("--version"), "-m", null, Map.of(), List.of(), true);
                 ExecutionResult result = assertConfigurationError(profile, null,
                         "does not match the executable's provider");
-                assertThat(AgentRegistry.probeVersion(dir.resolve(binary), profile, HOST)).isEqualTo(result.stderr());
+                assertThat(AgentRegistry.probeVersion(dir.resolve(binary), profile, HOST)).isEmpty();
                 AgentSpec wrapper = new AgentSpec(id, "Wrapper", "custom-vendor", "unknown-wrapper",
                         args, args, List.of("--version"), "-m", null, Map.of(), List.of(), true);
-                assertThat(AgentRegistry.probeVersion(dir.resolve(binary), wrapper, HOST)).isEqualTo(result.stderr());
+                assertThat(AgentRegistry.probeVersion(dir.resolve(binary), wrapper, HOST)).isEmpty();
+                AgentRegistry registry = new AgentRegistry(new CooldownStore(dir.resolve("cooldowns.json")),
+                        List.of(profile), List.of(dir));
+                for (var health : List.of(registry.inspectFast().getFirst(), registry.inspectWithVersions().getFirst())) {
+                    assertThat(health.installed()).isTrue();
+                    assertThat(health.isHealthy(Instant.now().getEpochSecond())).isFalse();
+                    assertThat(health.version()).isEmpty();
+                    assertThat(health.configurationError()).isEqualTo(result.stderr());
+                }
             }
             assertThat(dir.resolve(binary + ".started")).doesNotExist();
         }
@@ -249,7 +301,7 @@ class GrokAndOpenCodeTest {
     @Test
     void openCodeRejectsAnUnsafePromptSeparatorEvenWithoutAnExplicitOpenAiModel() throws IOException {
         install("opencode", "printf 'started' > \"$0.started\"\n");
-        for (String flag : List.of("-m", "--model", "--title", "--file", "-s")) {
+        for (String flag : List.of("-m", "--model", "--title", "--file", "-s", "--log-level")) {
             for (List<String> template : List.of(List.of("run", flag, "{prompt}"),
                     List.of("run", flag, "--", "{prompt}"))) {
                 assertConfigurationError(openCodeProfile(template, null, null, List.of()), null,

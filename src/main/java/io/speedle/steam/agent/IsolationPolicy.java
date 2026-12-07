@@ -21,7 +21,8 @@ public final class IsolationPolicy {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     static final List<String> NESTED_AGENT_CLIS = List.of(
-            "claude", "codex", "kiro-cli", "kiro", "agy", "cursor-agent", "cursor", "gemini", "dsh");
+            "claude", "codex", "kiro-cli", "kiro", "agy", "cursor-agent", "cursor", "gemini", "dsh",
+            "grok", "opencode");
 
     /** Shell command patterns; a trailing or inner {@code *} matches any text. */
     public static final List<String> DEFAULT_DENY_COMMANDS = buildDenyCommands();
@@ -223,6 +224,17 @@ public final class IsolationPolicy {
             return;
         }
         io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, effectiveEnv));
+    }
+
+    static boolean hasScopedCredentials(AgentSpec spec) {
+        return spec != null && ("grok".equals(spec.id()) || "opencode".equals(spec.id()));
+    }
+
+    /** Fixed provider scope, enforced after profile env injection and independent of worker opt-outs. */
+    static void scrubScopedCredentials(Map<String, String> env, List<String> allowed) {
+        env.keySet().removeIf(name -> name.equalsIgnoreCase(ChildEnvironment.PASS_ENV_VARIABLE)
+                || (ChildEnvironment.isCredential(name) && !allowed.contains(name)));
+        ChildEnvironment.scrub(env);
     }
 
     // ---- Claude Code -------------------------------------------------------------------------
@@ -457,7 +469,7 @@ public final class IsolationPolicy {
                     .append("branches, and do not push to main or master. steam performs integration; ")
                     .append("do not push at all.\n");
             sb.append("- Do not launch other agent CLIs: claude, codex, kiro-cli, agy, cursor-agent, ")
-                    .append("gemini, dsh.\n");
+                    .append("gemini, dsh, grok, opencode.\n");
         }
         sb.append("If a task seems to require one of these, stop and report it instead of doing it.\n\n");
         return sb.toString();

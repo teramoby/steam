@@ -92,6 +92,7 @@ public final class AgentRegistry {
             case "kiro-cli" -> "kiro";
             case "claude-code" -> "claude";
             case "cursor-cli", "cursor-agent" -> "cursor";
+            case "grok-build" -> "grok";
             default -> normalized;
         };
     }
@@ -145,7 +146,7 @@ public final class AgentRegistry {
                 tasks.add(() -> {
                     Optional<Path> path = resolveExecutable(spec);
                     CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
-                    String version = path.map(p -> probeVersion(p, spec.versionArgs())).orElse("");
+                    String version = path.map(p -> probeVersion(p, spec)).orElse("");
                     return new AgentHealth(
                             spec,
                             path.map(Path::toString).orElse(null),
@@ -166,15 +167,20 @@ public final class AgentRegistry {
         }
     }
 
-    private static String probeVersion(Path binary, List<String> versionArgs) {
+    private static String probeVersion(Path binary, AgentSpec spec) {
         List<String> cmd = new ArrayList<>();
         cmd.add(binary.toString());
+        List<String> versionArgs = spec.versionArgs();
         cmd.addAll(versionArgs.isEmpty() ? List.of("--version") : versionArgs);
         Process p = null;
         ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
-            ChildEnvironment.scrub(pb);
+            if (IsolationPolicy.hasScopedCredentials(spec)) {
+                IsolationPolicy.scrubScopedCredentials(pb.environment(), List.of());
+            } else {
+                ChildEnvironment.scrub(pb);
+            }
             pb.redirectErrorStream(true);
             p = pb.start();
             p.getOutputStream().close();

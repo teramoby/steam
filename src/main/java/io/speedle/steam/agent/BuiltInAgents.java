@@ -14,6 +14,7 @@ import static java.util.Map.entry;
  * non-interactive flags and capability strength profiles.
  */
 public final class BuiltInAgents {
+    static final String OPENAI_API_KEY = "OPENAI_API_KEY";
     private static final EffortSpec LEVEL_FLAG = new EffortSpec(Syntax.FLAG, "--effort",
             List.of("low", "medium", "high", "xhigh", "max"));
 
@@ -32,7 +33,9 @@ public final class BuiltInAgents {
             "agy", List.of("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_*", "ANTIGRAVITY_*"),
             "gemini", List.of("GEMINI_*", "GOOGLE_API_KEY", "GOOGLE_GENAI_*",
                     "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"),
-            "dsh", List.of("DSH_*"));
+            "dsh", List.of("DSH_*"),
+            "grok", List.of("XAI_API_KEY", "GROK_API_KEY"),
+            "opencode", List.of(OPENAI_API_KEY));
 
     /** Built-in {@code passEnv} for {@code id}, or {@code null} when none is defined. */
     public static List<String> passEnvFor(String id) {
@@ -197,6 +200,48 @@ public final class BuiltInAgents {
                         ),
                         List.of("code", "refactor", "fullstack", "tests", "ide-edit"),
                         true, new EffortSpec(Syntax.MODEL_PARAMETER, null, List.of())
+                ),
+                new AgentSpec(
+                        "grok",
+                        "Grok Build",
+                        "xai",
+                        "grok",
+                        List.of("--disable-web-search", "--permission-mode", "plan", "--single", "{prompt}"),
+                        List.of("--disable-web-search", "--permission-mode", "acceptEdits", "--single", "{prompt}"),
+                        List.of("--version"),
+                        "--model",
+                        null,
+                        Map.ofEntries(
+                                entry(TaskPhase.PLAN, 88),
+                                entry(TaskPhase.DESIGN, 88),
+                                entry(TaskPhase.CODE, 92),
+                                entry(TaskPhase.REVIEW, 89),
+                                entry(TaskPhase.EXPLORE, 88),
+                                entry(TaskPhase.JUDGE, 88)
+                        ),
+                        List.of("code", "debugging", "tests"),
+                        true
+                ),
+                new AgentSpec(
+                        "opencode",
+                        "OpenCode",
+                        "opencode",
+                        "opencode",
+                        List.of("--standalone", "run", "--archived", "--agent", "plan", "{prompt}"),
+                        List.of("--standalone", "run", "--archived", "--agent", "build", "{prompt}"),
+                        List.of("--version"),
+                        "-m",
+                        null,
+                        Map.ofEntries(
+                                entry(TaskPhase.PLAN, 89),
+                                entry(TaskPhase.DESIGN, 89),
+                                entry(TaskPhase.CODE, 92),
+                                entry(TaskPhase.REVIEW, 89),
+                                entry(TaskPhase.EXPLORE, 88),
+                                entry(TaskPhase.JUDGE, 88)
+                        ),
+                        List.of("code", "refactor", "tests"),
+                        true
                 )
         );
     }

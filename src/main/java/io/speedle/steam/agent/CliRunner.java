@@ -221,7 +221,12 @@ public class CliRunner {
             if (!extraBaseEnv.isEmpty()) {
                 pb.environment().putAll(extraBaseEnv);
             }
-            prepareEnvironment(pb.environment(), worker ? spec : null, spec, home);
+            String model = options == null || options.model() == null ? spec.defaultModel() : options.model();
+            prepareEnvironment(pb.environment(), worker ? spec : null, spec, home, model);
+            List<String> providerSecrets = IsolationPolicy.hasScopedCredentials(spec)
+                    ? BuiltInAgents.passEnvFor(spec.id()).stream().map(pb.environment()::get)
+                            .filter(value -> value != null && !value.isBlank()).toList()
+                    : List.of();
             String ackSecret = taskInbox == null ? null : taskInbox.ackSecret();
             if (ackSecret != null && !ackSecret.isBlank()) {
                 // Set last, after scrubbing and profile injection removed every reserved name.
@@ -247,14 +252,14 @@ public class CliRunner {
             StreamCapture stdoutCapture = new StreamCapture();
             StreamCapture stderrCapture = new StreamCapture();
             Future<String> stdoutReader = ioPool.submit(() ->
-                    streamLines(procRef.getInputStream(), lastActivityNanos, stdoutCapture, line -> {
+                    streamLines(procRef.getInputStream(), lastActivityNanos, stdoutCapture, providerSecrets, line -> {
                         if (liveLineListener != null) {
                             liveLineListener.accept("[" + spec.id() + "] " + stripAnsi(line));
                         }
                     }));
 
             Future<String> stderrReader = ioPool.submit(() ->
-                    streamLines(procRef.getErrorStream(), lastActivityNanos, stderrCapture, null));
+                    streamLines(procRef.getErrorStream(), lastActivityNanos, stderrCapture, providerSecrets, null));
 
             long timeoutMillis = timeout != null ? Math.max(1000L, timeout.toMillis()) : 300_000L;
             WaitOutcome outcome = waitForExit(process, timeoutMillis, stallTimeout, lastActivityNanos);
@@ -356,6 +361,10 @@ public class CliRunner {
     }
 
     private static int firstOptionIndex(List<String> template) {
+        // OpenCode V2 takes --standalone before `run`, but run-specific flags must follow it.
+        if (template.size() >= 2 && "--standalone".equals(template.get(0)) && "run".equals(template.get(1))) {
+            return 2;
+        }
         return !template.isEmpty() && !template.getFirst().startsWith("-")
                 && !PROMPT_TOKEN.equals(template.getFirst()) ? 1 : 0;
     }
@@ -385,7 +394,7 @@ public class CliRunner {
     }
 
     /**
-     * Assembles argv: executable, optional subcommand, profile extra args, provider tokens, deny
+     * Assembles argv: executable, optional subcommand prefix, profile extra args, provider tokens, deny
      * tokens, template.
      */
     static List<String> buildCommand(Path executable, List<String> template, List<String> extraArgs,
@@ -393,9 +402,7 @@ public class CliRunner {
         List<String> cmd = new ArrayList<>();
         cmd.add(executable.toString());
         int firstOption = firstOptionIndex(template);
-        if (firstOption == 1) {
-            cmd.add(template.getFirst()); // e.g. codex exec or kiro chat
-        }
+        cmd.addAll(template.subList(0, firstOption));
         cmd.addAll(extraArgs);
         cmd.addAll(providerTokens);
         cmd.addAll(denyTokens);
@@ -471,6 +478,12 @@ public class CliRunner {
      */
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
                                    String home) {
+        AgentSpec spec = profileSpec == null ? workerSpec : profileSpec;
+        prepareEnvironment(env, workerSpec, profileSpec, home, spec == null ? null : spec.defaultModel());
+    }
+
+    static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
+                                   String home, String model) {
         env.put("GIT_TERMINAL_PROMPT", "0");
         env.put("NO_COLOR", "1");
         if (workerSpec == null) {
@@ -511,6 +524,18 @@ public class CliRunner {
         }
         // Unconditional: no pass-through rule, envScrub=OFF or profile entry keeps a reserved name.
         env.keySet().removeIf(ChildEnvironment::isReserved);
+        AgentSpec spec = profileSpec == null ? workerSpec : profileSpec;
+        if (IsolationPolicy.hasScopedCredentials(spec)) {
+            List<String> allowed = BuiltInAgents.passEnvFor(spec.id());
+            if ("opencode".equals(spec.id()) && (model == null || !model.strip().startsWith("openai/"))) {
+                allowed = List.of();
+            }
+            if (spec.passEnv() != null) {
+                allowed = allowed.stream().filter(name -> spec.passEnv().stream()
+                        .anyMatch(rule -> ChildEnvironment.matches(rule, name))).toList();
+            }
+            IsolationPolicy.scrubScopedCredentials(env, allowed);
+        }
     }
 
     /**
@@ -576,7 +601,7 @@ public class CliRunner {
     }
 
     private static String streamLines(InputStream in, AtomicLong lastActivityNanos, StreamCapture capture,
-                                      Consumer<String> listener) {
+                                      List<String> providerSecrets, Consumer<String> listener) {
         // Count bytes as they arrive, even when a provider streams tokens without a newline.
         InputStream source = lastActivityNanos == null ? in : new FilterInputStream(in) {
             @Override
@@ -589,6 +614,13 @@ public class CliRunner {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (!providerSecrets.isEmpty()) {
+                    String plain = stripAnsi(line);
+                    if (providerSecrets.stream().anyMatch(plain::contains)) {
+                        // Don't repair a potentially malformed verdict by removing just the secret.
+                        line = "[credential redacted]";
+                    }
+                }
                 capture.appendLine(line);
                 if (listener != null) {
                     listener.accept(line);

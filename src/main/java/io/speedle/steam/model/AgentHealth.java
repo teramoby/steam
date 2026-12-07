@@ -8,10 +8,16 @@ public record AgentHealth(
         String resolvedPath,
         String version,
         boolean installed,
-        CooldownEntry cooldown
+        CooldownEntry cooldown,
+        String configurationError
 ) {
+    public AgentHealth(AgentSpec spec, String resolvedPath, String version, boolean installed, CooldownEntry cooldown) {
+        this(spec, resolvedPath, version, installed, cooldown, null);
+    }
+
     public boolean isHealthy(long nowEpochSec) {
         return spec.enabled()
+                && configurationError == null
                 && installed
                 && resolvedPath != null
                 && !resolvedPath.isBlank()

@@ -87,7 +87,7 @@ public final class AgentRegistry {
         return Optional.ofNullable(specsById.get(canonicalId(idOrAlias.trim().toLowerCase(Locale.ROOT))));
     }
 
-    private static String canonicalId(String normalized) {
+    static String canonicalId(String normalized) {
         return switch (normalized) {
             case "kiro-cli" -> "kiro";
             case "claude-code" -> "claude";
@@ -122,15 +122,7 @@ public final class AgentRegistry {
         long now = Instant.now().getEpochSecond();
         List<AgentHealth> out = new ArrayList<>();
         for (AgentSpec spec : specsById.values()) {
-            Optional<Path> path = resolveExecutable(spec);
-            CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
-            out.add(new AgentHealth(
-                    spec,
-                    path.map(Path::toString).orElse(null),
-                    "",
-                    path.isPresent(),
-                    cd
-            ));
+            out.add(inspect(spec, now, false));
         }
         return out;
     }
@@ -143,18 +135,7 @@ public final class AgentRegistry {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             List<Callable<AgentHealth>> tasks = new ArrayList<>();
             for (AgentSpec spec : specsById.values()) {
-                tasks.add(() -> {
-                    Optional<Path> path = resolveExecutable(spec);
-                    CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
-                    String version = path.map(p -> probeVersion(p, spec)).orElse("");
-                    return new AgentHealth(
-                            spec,
-                            path.map(Path::toString).orElse(null),
-                            version,
-                            path.isPresent(),
-                            cd
-                    );
-                });
+                tasks.add(() -> inspect(spec, now, true));
             }
             List<Future<AgentHealth>> futures = executor.invokeAll(tasks);
             List<AgentHealth> result = new ArrayList<>(futures.size());
@@ -167,7 +148,24 @@ public final class AgentRegistry {
         }
     }
 
-    private static String probeVersion(Path binary, AgentSpec spec) {
+    private AgentHealth inspect(AgentSpec spec, long now, boolean withVersion) {
+        Path binary = resolveExecutable(spec).orElse(null);
+        CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
+        var scope = IsolationPolicy.CredentialScope.resolve(spec, binary);
+        String configurationError = scope == IsolationPolicy.CredentialScope.MISMATCH
+                ? IsolationPolicy.CredentialScope.mismatchMessage(spec, binary) : null;
+        String version = withVersion && binary != null && configurationError == null
+                ? probeVersion(binary, spec, Map.of()) : "";
+        return new AgentHealth(spec, binary == null ? null : binary.toString(),
+                version, binary != null, cd, configurationError);
+    }
+
+    // Extra environment is a test seam for exercising the probe with synthetic credentials.
+    static String probeVersion(Path binary, AgentSpec spec, Map<String, String> extraBaseEnv) {
+        var scope = IsolationPolicy.CredentialScope.resolve(spec, binary);
+        if (scope == IsolationPolicy.CredentialScope.MISMATCH) {
+            return "";
+        }
         List<String> cmd = new ArrayList<>();
         cmd.add(binary.toString());
         List<String> versionArgs = spec.versionArgs();
@@ -176,7 +174,8 @@ public final class AgentRegistry {
         ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
-            if (IsolationPolicy.hasScopedCredentials(spec)) {
+            pb.environment().putAll(extraBaseEnv);
+            if (scope != IsolationPolicy.CredentialScope.UNSCOPED) {
                 IsolationPolicy.scrubScopedCredentials(pb.environment(), List.of());
             } else {
                 ChildEnvironment.scrub(pb);

@@ -43,8 +43,23 @@ public final class BuiltInAgents {
     }
 
     public static List<AgentSpec> defaults() {
-        return specs().stream().map(a -> a.withPassEnv(PASS_ENV.get(a.id()))).toList();
+        return SPECS.stream().map(a -> a.withPassEnv(PASS_ENV.get(a.id()))).toList();
     }
+
+    /** Identifies a normalized executable basename by its registered executable or known alias. */
+    static String providerForExecutable(String basename) {
+        for (AgentSpec spec : SPECS) {
+            if (spec.executable().equals(basename)) return spec.id();
+        }
+        String id = AgentRegistry.canonicalId(basename);
+        return isBuiltInId(id) ? id : "";
+    }
+
+    static boolean isBuiltInId(String id) {
+        return SPECS.stream().anyMatch(spec -> spec.id().equals(id));
+    }
+
+    private static final List<AgentSpec> SPECS = specs();
 
     private static List<AgentSpec> specs() {
         return List.of(

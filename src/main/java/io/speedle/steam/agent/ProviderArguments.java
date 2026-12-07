@@ -81,7 +81,8 @@ record ProviderArguments(List<String> tokens, Map<String, String> dshConfig) {
             }
             int equals = token.indexOf('=');
             String flag = equals < 0 ? token : token.substring(0, equals);
-            boolean modelFlag = flag.equals(spec.modelFlag()) || (codex && (flag.equals("-m") || flag.equals("--model")));
+            boolean modelFlag = flag.equals(spec.modelFlag())
+                    || ((codex || "opencode".equals(spec.id())) && (flag.equals("-m") || flag.equals("--model")));
             if (modelFlag && syntax == Syntax.MODEL_PARAMETER && options.effort() != null && options.model() == null) {
                 throw invalid(spec, "template fixes " + flag + "; specify a role model with the effort override");
             }

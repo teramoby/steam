@@ -49,14 +49,22 @@ Strengths are listed as PLAN / DESIGN / CODE / REVIEW / EXPLORE / JUDGE.
 | `gemini` | `gemini` | `google-gemini` | 91 / 90 / 88 / 89 / 95 / 90 | `--skip-trust --approval-mode plan -p ...` | `--skip-trust --approval-mode yolo -p ...` |
 | `dsh` | `dsh` | `deepseek` | 89 / 86 / 90 / 88 / 87 / 88 | `--profile headless --permission-mode plan --approval-policy never -` | `--permission-mode danger-full-access` instead of `plan` |
 | `cursor` | `cursor-agent` | `cursor` | 92 / 91 / 95 / 92 / 90 / 92 | `--trust --print --output-format text --mode plan {prompt}` | `--trust --force --print --output-format text {prompt}` |
+| `grok` | `grok` | `xai` | 88 / 88 / 92 / 89 / 88 / 88 | `--disable-web-search --permission-mode plan --single {prompt}` | `--permission-mode acceptEdits --allow Write --allow Edit` instead of `plan` |
+| `opencode` | `opencode` | `opencode` | 89 / 89 / 92 / 89 / 88 / 88 | `--standalone run --archived --agent plan {prompt}` | `--agent build` instead of `plan` |
 
-The aliases `kiro-cli` (for `kiro`), `cursor-agent` and `cursor-cli` (for `cursor`) and `claude-code` (for `claude`) resolve to the canonical IDs. `cursor` always uses the standalone `cursor-agent` binary, not the IDE shim.
+The aliases `kiro-cli` (for `kiro`), `cursor-agent` and `cursor-cli` (for `cursor`), `claude-code` (for `claude`), and `grok-build` (for `grok`) resolve to the canonical IDs. `cursor` always uses the standalone `cursor-agent` binary, not the IDE shim.
 
 The `dsh` agent is the DeepSeek Harness command-line tool. It is unrelated to the DeepSeek intake client below, which needs `DEEPSEEK_API_KEY` and is not an agent.
 
 ## Model and effort
 
 `--coordinator-model AGENT=MODEL`, `--coordinator-effort AGENT=LEVEL`, `--worker-model` and `--worker-effort` can be repeated. `steam team` stores them in `team.json`. Other commands apply them for one run only. Options are keyed by the canonical agent that actually runs, so a failover or backup coordinator uses its own settings. The `effort` syntax differs by agent: a flag (`--effort`) for `claude`, `kiro` and `agy`, a config override for `codex`, a model-name parameter for `cursor` and a process-level patch for `dsh`. `gemini` has no effort option.
+
+Grok Build uses its CLI default unless overridden with `--worker-model grok=MODEL`.
+Headless `--permission-mode acceptEdits` still cancels file tools, so the coding invocation also passes case-sensitive `--allow Write` and `--allow Edit`. Read-only phases stay on `plan` and do not pass those allows. Steam does not pass `--always-approve` or a broad Bash allow.
+OpenCode takes a `provider/model` ID, for example `--worker-model opencode=provider/model`,
+or uses its own configured default when omitted. Neither adapter has a Steam effort override.
+Both send CLI text output directly to Steam's existing strict JSON verdict parser when reviewing.
 
 ## Discovery
 
@@ -110,7 +118,7 @@ Repository `.steam/team.json` can select profiles that widen worker `AWS_*` or A
 
 ## Isolation
 
-Worker invocations (`CODE` with write access, and the read-only `DESIGN` phase) run with a reduced environment and a deny list. `DESIGN` still uses `readOnlyArgs` (no file edits) while scrubbing host credentials and applying deny/guardrails so a design worker cannot read `$GH_TOKEN` / `$AWS_*` into `.design.md`. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), version checks and `--probe` keep the previous environment and receive no deny arguments, so `git diff`, `git log` and `gh pr view` keep working.
+Worker invocations (`CODE` with write access, and the read-only `DESIGN` phase) run with a reduced environment and a deny list. `DESIGN` still uses `readOnlyArgs` (no file edits) while scrubbing host credentials and applying deny/guardrails so a design worker cannot read `$GH_TOKEN` / `$AWS_*` into `.design.md`. Coordinator phases (`PLAN`, `EXPLORE`, `REVIEW`, `JUDGE`), version checks and `--probe` normally keep the previous environment and receive no deny arguments. Grok Build and OpenCode apply the provider credential scope below in every phase.
 
 **Environment.** A worker does not inherit common host credentials (with two opt-in exceptions: `claude` keeps `AWS_*` when `CLAUDE_CODE_USE_BEDROCK` is truthy and `GOOGLE_APPLICATION_CREDENTIALS` when `CLAUDE_CODE_USE_VERTEX` is truthy; `gemini` and `agy` keep `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_QUOTA_PROJECT` only when `GOOGLE_GENAI_USE_VERTEXAI` is truthy): `GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `ARK_API_KEY`, `SSH_AUTH_SOCK`, `AWS_*`, `AZURE_*`, `GCP_*`, `CF_*`, `CLOUDFLARE_*` and any name containing a `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` or `CREDENTIAL` word. `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TMPDIR`, `JAVA_HOME`, `XDG_*` and other toolchain variables are kept. `DEEPSEEK_API_KEY` is removed for every child process and cannot be re-enabled.
 
@@ -119,6 +127,8 @@ Each built-in agent keeps the variables its own CLI uses for authentication (for
 - `passEnv` in a user-level `agents.json` entry: exact names or `PREFIX_*` globs. An entry that overrides a built-in `id` and omits `passEnv` inherits the built-in list; `[]` clears it.
 - `STEAM_PASS_ENV=NAME1,PREFIX_*` in the environment that starts `steam`, for all workers.
 - `"envScrub": "OFF"` in the user-level file disables worker scrubbing for one agent. `DEEPSEEK_API_KEY` is still removed.
+
+For `grok` and `opencode`, these overrides cannot widen credential passthrough. Grok Build can retain only its own key variables; OpenCode can retain only `OPENAI_API_KEY`, and only with an explicit `openai/<model>` selection. For OpenCode's own model default or other providers, use the CLI's own login. Version checks for both CLIs receive no provider keys.
 
 **Deny list.** `deniedTools` and `denyCommands` are optional string lists on an `AgentSpec`. The defaults cover destructive `gh` actions (`pr merge`, `repo edit`, `repo delete`, `secret`, `variable`, `auth`), `git push --force`, `-f` and `--force-with-lease`, remote branch deletion, pushes to `main` or `master`, launching other agent CLIs, and edits to `~/.ssh`, `~/.gitconfig`, shell start-up files, `~/.claude`, `~/.config`, `~/.aws`, `~/.npmrc`, `~/.netrc` and `~/.gnupg`, plus reads of stored credentials in `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.config/gcloud`, `~/.docker` and `~/.kube`. Only `claude`, `agy` and `gemini` enforce custom or project entries in addition to these defaults, using their native deny options; this includes custom entries whose executable is `claude`, `agy` or `gemini`. Prompt-only agents (`kiro`, `cursor`, `dsh` and other custom CLIs) use only the fixed default guardrail text and ignore custom and project entries. An explicit empty user-level list disables the corresponding defaults.
 
@@ -130,7 +140,7 @@ Each built-in agent keeps the variables its own CLI uses for authentication (for
 | `agy` | Defaults plus custom and project deny rules via `--settings` with `permissions.deny` |
 | `gemini` | Defaults plus custom and project deny rules via `--policy` with a temporary file outside the worktree, deleted after the run |
 | `codex` | The `workspace-write` sandbox in the default write template and fixed prompt guardrails; ignores custom and project deny entries |
-| `kiro`, `cursor`, `dsh`, other custom CLIs | Fixed default prompt guardrails only; ignores custom and project deny entries (custom entries whose executable is `claude`, `agy` or `gemini` keep native enforcement of merged rules) |
+| `kiro`, `cursor`, `dsh`, `grok`, `opencode`, other custom CLIs | Fixed default prompt guardrails only; ignores custom and project deny entries (custom entries whose executable is `claude`, `agy` or `gemini` keep native enforcement of merged rules) |
 
 Custom and project `denyCommands` and `deniedTools` are intentionally not interpolated into the prompt guardrail to prevent prompt injection. These measures reduce risk but are not a security boundary: command patterns are prefix matches and a determined process can evade them. The boundaries that matter are the missing credentials, the sandbox where one exists, coordinator review before merge and branch protection on the remote.
 

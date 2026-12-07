@@ -8,7 +8,7 @@ Product website: [Steam Beta](https://steam.speedle.io/) · [中文介绍](https
 
 The **Coordinator** (`claude`, `agy`, `kiro`, `codex`, `cursor`, or `auto`) handles `PLAN`, `EXPLORE`, `REVIEW` and `JUDGE`: it breaks down a goal, optionally marks `requiresDesign`, selects an `assignedWorker` for each task, and reviews design proposals plus worker diffs. **Workers** perform read-only `DESIGN` (when gated) and `CODE` in isolated Git worktrees. If the primary coordinator encounters **HTTP 429, `RESOURCE_EXHAUSTED`, an exhausted quota, a timeout or an authentication failure**, Steam follows the coordinator failover chain to a healthy alternative.
 
-Steam discovers and invokes local installations of `claude`, `codex`, `cursor` (the official standalone `cursor-agent` binary), `kiro-cli`, `agy`, `gemini`, `dsh`, and custom CLIs registered in `~/.config/steam/agents.json`.
+Steam discovers and invokes local installations of `claude`, `codex`, `cursor` (the official standalone `cursor-agent` binary), `kiro-cli`, `agy`, `gemini`, `dsh`, Grok Build (`grok`), OpenCode (`opencode`), and custom CLIs registered in `~/.config/steam/agents.json`.
 
 ## Coordinator-Worker
 
@@ -58,6 +58,14 @@ Adapter model and effort support is summarized below. Available models and effor
 | Cursor | `--model` | `MODEL[effort=LEVEL]` | Requires an effective model from role options or `AgentSpec.defaultModel` |
 | DSH | `provider/model` | Process-scoped `--patch` | Requires `provider/model` (e.g., `deepseek-official/deepseek-flash`), leaves user config untouched, requires an effective model |
 | Gemini | `--model` | Not supported | Model flag only |
+| Grok Build | `--model` | Not supported | Omit the model to use Grok Build's default |
+| OpenCode | `run -m provider/model` | Not supported | Omit the model to use OpenCode's configuration |
+
+To select the two workers and configure an OpenCode model, run
+`steam team --set-workers grok,opencode --worker-model 'opencode=provider/model'`
+with a model available in your OpenCode installation. Configure sign-in in each CLI;
+for OpenCode's OpenAI environment authentication, use an explicit `openai/<model>` and
+supply `OPENAI_API_KEY` through the environment, not in `team.json`.
 
 Custom `AgentSpec` definitions may declare an optional `effort` object (such as `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`). Existing specs without `effort` keep their previous defaults.
 

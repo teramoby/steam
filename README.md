@@ -8,7 +8,7 @@
 
 **Coordinator**（`claude`、`agy`、`kiro`、`codex`、`cursor`，或 `auto`）负责 `PLAN` / `EXPLORE` / `REVIEW` / `JUDGE`：拆解目标、按需标记 `requiresDesign`、把每个子任务的 `assignedWorker` 指派给最合适的 Worker，并审查设计提案与 Worker Diff。**Workers** 在隔离 Git Worktree 里执行只读 `DESIGN`（复杂任务）与 `CODE`。主 Coordinator 遇到 **HTTP 429 / `RESOURCE_EXHAUSTED` / 配额耗尽 / 超时 / 鉴权失败** 时，按故障转移链自动切换到备用 Coordinator，无需人工接手。
 
-本机自动发现并驱动 `claude`、`codex`、`cursor`（官方独立二进制 `cursor-agent`）、`kiro-cli`、`agy`、`gemini`、`dsh` 以及 `~/.config/steam/agents.json` 里注册的自定义 CLI。
+本机自动发现并驱动 `claude`、`codex`、`cursor`（官方独立二进制 `cursor-agent`）、`kiro-cli`、`agy`、`gemini`、`dsh`、Grok Build（`grok`）、OpenCode（`opencode`），以及 `~/.config/steam/agents.json` 里注册的自定义 CLI。
 
 ## Coordinator-Worker
 
@@ -58,6 +58,13 @@
 | Cursor | `--model` | `MODEL[effort=LEVEL]` | 需由角色配置或 `AgentSpec.defaultModel` 提供有效模型 |
 | DSH | `provider/model` | 进程级 `--patch` | 需完整 `provider/model`（如 `deepseek-official/deepseek-flash`），不改用户配置，需有效模型 |
 | Gemini | `--model` | 不支持 | 仅支持模型参数 |
+| Grok Build | `--model` | 不支持 | 省略模型时使用 Grok Build 的默认模型 |
+| OpenCode | `run -m provider/model` | 不支持 | 省略模型时沿用 OpenCode 的配置 |
+
+可用 `steam team --set-workers grok,opencode --worker-model 'opencode=provider/model'`
+选择这两个 Worker，并将 `provider/model` 换成当前 OpenCode 可用的模型。请在各 CLI
+中配置登录；若 OpenCode 使用 OpenAI 环境变量认证，请显式选择 `openai/<model>`，
+通过环境变量提供 `OPENAI_API_KEY`，不要把密钥写入 `team.json`。
 
 自定义 `AgentSpec` 可通过可选的 `effort` 字段声明参数格式（例如 `{"syntax":"FLAG","flag":"--effort","values":["low","high"]}`），未声明时沿用默认行为。
 

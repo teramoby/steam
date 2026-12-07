@@ -493,27 +493,39 @@ public class CliRunner {
      * OpenCode's parser rejects attached short values (-fvalue, -mvalue, -svalue). Split them into
      * the separated form before validation so the child receives valid argv.
      */
-    private static void normalizeOpenCodeShortOptions(List<String> cmd) {
+    static void normalizeOpenCodeShortOptions(List<String> cmd) {
         int end = cmd.indexOf(null);
-        if (end < 0) end = cmd.size();
+        // Only managed (prompt-marked) invocations are canonicalized.
+        if (end < 0) return;
         int run = openCodeRunIndex(cmd, 1, end);
         if (run < 0) return;
         for (int i = run + 1; i < end; i++) {
             String arg = cmd.get(i);
-            if ("--".equals(arg)) return;
-            if (arg.length() > 2 && arg.charAt(0) == '-' && arg.charAt(2) != '='
+            // Stop at the separator, the first positional, or any option of unknown arity.
+            if (!arg.startsWith("-") || "-".equals(arg) || "--".equals(arg)) return;
+            if (arg.length() > 2 && arg.charAt(2) != '='
                     && (arg.charAt(1) == 'f' || arg.charAt(1) == 'm' || arg.charAt(1) == 's')) {
                 cmd.set(i, arg.substring(0, 2));
                 cmd.add(i + 1, arg.substring(2));
                 end++;
-                i++;
+                i++; // the split value is data
                 continue;
             }
             OpenCodeOption option = openCodeOption(arg);
-            if (option.inline() == null && (OPENCODE_RUN_VALUES.contains(option.flag())
-                    || isModelFlag(option.flag())) && i + 1 < end) {
-                i++; // the separated value is data, never an option to rewrite
+            String flag = option.flag();
+            if (OPENCODE_RUN_SWITCHES.contains(flag) && option.isSwitch()) continue;
+            if ("--worktree".equals(flag) || "-w".equals(flag)) {
+                if (option.inline() == null && i + 1 < end && isUsableSeparatedValue(cmd.get(i + 1))) i++;
+                continue;
             }
+            if (OPENCODE_RUN_VALUES.contains(flag) || isModelFlag(flag)) {
+                if (option.inline() == null) {
+                    if (i + 1 >= end) return;
+                    i++; // the separated value is data, never an option to rewrite
+                }
+                continue;
+            }
+            return; // unknown option: its arity is unknown, so nothing after it is touched
         }
     }
 

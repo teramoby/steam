@@ -517,6 +517,47 @@ class GrokAndOpenCodeTest {
                 List.of(), "one prompt\nwith two lines");
     }
 
+    private static List<String> argvWithSlot(String... args) {
+        return new ArrayList<>(java.util.Arrays.asList(args));
+    }
+
+    @Test
+    void shortOptionCanonicalizationSplitsAttachedValuesOnlyInRecognizedOptionRegion() {
+        List<String> cmd = argvWithSlot("opencode", "run", "-mopenai/gpt-x", "-fnotes.md", "--", null);
+        CliRunner.normalizeOpenCodeShortOptions(cmd);
+        assertThat(cmd).containsExactly("opencode", "run", "-m", "openai/gpt-x", "-f", "notes.md", "--", null);
+    }
+
+    @Test
+    void shortOptionCanonicalizationNormalizesManagedNonOpenAiAndLeavesNoMarkerUntouched() {
+        List<String> noMarker = argvWithSlot("opencode", "run", "-mopenai/gpt-x", "-fnotes.md");
+        CliRunner.normalizeOpenCodeShortOptions(noMarker);
+        assertThat(noMarker).containsExactly("opencode", "run", "-mopenai/gpt-x", "-fnotes.md");
+
+        List<String> nonOpenAi = argvWithSlot("opencode", "run", "-manthropic/x", "-fnotes.md", "--", null);
+        CliRunner.normalizeOpenCodeShortOptions(nonOpenAi);
+        assertThat(nonOpenAi).containsExactly("opencode", "run", "-m", "anthropic/x", "-f", "notes.md",
+                "--", null);
+    }
+
+    @Test
+    void shortOptionCanonicalizationStopsAtUnknownOptionsPositionalsAndWorktreeValues() {
+        List<String> unknown = argvWithSlot("opencode", "run", "-m", "openai/gpt-x", "--mystery", "-fdata", "--", null);
+        CliRunner.normalizeOpenCodeShortOptions(unknown);
+        assertThat(unknown).containsExactly("opencode", "run", "-m", "openai/gpt-x", "--mystery", "-fdata",
+                "--", null);
+
+        List<String> positional = argvWithSlot("opencode", "run", "-m", "openai/gpt-x", "text", "-sdata", null);
+        CliRunner.normalizeOpenCodeShortOptions(positional);
+        assertThat(positional).containsExactly("opencode", "run", "-m", "openai/gpt-x", "text", "-sdata", null);
+
+        List<String> worktree = argvWithSlot("opencode", "run", "-m", "openai/gpt-x", "--worktree", "mfeature",
+                "-fx.md", "--", null);
+        CliRunner.normalizeOpenCodeShortOptions(worktree);
+        assertThat(worktree).containsExactly("opencode", "run", "-m", "openai/gpt-x", "--worktree", "mfeature",
+                "-f", "x.md", "--", null);
+    }
+
     private void install(String id, String body) throws IOException {
         Path script = dir.resolve(id);
         Files.writeString(script, "#!/bin/sh\n" + body);

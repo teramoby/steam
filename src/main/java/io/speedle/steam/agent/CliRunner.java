@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -40,6 +41,11 @@ public class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
     private static final Pattern OPENAI_MODEL = Pattern.compile("openai/[^\\s\\p{Cntrl}]+",
             Pattern.UNICODE_CHARACTER_CLASS);
+    // Only options with known arity that leave model selection on the local run command.
+    private static final Set<String> OPENCODE_RUN_SWITCHES = Set.of("--archived", "--continue", "-c",
+            "--fork", "--thinking");
+    private static final Set<String> OPENCODE_RUN_VALUES = Set.of("--agent", "--format", "--variant",
+            "--title", "--dir", "--session", "-s", "--file", "-f");
     private static final String PROMPT_TOKEN = "{prompt}";
     private static final ThreadLocal<InboxAccess> PENDING_INBOX = new ThreadLocal<>();
 
@@ -160,9 +166,23 @@ public class CliRunner {
             ModelOptions options, Duration timeout, Duration stallTimeout, Consumer<String> liveLineListener,
             InboxAccess inbox
     ) {
-        ProviderArguments selection = ProviderArguments.forOptions(spec, options);
-        List<String> template = ProviderArguments.forTemplate(spec,
-                allowWrite ? spec.writeArgs() : spec.readOnlyArgs(), options);
+        CredentialScope scope = CredentialScope.resolve(spec, null);
+        if (scope == CredentialScope.MISMATCH) {
+            return configurationError(spec, phase, CredentialScope.mismatchMessage(spec, null));
+        }
+        String configuredModel = options != null && options.model() != null ? options.model() : spec.defaultModel();
+        ProviderArguments selection;
+        List<String> template;
+        try {
+            selection = ProviderArguments.forOptions(spec, options);
+            template = ProviderArguments.forTemplate(spec,
+                    allowWrite ? spec.writeArgs() : spec.readOnlyArgs(), options);
+        } catch (IllegalArgumentException e) {
+            if (scope == CredentialScope.OPENCODE && hasOpenAiPrefix(configuredModel)) {
+                return configurationError(spec, phase, e.getMessage());
+            }
+            throw e;
+        }
         String home = System.getProperty("user.home");
         List<String> extraArgs = expandExtraArgs(spec, home);
         int dshPoint = selection.dshConfig().isEmpty() ? 0 : DshOverlay.insertionPoint(template);
@@ -179,7 +199,10 @@ public class CliRunner {
             );
         }
 
-        CredentialScope scope = CredentialScope.resolve(spec, resolved.get());
+        scope = CredentialScope.resolve(spec, resolved.get());
+        if (scope == CredentialScope.MISMATCH) {
+            return configurationError(spec, phase, CredentialScope.mismatchMessage(spec, resolved.get()));
+        }
         boolean worker = IsolationPolicy.isWorker(phase, allowWrite);
         // The ACK capability belongs only to the owning task's writeable CODE worker.
         InboxAccess taskInbox = worker && allowWrite && phase == TaskPhase.CODE ? inbox : null;
@@ -227,7 +250,11 @@ public class CliRunner {
                 if (promptAt >= 0 && !cmd.subList(1, promptAt).contains("--")) {
                     cmd.add(promptAt, "--");
                 }
-                openAiSelected = selectsOpenAiModel(cmd);
+                OpenCodeModel model = openCodeModel(cmd, configuredModel);
+                if (model.error() != null) {
+                    return configurationError(spec, phase, "Agent '" + spec.id() + "': " + model.error());
+                }
+                openAiSelected = model.passKey();
             }
             if (usesPromptArg) {
                 cmd.replaceAll(arg -> arg == null ? stdinPrompt : arg);
@@ -309,15 +336,17 @@ public class CliRunner {
             if (interrupted && !cls.kind().isCooldownEligible()) {
                 return cancelled(spec, phase, startNanos, "Interrupted");
             }
+            if (phase == TaskPhase.REVIEW && exitCode == 0 && cls.kind() == FailureKind.NONE
+                    && (stdoutCapture.wasMasked() || stderrCapture.wasMasked())) {
+                return new ExecutionResult(spec.id(), spec.vendor(), phase, exitCode, "",
+                        "Review output was discarded because the CLI echoed a provider credential. "
+                                + "Disable credential logging in the reviewer CLI or select another reviewer, then retry.",
+                        durationMs, FailureKind.REVIEW_OUTPUT_REDACTED, 0L, List.of());
+            }
             boolean modelUnavailable = cls.kind() == FailureKind.MODEL_UNAVAILABLE;
             String publicOut = modelUnavailable ? "" : safeOut;
             String publicErr = modelUnavailable ? CredentialRedaction.mask(modelUnavailableMessage(spec, options), secrets)
                     : safeErr;
-            if (!secrets.isEmpty() && safeErr.contains(CredentialRedaction.MARKER)
-                    && !publicOut.contains(CredentialRedaction.MARKER)) {
-                // Strict verifiers consume stdout only. An echo on stderr also taints the reply.
-                publicOut += "\n" + CredentialRedaction.MARKER + "\n";
-            }
             return new ExecutionResult(
                     spec.id(),
                     spec.vendor(),
@@ -437,39 +466,112 @@ public class CliRunner {
         return cmd;
     }
 
-    /**
-     * Recognizes one explicit model on the OpenCode run command. Unknown flags, duplicate model
-     * selections, or arguments after the prompt leave the credential unset.
-     */
-    private static boolean selectsOpenAiModel(List<String> cmd) {
+    private record OpenCodeModel(boolean passKey, String error) {}
+
+    /** Validate the assembled argv with the literal prompt still represented by its null slot. */
+    private static OpenCodeModel openCodeModel(List<String> cmd, String configuredModel) {
         int promptAt = cmd.indexOf(null);
-        if (promptAt >= 0 && (promptAt != cmd.size() - 1 || !"--".equals(cmd.get(promptAt - 1)))) {
-            return false;
+        boolean configuredOpenAi = hasOpenAiPrefix(configuredModel);
+        boolean explicitOpenAi = configuredOpenAi || hasOpenAiSelector(cmd, promptAt);
+        if (promptAt >= 0 && promptAt != cmd.size() - 1) {
+            boolean modelAfterPrompt = cmd.subList(promptAt + 1, cmd.size()).stream()
+                    .anyMatch(arg -> arg != null && isModelFlag(flagName(arg)));
+            return invalidOpenCodeModel(explicitOpenAi, modelAfterPrompt
+                    ? "move the OpenCode model selector before the prompt."
+                    : "keep the OpenCode prompt last, after all run options.");
         }
         int end = promptAt < 0 ? cmd.size() : promptAt;
         int i = 1;
         if (i < end && "--standalone".equals(cmd.get(i))) i++;
-        if (i >= end || !"run".equals(cmd.get(i++))) return false;
+        if (i >= end || !"run".equals(cmd.get(i++))) {
+            return invalidOpenCodeModel(explicitOpenAi, "use the OpenCode run command for an explicit OpenAI model.");
+        }
         String model = null;
+        boolean separator = false;
         for (; i < end; i++) {
             String arg = cmd.get(i);
-            if ("--".equals(arg) && i == end - 1) break;
-            if ("--archived".equals(arg)) continue;
-            int equals = arg.indexOf('=');
-            String flag = equals < 0 ? arg : arg.substring(0, equals);
-            boolean modelFlag = "-m".equals(flag) || "--model".equals(flag);
-            if (!modelFlag && !List.of("--agent", "--format", "--variant", "--title", "--dir").contains(flag)) {
-                return false;
+            if ("--".equals(arg) && i == end - 1) {
+                separator = true;
+                break;
             }
-            if (equals < 0 && ++i >= end) return false;
-            String value = equals >= 0 ? arg.substring(equals + 1) : cmd.get(i);
-            if (value.isBlank() || value.startsWith("-")) return false;
+            String flag = flagName(arg);
+            String inline = flag.length() == arg.length() ? null : arg.substring(flag.length() + 1);
+            if (OPENCODE_RUN_SWITCHES.contains(flag)
+                    && (inline == null || "true".equals(inline) || "false".equals(inline))) {
+                continue;
+            }
+            boolean modelFlag = isModelFlag(flag);
+            if (!modelFlag && !OPENCODE_RUN_VALUES.contains(flag)) {
+                return invalidOpenCodeModel(explicitOpenAi,
+                        "ambiguous OpenCode run arguments; use supported run flags followed by the prompt.");
+            }
+            String value = inline != null ? inline : ++i < end ? cmd.get(i) : "";
+            // An equals-attached non-model value cannot be a separate flag.
+            if (value.isBlank() || ((modelFlag || inline == null) && value.startsWith("-"))) {
+                return invalidOpenCodeModel(explicitOpenAi, "an OpenCode run option is missing a usable value.");
+            }
             if (modelFlag) {
-                if (model != null) return false;
+                if (model != null) {
+                    return invalidOpenCodeModel(explicitOpenAi,
+                            "duplicate OpenCode model selectors; keep exactly one -m or --model.");
+                }
                 model = value;
             }
         }
-        return model != null && OPENAI_MODEL.matcher(model).matches();
+        if (promptAt >= 0 && !separator) {
+            return invalidOpenCodeModel(explicitOpenAi, "separate the OpenCode prompt from run flags with --.");
+        }
+        if (configuredOpenAi && !configuredModel.strip().equals(model)) {
+            return invalidOpenCodeModel(true, "the configured OpenAI model is missing from OpenCode argv; "
+                    + "set modelFlag to -m or --model, or correct the fixed model selector.");
+        }
+        boolean passKey = model != null && OPENAI_MODEL.matcher(model).matches();
+        if (explicitOpenAi && !passKey) {
+            return invalidOpenCodeModel(true, "use one explicit -m or --model with a valid openai/<model> value.");
+        }
+        return new OpenCodeModel(passKey, null);
+    }
+
+    // This loose scan only detects configuration intent; it never authorizes credential passthrough.
+    private static boolean hasOpenAiSelector(List<String> cmd, int promptAt) {
+        boolean positional = false;
+        for (int i = 1; i < cmd.size(); i++) {
+            String arg = cmd.get(i);
+            if (arg == null) continue;
+            if ("--".equals(arg)) positional = true;
+            if (positional && (promptAt < 0 || i < promptAt)) continue;
+            String flag = flagName(arg);
+            if (isModelFlag(flag)) {
+                String value = flag.length() == arg.length()
+                        ? (i + 1 < cmd.size() ? cmd.get(i + 1) : null) : arg.substring(flag.length() + 1);
+                if (hasOpenAiPrefix(value)) return true;
+            } else if (arg.startsWith("-mopenai/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String flagName(String arg) {
+        int equals = arg.indexOf('=');
+        return equals < 0 ? arg : arg.substring(0, equals);
+    }
+
+    private static boolean isModelFlag(String flag) {
+        return "-m".equals(flag) || "--model".equals(flag);
+    }
+
+    private static boolean hasOpenAiPrefix(String model) {
+        return model != null && model.strip().startsWith("openai/");
+    }
+
+    private static OpenCodeModel invalidOpenCodeModel(boolean explicitOpenAi, String reason) {
+        return new OpenCodeModel(false, explicitOpenAi ? reason : null);
+    }
+
+    private static ExecutionResult configurationError(AgentSpec spec, TaskPhase phase, String message) {
+        return new ExecutionResult(spec.id(), spec.vendor(), phase, 2, "", message, 0L,
+                FailureKind.CONFIGURATION_ERROR, 0L, List.of());
     }
 
     private static String modelUnavailableMessage(AgentSpec spec, ModelOptions options) {
@@ -648,9 +750,19 @@ public class CliRunner {
     /** Lines read so far from one subprocess stream, shared by its reader task and the joining caller. */
     static final class StreamCapture {
         private final StringBuilder text = new StringBuilder();
+        private boolean masked;
 
         synchronized void appendLine(String line) {
+            appendLine(line, false);
+        }
+
+        synchronized void appendLine(String line, boolean maskedLine) {
             text.append(line).append('\n');
+            masked |= maskedLine;
+        }
+
+        synchronized boolean wasMasked() {
+            return masked;
         }
 
         synchronized String snapshot() {
@@ -672,8 +784,13 @@ public class CliRunner {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (!providerSecrets.isEmpty()) line = CredentialRedaction.mask(stripAnsi(line), providerSecrets);
-                capture.appendLine(line);
+                if (providerSecrets.isEmpty()) {
+                    capture.appendLine(line);
+                } else {
+                    var redacted = CredentialRedaction.redact(stripAnsi(line), providerSecrets);
+                    line = redacted.text();
+                    capture.appendLine(line, redacted.masked());
+                }
                 if (listener != null) {
                     listener.accept(line);
                 }

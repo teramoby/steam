@@ -228,7 +228,14 @@ public final class IsolationPolicy {
     }
 
     enum CredentialScope {
-        UNSCOPED, GROK, OPENCODE, NO_KEYS;
+        UNSCOPED, GROK, OPENCODE, MISMATCH;
+
+        static String mismatchMessage(AgentSpec spec, Path binary) {
+            String name = executableBasename(binary == null ? spec.executable() : binary.toString());
+            return "Agent '" + spec.id() + "': built-in provider ID does not match the executable's provider ('"
+                    + name + "'). "
+                    + "Use the matching executable or give the profile a distinct ID.";
+        }
 
         private static CredentialScope recognized(String name) {
             return switch (name) {
@@ -245,7 +252,7 @@ public final class IsolationPolicy {
                     ? (spec == null ? null : spec.executable()) : binary.toString()));
             if (id == UNSCOPED) return executable;
             // Built-in IDs keep their boundary even when configured to use a differently named wrapper.
-            return executable == UNSCOPED || executable == id ? id : NO_KEYS;
+            return executable == UNSCOPED || executable == id ? id : MISMATCH;
         }
 
         List<String> keys() {

@@ -72,17 +72,19 @@ record ProviderArguments(List<String> tokens, Map<String, String> dshConfig) {
         if (options == null || options.isEmpty()) return template;
         Syntax syntax = spec.effort() == null ? null : spec.effort().syntax();
         boolean codex = syntax == Syntax.CODEX_CONFIG;
+        boolean openCode = IsolationPolicy.CredentialScope.resolve(spec, null)
+                == IsolationPolicy.CredentialScope.OPENCODE;
         List<String> remaining = new ArrayList<>();
         for (int i = 0; i < template.size(); i++) {
             String token = template.get(i);
-            if ("--".equals(token)) {
+            if ("--".equals(token) || (openCode && "{prompt}".equals(token))) {
                 remaining.addAll(template.subList(i, template.size()));
                 break;
             }
             int equals = token.indexOf('=');
             String flag = equals < 0 ? token : token.substring(0, equals);
             boolean modelFlag = flag.equals(spec.modelFlag())
-                    || ((codex || "opencode".equals(spec.id())) && (flag.equals("-m") || flag.equals("--model")));
+                    || ((codex || openCode) && (flag.equals("-m") || flag.equals("--model")));
             if (modelFlag && syntax == Syntax.MODEL_PARAMETER && options.effort() != null && options.model() == null) {
                 throw invalid(spec, "template fixes " + flag + "; specify a role model with the effort override");
             }

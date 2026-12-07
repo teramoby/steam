@@ -169,6 +169,10 @@ public final class AgentRegistry {
 
     // Extra environment is a test seam for exercising the probe with synthetic credentials.
     static String probeVersion(Path binary, AgentSpec spec, Map<String, String> extraBaseEnv) {
+        var scope = IsolationPolicy.CredentialScope.resolve(spec, binary);
+        if (scope == IsolationPolicy.CredentialScope.MISMATCH) {
+            return IsolationPolicy.CredentialScope.mismatchMessage(spec, binary);
+        }
         List<String> cmd = new ArrayList<>();
         cmd.add(binary.toString());
         List<String> versionArgs = spec.versionArgs();
@@ -178,7 +182,7 @@ public final class AgentRegistry {
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.environment().putAll(extraBaseEnv);
-            if (IsolationPolicy.CredentialScope.resolve(spec, binary) != IsolationPolicy.CredentialScope.UNSCOPED) {
+            if (scope != IsolationPolicy.CredentialScope.UNSCOPED) {
                 IsolationPolicy.scrubScopedCredentials(pb.environment(), List.of());
             } else {
                 ChildEnvironment.scrub(pb);

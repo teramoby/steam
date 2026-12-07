@@ -132,7 +132,7 @@ class GrokAndOpenCodeTest {
                     opencode ? "openai/example-model" : null, base.strengths(), base.specialties(), true,
                     null, null, null, List.of("*"), AgentSpec.EnvScrub.OFF,
                     Map.of("GITHUB_TOKEN", "synthetic-profile-github"), List.of());
-            for (TaskPhase phase : List.of(TaskPhase.CODE, TaskPhase.REVIEW)) {
+            for (TaskPhase phase : List.of(TaskPhase.CODE, TaskPhase.PLAN)) {
                 ExecutionResult result = run(profile, phase, "prompt", null, HOST, null);
                 assertThat(result.exitCode()).isZero();
                 assertThat(result.stdout()).isEqualTo("echo=[credential redacted]\n");
@@ -156,6 +156,8 @@ class GrokAndOpenCodeTest {
         List<String> defaults = List.of("--standalone", "run", "--archived", "--agent", "plan", "{prompt}");
         assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of()), null, true);
         assertOpenAiKey(openCodeProfile(defaults, "-m", "anthropic/example", List.of()), "openai/role-model", true);
+        assertOpenAiKey(openCodeProfile(List.of("run", "--model=anthropic/saved", "{prompt}"),
+                "-m", null, List.of()), "openai/role-model", true);
         assertOpenAiKey(openCodeProfile(List.of("run", "--model", "openai/template", "{prompt}"),
                 null, null, List.of()), null, true);
         assertOpenAiKey(openCodeProfile(defaults, null, null, List.of("--model=openai/extra")), null, true);
@@ -163,22 +165,62 @@ class GrokAndOpenCodeTest {
         assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of()).withPassEnv(List.of()),
                 null, false);
 
-        // The configured default is not in argv without a model flag; it cannot authorize the key.
-        assertOpenAiKey(openCodeProfile(List.of("run", "-m", "anthropic/template", "{prompt}"),
-                null, "openai/bogus-default", List.of()), null, false);
-        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of("--model=anthropic/extra")),
-                null, false);
-        assertOpenAiKey(openCodeProfile(List.of("run", "--model=anthropic/template", "{prompt}"),
-                "-m", null, List.of("-m", "openai/extra")), null, false);
         assertOpenAiKey(openCodeProfile(defaults, null, null, List.of()), null, false);
-        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of("--unrecognized")), null, false);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of()), "anthropic/role-model", false);
+        assertOpenAiKey(openCodeProfile(defaults, null, "anthropic/example", List.of("--unrecognized")), null, false);
         assertOpenAiKey(openCodeProfile(List.of("run", "-m", "{prompt}"), null, null, List.of()), null, false);
         assertOpenAiKey(openCodeProfile(List.of("run", "--", "--model=openai/not-a-flag", "{prompt}"),
                 null, null, List.of()), null, false);
-        assertOpenAiKey(openCodeProfile(List.of("run", "-m", "openai/example", "{prompt}", "--model=other/example"),
-                null, null, List.of()), null, false);
         assertOpenAiKey(openCodeProfile(List.of("run", "--model=openai/stdin"),
                 null, null, List.of()), null, true);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of("--dir", "~/project",
+                "--title=--model=anthropic/literal", "--format", "default", "--variant=high",
+                "--session", "session-id", "--thinking", "--archived=false")), null, true);
+        assertOpenAiKey(openCodeProfile(defaults, null, null, List.of("--title=--model=openai/literal")),
+                null, false);
+    }
+
+    @Test
+    void invalidNamedOpenCodeProfilesReportConfigurationReasonsWithoutStartingTheChild() throws IOException {
+        install("opencode", "printf 'started' > \"$0.started\"\nexit 1\n");
+        List<String> defaults = List.of("--standalone", "run", "--archived", "--agent", "plan", "{prompt}");
+        assertConfigurationError(openCodeProfile(List.of("run", "-m", "anthropic/template", "{prompt}"),
+                null, "openai/bogus-default", List.of()), null, "configured OpenAI model is missing");
+        assertConfigurationError(openCodeProfile(defaults, null, "openai/bogus-default", List.of()),
+                null, "configured OpenAI model is missing");
+        assertConfigurationError(openCodeProfile(defaults, "-m", "openai/example", List.of("--model=anthropic/extra")),
+                null, "duplicate OpenCode model selectors");
+        assertConfigurationError(openCodeProfile(List.of("run", "--model=anthropic/template", "{prompt}"),
+                "-m", null, List.of("-m", "openai/extra")), null, "duplicate OpenCode model selectors");
+        assertConfigurationError(openCodeProfile(defaults, "-m", "openai/example", List.of("--unrecognized")),
+                null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(defaults, "-m", "openai/example", List.of("--title")),
+                null, "missing a usable value");
+        assertConfigurationError(openCodeProfile(defaults, "-m", "openai/example", List.of("--model=--flag")),
+                null, "missing a usable value");
+        assertConfigurationError(openCodeProfile(defaults, null, null, List.of("--unrecognized", "--model=openai/extra")),
+                null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(List.of("run", "-m", "openai/example", "{prompt}", "--model=other/example"),
+                null, null, List.of()), null, "move the OpenCode model selector before the prompt");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "-m", "openai/example"),
+                "-m", null, List.of()), "openai/role-model", "move the OpenCode model selector before the prompt");
+        assertConfigurationError(openCodeProfile(List.of("run", "{prompt}", "--model=openai/example"),
+                null, null, List.of()), null, "move the OpenCode model selector before the prompt");
+        assertThat(dir.resolve("opencode.started")).doesNotExist();
+    }
+
+    @Test
+    void mismatchedBuiltInProviderIdsDoNotStartAnInvocationOrVersionProbe() throws IOException {
+        for (String binary : List.of("grok", "opencode")) {
+            install(binary, "printf 'started' > \"$0.started\"\nprintf '401 Unauthorized' >&2\nexit 1\n");
+            String mismatchedId = binary.equals("grok") ? "opencode" : "grok";
+            List<String> args = List.of("run", "{prompt}");
+            AgentSpec profile = new AgentSpec(mismatchedId, "Mismatched", "custom-vendor", binary,
+                    args, args, List.of("--version"), "-m", null, Map.of(), List.of(), true);
+            ExecutionResult result = assertConfigurationError(profile, null, "does not match the executable's provider");
+            assertThat(AgentRegistry.probeVersion(dir.resolve(binary), profile, HOST)).isEqualTo(result.stderr());
+            assertThat(dir.resolve(binary + ".started")).doesNotExist();
+        }
     }
 
     @Test
@@ -236,15 +278,12 @@ class GrokAndOpenCodeTest {
                 """);
         List<String> live = new ArrayList<>();
         ExecutionResult result = runReview("opencode", VERDICT, live);
-        assertThat(result.exitCode()).isZero();
-        assertThat(result.stdout()).isEqualTo(VERDICT.replace("ok", "echo=[credential redacted]") + "\n");
-        assertThat(live).containsExactly("[opencode] " + result.stdout().strip());
-        assertThatThrownBy(() -> ReviewVerdict.parseStrict(result.stdout()))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertRedactedReview(result);
+        assertThat(live).containsExactly("[opencode] " + VERDICT.replace("ok", "echo=[credential redacted]"));
     }
 
     @Test
-    void redactedDiagnosticsStillClassifyProviderFailuresAndStderrEchoesTaintApprovals() throws IOException {
+    void redactedDiagnosticsStillClassifyProviderFailuresAndStderrEchoesBlockApprovals() throws IOException {
         install("opencode", """
                 printf 'Error: HTTP 429 for \\033[31m%s\\033[0m. Retry after 45s\\n' "$OPENAI_API_KEY"
                 exit 1
@@ -260,6 +299,7 @@ class GrokAndOpenCodeTest {
                 """);
         var auth = runReview("opencode", VERDICT, null);
         assertThat(auth.failureKind()).isEqualTo(FailureKind.AUTH_REQUIRED);
+        assertThat(auth.stdout()).isEmpty();
         assertThat(auth.stderr()).isEqualTo("401 Unauthorized: invalid API key [credential redacted]\n");
 
         install("opencode", """
@@ -267,10 +307,64 @@ class GrokAndOpenCodeTest {
                 printf '%s\\n' "$STEAM_TEST_REPLY"
                 """);
         var tainted = runReview("opencode", VERDICT, null);
-        assertThat(tainted.isSuccess()).isTrue();
-        assertThat(tainted.stderr()).isEqualTo("diagnostic for [credential redacted]\n");
-        assertThatThrownBy(() -> ReviewVerdict.parseStrict(tainted.stdout()))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertRedactedReview(tainted);
+    }
+
+    @Test
+    void literalRedactionMarkerCanBeQuotedInAValidVerdictAndDiagnostics() throws IOException {
+        install("opencode", """
+                printf 'documented placeholder: [credential redacted]\\n' >&2
+                printf '%s\\n' "$STEAM_TEST_REPLY"
+                """);
+        assertThat(runReview("opencode", VERDICT, null).stdout()).isEqualTo(VERDICT + "\n");
+        String quote = VERDICT.replace("ok", "the docs show \\\"[credential redacted]\\\"");
+        var result = runReview("opencode", quote, null);
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.stdout()).isEqualTo(quote + "\n");
+        assertThat(ReviewVerdict.parseStrict(result.stdout()).summary())
+                .isEqualTo("the docs show \"[credential redacted]\"");
+    }
+
+    @Test
+    void redactionIsDetectedEvenWhenTheReplacementIsTextuallyIdentical() throws IOException {
+        install("opencode", "printf '%s\\n' \"$OPENAI_API_KEY\" >&2\nprintf '%s\\n' \"$STEAM_TEST_REPLY\"\n");
+        var spec = registry().findSpec("opencode").orElseThrow();
+        var env = Map.of("OPENAI_API_KEY", "[credential redacted]", "STEAM_TEST_REPLY", VERDICT);
+        assertRedactedReview(run(spec, TaskPhase.REVIEW, "prompt", "openai/example", env, null));
+    }
+
+    @Test
+    void maskedStderrDoesNotChangeNonReviewStdoutOrStatus() throws IOException {
+        install("opencode", """
+                printf 'diagnostic for %s\\n' "$OPENAI_API_KEY" >&2
+                printf 'normal payload\\n'
+                """);
+        AgentSpec profile = openCodeProfile(List.of("run", "{prompt}"), "-m", "openai/example", List.of());
+        for (TaskPhase phase : List.of(TaskPhase.CODE, TaskPhase.PLAN, TaskPhase.DESIGN)) {
+            var result = run(profile, phase, "prompt", null, HOST, null);
+            assertThat(result.isSuccess()).isTrue();
+            assertThat(result.stdout()).isEqualTo("normal payload\n");
+            assertThat(result.stderr()).isEqualTo("diagnostic for [credential redacted]\n");
+        }
+    }
+
+    private static void assertRedactedReview(ExecutionResult result) {
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.failureKind()).isEqualTo(FailureKind.REVIEW_OUTPUT_REDACTED);
+        assertThat(result.suggestedCooldownSec()).isZero();
+        assertThat(result.stdout()).isEmpty();
+        assertThat(result.stderr()).contains("Disable credential logging", "then retry").doesNotContain(OPENAI);
+    }
+
+    private ExecutionResult assertConfigurationError(AgentSpec spec, String roleModel, String reason) {
+        ExecutionResult result = run(spec, TaskPhase.CODE, "prompt", roleModel, HOST, null);
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.failureKind()).isEqualTo(FailureKind.CONFIGURATION_ERROR);
+        assertThat(result.failureKind().isCooldownEligible()).isFalse();
+        assertThat(result.suggestedCooldownSec()).isZero();
+        assertThat(result.stderr()).contains(spec.id(), reason).doesNotContain("401", OPENAI);
+        assertThat(result.stdout()).isEmpty();
+        return result;
     }
 
     private static AgentSpec openCodeProfile(List<String> argv, String flag, String defaultModel, List<String> extraArgs) {

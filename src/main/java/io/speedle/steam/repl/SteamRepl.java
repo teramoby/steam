@@ -770,7 +770,7 @@ public final class SteamRepl {
         if (key == null || key.isBlank()) {
             return null;
         }
-        return new IntakeAgent(new DeepSeekClient(key), RagExtractor.extract(workspace));
+        return IntakeAgent.withLazyContext(new DeepSeekClient(key), () -> RagExtractor.extract(workspace));
     }
 
     /** Streams the intake reply as it decodes. Failures and a differing final reply are always shown. */

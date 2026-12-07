@@ -3,8 +3,10 @@ package io.speedle.steam.agent;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.speedle.steam.agent.IsolationPolicy.CredentialScope;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
+import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.ReviewVerdict;
 import io.speedle.steam.model.TaskPhase;
@@ -24,7 +26,7 @@ class GrokAndOpenCodeTest {
     private static final String XAI = "synthetic-xai-value";
     private static final String VERDICT = "{\"decision\":\"APPROVE\",\"summary\":\"ok\",\"issues\":[]}";
     private static final Map<String, String> HOST = Map.of(
-            "OPENAI_API_KEY", OPENAI, "XAI_API_KEY", XAI,
+            "OPENAI_API_KEY", OPENAI, "XAI_API_KEY", XAI, "GROK_API_KEY", "synthetic-grok-value",
             "ANTHROPIC_API_KEY", "synthetic-anthropic", "GEMINI_API_KEY", "synthetic-gemini",
             "GH_TOKEN", "synthetic-github", "DEEPSEEK_API_KEY", "synthetic-deepseek",
             "STEAM_PASS_ENV", "OPENAI_*,ANTHROPIC_*,GH_TOKEN");
@@ -71,15 +73,16 @@ class GrokAndOpenCodeTest {
         AgentSpec opencode = registry().findSpec("opencode").orElseThrow();
         for (boolean worker : List.of(false, true)) {
             Map<String, String> grokEnv = new HashMap<>(HOST);
-            CliRunner.prepareEnvironment(grokEnv, worker ? grok : null, grok, "/home/test", null);
+            CliRunner.prepareEnvironment(grokEnv, worker ? grok : null, grok, "/home/test");
             assertThat(grokEnv).containsEntry("XAI_API_KEY", XAI).doesNotContainKeys("OPENAI_API_KEY",
                     "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GH_TOKEN", "DEEPSEEK_API_KEY", "STEAM_PASS_ENV");
-            for (String model : List.of("openai/example-model", "anthropic/example-model", "")) {
+            for (boolean openAiSelected : List.of(false, true)) {
                 Map<String, String> env = new HashMap<>(HOST);
-                CliRunner.prepareEnvironment(env, worker ? opencode : null, opencode, "/home/test", model);
+                CliRunner.prepareEnvironment(env, worker ? opencode : null, opencode, "/home/test",
+                        CredentialScope.OPENCODE, openAiSelected);
                 assertThat(env).doesNotContainKeys("XAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
                         "GH_TOKEN", "DEEPSEEK_API_KEY", "STEAM_PASS_ENV");
-                if (model.startsWith("openai/")) {
+                if (openAiSelected) {
                     assertThat(env).containsEntry("OPENAI_API_KEY", OPENAI);
                 } else {
                     assertThat(env).doesNotContainKey("OPENAI_API_KEY");
@@ -97,9 +100,109 @@ class GrokAndOpenCodeTest {
                 Map.of("ANTHROPIC_API_KEY", "profile-anthropic", "GITHUB_TOKEN", "profile-github",
                         "OPENAI_API_KEY", "profile-openai"), List.of());
         Map<String, String> env = new HashMap<>(HOST);
-        CliRunner.prepareEnvironment(env, profile, profile, "/home/test");
+        CliRunner.prepareEnvironment(env, profile, profile, "/home/test", CredentialScope.OPENCODE, true);
         assertThat(env).containsEntry("OPENAI_API_KEY", "profile-openai")
                 .doesNotContainKeys("XAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "GH_TOKEN");
+    }
+
+    @Test
+    void customProfilesAndBuiltInWrappersKeepOnlyTheirOwnKeysAndProbesKeepNone() throws IOException {
+        String script = """
+                [ -z "$ANTHROPIC_API_KEY$GEMINI_API_KEY$GH_TOKEN$GITHUB_TOKEN$DEEPSEEK_API_KEY$STEAM_PASS_ENV" ] || exit 21
+                if [ "$1" = "--version" ]; then
+                  [ -z "$OPENAI_API_KEY$XAI_API_KEY$GROK_API_KEY" ] || exit 22
+                  printf 'isolated version\\n'
+                else
+                  case "$0" in
+                    */opencode*) [ -n "$OPENAI_API_KEY" ] && [ -z "$XAI_API_KEY$GROK_API_KEY" ] || exit 23
+                                 printf 'echo=%s\\n' "$OPENAI_API_KEY" ;;
+                    *) [ -n "$XAI_API_KEY" ] && [ -z "$OPENAI_API_KEY" ] || exit 24
+                       printf 'echo=%s\\n' "$XAI_API_KEY" ;;
+                  esac
+                fi
+                """;
+        for (String binary : List.of("grok", "opencode", "grok-wrapper", "opencode-wrapper")) {
+            install(binary, script);
+            boolean opencode = binary.startsWith("opencode");
+            String provider = opencode ? "opencode" : "grok";
+            String id = binary.endsWith("-wrapper") ? provider : provider + "-work";
+            AgentSpec base = registry().findSpec(provider).orElseThrow();
+            AgentSpec profile = new AgentSpec(id, base.displayName(), "custom-vendor", dir.resolve(binary).toString(),
+                    base.readOnlyArgs(), base.writeArgs(), base.versionArgs(), base.modelFlag(),
+                    opencode ? "openai/example-model" : null, base.strengths(), base.specialties(), true,
+                    null, null, null, List.of("*"), AgentSpec.EnvScrub.OFF,
+                    Map.of("GITHUB_TOKEN", "synthetic-profile-github"), List.of());
+            for (TaskPhase phase : List.of(TaskPhase.CODE, TaskPhase.REVIEW)) {
+                ExecutionResult result = run(profile, phase, "prompt", null, HOST, null);
+                assertThat(result.exitCode()).isZero();
+                assertThat(result.stdout()).isEqualTo("echo=[credential redacted]\n");
+            }
+            assertThat(AgentRegistry.probeVersion(registry().resolveExecutable(profile).orElseThrow(), profile, HOST))
+                    .isEqualTo("isolated version");
+        }
+
+        // An ID prefix alone must not switch an unrelated CLI's environment policy.
+        AgentSpec unrelated = registry().findSpec("claude").orElseThrow().withId("opencode-work");
+        Map<String, String> env = new HashMap<>(HOST);
+        CliRunner.prepareEnvironment(env, null, unrelated, "/home/test");
+        assertThat(env).containsEntry("ANTHROPIC_API_KEY", "synthetic-anthropic");
+    }
+
+    @Test
+    void openCodeUsesOnlyAnUnambiguousModelFromItsFinalArgv() throws IOException {
+        install("opencode", """
+                if [ -n "$OPENAI_API_KEY" ]; then printf 'key present\\n'; else printf 'key absent\\n'; fi
+                """);
+        List<String> defaults = List.of("--standalone", "run", "--archived", "--agent", "plan", "{prompt}");
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of()), null, true);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "anthropic/example", List.of()), "openai/role-model", true);
+        assertOpenAiKey(openCodeProfile(List.of("run", "--model", "openai/template", "{prompt}"),
+                null, null, List.of()), null, true);
+        assertOpenAiKey(openCodeProfile(defaults, null, null, List.of("--model=openai/extra")), null, true);
+        assertOpenAiKey(openCodeProfile(defaults, null, null, List.of("-m", "openai/extra")), null, true);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of()).withPassEnv(List.of()),
+                null, false);
+
+        // The configured default is not in argv without a model flag; it cannot authorize the key.
+        assertOpenAiKey(openCodeProfile(List.of("run", "-m", "anthropic/template", "{prompt}"),
+                null, "openai/bogus-default", List.of()), null, false);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of("--model=anthropic/extra")),
+                null, false);
+        assertOpenAiKey(openCodeProfile(List.of("run", "--model=anthropic/template", "{prompt}"),
+                "-m", null, List.of("-m", "openai/extra")), null, false);
+        assertOpenAiKey(openCodeProfile(defaults, null, null, List.of()), null, false);
+        assertOpenAiKey(openCodeProfile(defaults, "-m", "openai/example", List.of("--unrecognized")), null, false);
+        assertOpenAiKey(openCodeProfile(List.of("run", "-m", "{prompt}"), null, null, List.of()), null, false);
+        assertOpenAiKey(openCodeProfile(List.of("run", "--", "--model=openai/not-a-flag", "{prompt}"),
+                null, null, List.of()), null, false);
+        assertOpenAiKey(openCodeProfile(List.of("run", "-m", "openai/example", "{prompt}", "--model=other/example"),
+                null, null, List.of()), null, false);
+        assertOpenAiKey(openCodeProfile(List.of("run", "--model=openai/stdin"),
+                null, null, List.of()), null, true);
+    }
+
+    @Test
+    void openCodeReceivesThePromptLiterallyAfterOneOptionSeparator() throws IOException {
+        install("opencode", """
+                if [ -n "$OPENAI_API_KEY" ]; then printf 'key present\\n'; else printf 'key absent\\n'; fi
+                printf '<%s>\\n' "$@"
+                """);
+        for (List<String> template : List.of(List.of("run", "--agent", "plan", "{prompt}"),
+                List.of("run", "--agent", "plan", "--", "{prompt}"))) {
+            AgentSpec noModel = openCodeProfile(template, null, null, List.of());
+            ExecutionResult fromPrompt = run(noModel, TaskPhase.REVIEW, "--model=openai/from-prompt", null, HOST, null);
+            assertThat(fromPrompt.exitCode()).isZero();
+            assertThat(fromPrompt.stdout()).isEqualTo("key absent\n<run>\n<--agent>\n<plan>\n<-->\n"
+                    + "<--model=openai/from-prompt>\n");
+
+            AgentSpec explicitModel = openCodeProfile(template, "-m", "openai/example", List.of());
+            for (String prompt : List.of("--model=anthropic/from-prompt", "one prompt\nwith two lines")) {
+                ExecutionResult result = run(explicitModel, TaskPhase.REVIEW, prompt, null, HOST, null);
+                assertThat(result.exitCode()).isZero();
+                assertThat(result.stdout()).isEqualTo("key present\n<run>\n<-m>\n<openai/example>\n"
+                        + "<--agent>\n<plan>\n<-->\n<" + prompt + ">\n");
+            }
+        }
     }
 
     @Test
@@ -129,17 +232,57 @@ class GrokAndOpenCodeTest {
                 for arg in "$@"; do
                   case "$arg" in *"$OPENAI_API_KEY"*) exit 22;; esac
                 done
-                printf '%s\\n' "$OPENAI_API_KEY" >&2
-                printf '%s\\n%s\\n' "$OPENAI_API_KEY" "$STEAM_TEST_REPLY"
+                printf '{"decision":"APPROVE","summary":"echo=%s","issues":[]}\\n' "$OPENAI_API_KEY"
                 """);
         List<String> live = new ArrayList<>();
         ExecutionResult result = runReview("opencode", VERDICT, live);
         assertThat(result.exitCode()).isZero();
-        assertThat(result.stdout()).contains("[credential redacted]").doesNotContain(OPENAI);
-        assertThat(result.stderr()).contains("[credential redacted]").doesNotContain(OPENAI);
-        assertThat(live).noneMatch(line -> line.contains(OPENAI));
+        assertThat(result.stdout()).isEqualTo(VERDICT.replace("ok", "echo=[credential redacted]") + "\n");
+        assertThat(live).containsExactly("[opencode] " + result.stdout().strip());
         assertThatThrownBy(() -> ReviewVerdict.parseStrict(result.stdout()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void redactedDiagnosticsStillClassifyProviderFailuresAndStderrEchoesTaintApprovals() throws IOException {
+        install("opencode", """
+                printf 'Error: HTTP 429 for \\033[31m%s\\033[0m. Retry after 45s\\n' "$OPENAI_API_KEY"
+                exit 1
+                """);
+        var rateLimit = runReview("opencode", VERDICT, null);
+        assertThat(rateLimit.failureKind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(rateLimit.suggestedCooldownSec()).isEqualTo(45);
+        assertThat(rateLimit.stdout()).isEqualTo("Error: HTTP 429 for [credential redacted]. Retry after 45s\n");
+
+        install("opencode", """
+                printf '401 Unauthorized: invalid API key %s\\n' "$OPENAI_API_KEY" >&2
+                exit 1
+                """);
+        var auth = runReview("opencode", VERDICT, null);
+        assertThat(auth.failureKind()).isEqualTo(FailureKind.AUTH_REQUIRED);
+        assertThat(auth.stderr()).isEqualTo("401 Unauthorized: invalid API key [credential redacted]\n");
+
+        install("opencode", """
+                printf 'diagnostic for %s\\n' "$OPENAI_API_KEY" >&2
+                printf '%s\\n' "$STEAM_TEST_REPLY"
+                """);
+        var tainted = runReview("opencode", VERDICT, null);
+        assertThat(tainted.isSuccess()).isTrue();
+        assertThat(tainted.stderr()).isEqualTo("diagnostic for [credential redacted]\n");
+        assertThatThrownBy(() -> ReviewVerdict.parseStrict(tainted.stdout()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static AgentSpec openCodeProfile(List<String> argv, String flag, String defaultModel, List<String> extraArgs) {
+        return new AgentSpec("opencode-team", "OpenCode team", "custom-vendor", "opencode",
+                argv, argv, List.of("--version"), flag, defaultModel, Map.of(), List.of(), true,
+                null, null, null, null, AgentSpec.EnvScrub.DEFAULT, Map.of(), extraArgs);
+    }
+
+    private void assertOpenAiKey(AgentSpec spec, String roleModel, boolean expected) {
+        ExecutionResult result = run(spec, TaskPhase.CODE, "prompt", roleModel, HOST, null);
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.stdout()).isEqualTo(expected ? "key present\n" : "key absent\n");
     }
 
     private AgentRegistry registry() {
@@ -162,9 +305,13 @@ class GrokAndOpenCodeTest {
     private ExecutionResult runReview(String id, String reply, List<String> live) {
         Map<String, String> env = new HashMap<>(HOST);
         env.put("STEAM_TEST_REPLY", reply);
-        AgentRegistry registry = registry();
-        return new CliRunner(registry, env).execute(registry.findSpec(id).orElseThrow(),
-                TaskPhase.REVIEW, "review this diff", dir, false, "opencode".equals(id) ? "openai/example-model" : null,
+        return run(registry().findSpec(id).orElseThrow(), TaskPhase.REVIEW, "review this diff",
+                "opencode".equals(id) ? "openai/example-model" : null, env, live);
+    }
+
+    private ExecutionResult run(AgentSpec spec, TaskPhase phase, String prompt, String model,
+                                Map<String, String> env, List<String> live) {
+        return new CliRunner(registry(), env).execute(spec, phase, prompt, dir, phase == TaskPhase.CODE, model,
                 Duration.ofSeconds(5), live == null ? null : live::add);
     }
 }

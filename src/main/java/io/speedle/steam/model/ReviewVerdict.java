@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import io.speedle.steam.util.CredentialRedaction;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -56,6 +57,9 @@ public record ReviewVerdict(
     public static ReviewVerdict parseStrict(String reply) {
         if (reply == null || reply.isBlank()) {
             throw new IllegalArgumentException("审查输出为空，缺少明确结论");
+        }
+        if (reply.contains(CredentialRedaction.MARKER)) {
+            throw new IllegalArgumentException("审查输出含已遮盖的凭证，无法验证结论");
         }
         JsonNode root;
         try {

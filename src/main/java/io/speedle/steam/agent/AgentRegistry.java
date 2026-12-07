@@ -146,7 +146,7 @@ public final class AgentRegistry {
                 tasks.add(() -> {
                     Optional<Path> path = resolveExecutable(spec);
                     CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
-                    String version = path.map(p -> probeVersion(p, spec)).orElse("");
+                    String version = path.map(p -> probeVersion(p, spec, Map.of())).orElse("");
                     return new AgentHealth(
                             spec,
                             path.map(Path::toString).orElse(null),
@@ -167,7 +167,8 @@ public final class AgentRegistry {
         }
     }
 
-    private static String probeVersion(Path binary, AgentSpec spec) {
+    // Extra environment is a test seam for exercising the probe with synthetic credentials.
+    static String probeVersion(Path binary, AgentSpec spec, Map<String, String> extraBaseEnv) {
         List<String> cmd = new ArrayList<>();
         cmd.add(binary.toString());
         List<String> versionArgs = spec.versionArgs();
@@ -176,7 +177,8 @@ public final class AgentRegistry {
         ExecutorService io = Executors.newVirtualThreadPerTaskExecutor();
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
-            if (IsolationPolicy.hasScopedCredentials(spec)) {
+            pb.environment().putAll(extraBaseEnv);
+            if (IsolationPolicy.CredentialScope.resolve(spec, binary) != IsolationPolicy.CredentialScope.UNSCOPED) {
                 IsolationPolicy.scrubScopedCredentials(pb.environment(), List.of());
             } else {
                 ChildEnvironment.scrub(pb);

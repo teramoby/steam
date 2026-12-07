@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.AgentSpec.EnvScrub;
 import io.speedle.steam.util.ChildEnvironment;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -226,8 +227,34 @@ public final class IsolationPolicy {
         io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, effectiveEnv));
     }
 
-    static boolean hasScopedCredentials(AgentSpec spec) {
-        return spec != null && ("grok".equals(spec.id()) || "opencode".equals(spec.id()));
+    enum CredentialScope {
+        UNSCOPED, GROK, OPENCODE, NO_KEYS;
+
+        private static CredentialScope recognized(String name) {
+            return switch (name) {
+                case "grok" -> GROK;
+                case "opencode" -> OPENCODE;
+                default -> UNSCOPED;
+            };
+        }
+
+        static CredentialScope resolve(AgentSpec spec, Path binary) {
+            CredentialScope id = recognized(spec == null || spec.id() == null
+                    ? "" : spec.id().trim().toLowerCase(Locale.ROOT));
+            CredentialScope executable = recognized(executableBasename(binary == null
+                    ? (spec == null ? null : spec.executable()) : binary.toString()));
+            if (id == UNSCOPED) return executable;
+            // Built-in IDs keep their boundary even when configured to use a differently named wrapper.
+            return executable == UNSCOPED || executable == id ? id : NO_KEYS;
+        }
+
+        List<String> keys() {
+            return switch (this) {
+                case GROK -> BuiltInAgents.passEnvFor("grok");
+                case OPENCODE -> BuiltInAgents.passEnvFor("opencode");
+                default -> List.of();
+            };
+        }
     }
 
     /** Fixed provider scope, enforced after profile env injection and independent of worker opt-outs. */

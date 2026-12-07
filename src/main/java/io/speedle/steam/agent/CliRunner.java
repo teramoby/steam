@@ -1,7 +1,9 @@
 package io.speedle.steam.agent;
 
+import io.speedle.steam.agent.IsolationPolicy.CredentialScope;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.util.ChildEnvironment;
+import io.speedle.steam.util.CredentialRedaction;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
 import io.speedle.steam.model.ModelOptions;
@@ -36,6 +38,8 @@ import java.util.stream.Collectors;
  */
 public class CliRunner {
     private static final Pattern ANSI_CSI = Pattern.compile("\\u001B\\[[0-?]*[ -/]*[@-~]");
+    private static final Pattern OPENAI_MODEL = Pattern.compile("openai/[^\\s\\p{Cntrl}]+",
+            Pattern.UNICODE_CHARACTER_CLASS);
     private static final String PROMPT_TOKEN = "{prompt}";
     private static final ThreadLocal<InboxAccess> PENDING_INBOX = new ThreadLocal<>();
 
@@ -175,6 +179,7 @@ public class CliRunner {
             );
         }
 
+        CredentialScope scope = CredentialScope.resolve(spec, resolved.get());
         boolean worker = IsolationPolicy.isWorker(phase, allowWrite);
         // The ACK capability belongs only to the owning task's writeable CODE worker.
         InboxAccess taskInbox = worker && allowWrite && phase == TaskPhase.CODE ? inbox : null;
@@ -191,8 +196,8 @@ public class CliRunner {
                 home, xdg) : null;
 
         boolean usesPromptArg = template.contains(PROMPT_TOKEN);
-        List<String> cmd = buildCommand(resolved.get(), template, extraArgs, selection.tokens(), nativeDeny,
-                effectivePrompt);
+        // Keep the prompt slot out of option parsing, even if the prompt itself looks like a flag.
+        List<String> cmd = buildCommand(resolved.get(), template, extraArgs, selection.tokens(), nativeDeny, null);
         int denyInsertAt = 1 + firstOptionIndex(template) + extraArgs.size() + selection.tokens().size()
                 + nativeDeny.size();
         final String stdinPrompt = effectivePrompt;
@@ -203,6 +208,7 @@ public class CliRunner {
         Path policyFile = null;
         ExecutorService ioPool = Executors.newVirtualThreadPerTaskExecutor();
         Future<?> stdinWriter = null;
+        List<String> providerSecrets = List.of();
         try {
             if (!selection.dshConfig().isEmpty()) {
                 dshPatch = Files.createTempFile("steam-dsh-", ".patch.yml");
@@ -214,6 +220,18 @@ public class CliRunner {
                 Files.writeString(policyFile, policyToml, StandardCharsets.UTF_8);
                 cmd.addAll(denyInsertAt, List.of("--policy", policyFile.toString()));
             }
+            boolean openAiSelected = false;
+            if (scope == CredentialScope.OPENCODE) {
+                int promptAt = cmd.indexOf(null);
+                // End OpenCode's option parsing before substituting the literal prompt.
+                if (promptAt >= 0 && !cmd.subList(1, promptAt).contains("--")) {
+                    cmd.add(promptAt, "--");
+                }
+                openAiSelected = selectsOpenAiModel(cmd);
+            }
+            if (usesPromptArg) {
+                cmd.replaceAll(arg -> arg == null ? stdinPrompt : arg);
+            }
             ProcessBuilder pb = new ProcessBuilder(cmd);
             if (workingDirectory != null) {
                 pb.directory(workingDirectory.toFile());
@@ -221,12 +239,12 @@ public class CliRunner {
             if (!extraBaseEnv.isEmpty()) {
                 pb.environment().putAll(extraBaseEnv);
             }
-            String model = options == null || options.model() == null ? spec.defaultModel() : options.model();
-            prepareEnvironment(pb.environment(), worker ? spec : null, spec, home, model);
-            List<String> providerSecrets = IsolationPolicy.hasScopedCredentials(spec)
-                    ? BuiltInAgents.passEnvFor(spec.id()).stream().map(pb.environment()::get)
-                            .filter(value -> value != null && !value.isBlank()).toList()
-                    : List.of();
+            prepareEnvironment(pb.environment(), worker ? spec : null, spec, home, scope, openAiSelected);
+            List<String> secrets = scope.keys().stream().map(pb.environment()::get)
+                    .filter(value -> value != null && !value.isBlank())
+                    .flatMap(value -> java.util.stream.Stream.of(value, stripAnsi(value)))
+                    .filter(value -> !value.isBlank()).distinct().toList();
+            providerSecrets = secrets;
             String ackSecret = taskInbox == null ? null : taskInbox.ackSecret();
             if (ackSecret != null && !ackSecret.isBlank()) {
                 // Set last, after scrubbing and profile injection removed every reserved name.
@@ -252,14 +270,14 @@ public class CliRunner {
             StreamCapture stdoutCapture = new StreamCapture();
             StreamCapture stderrCapture = new StreamCapture();
             Future<String> stdoutReader = ioPool.submit(() ->
-                    streamLines(procRef.getInputStream(), lastActivityNanos, stdoutCapture, providerSecrets, line -> {
+                    streamLines(procRef.getInputStream(), lastActivityNanos, stdoutCapture, secrets, line -> {
                         if (liveLineListener != null) {
                             liveLineListener.accept("[" + spec.id() + "] " + stripAnsi(line));
                         }
                     }));
 
             Future<String> stderrReader = ioPool.submit(() ->
-                    streamLines(procRef.getErrorStream(), lastActivityNanos, stderrCapture, providerSecrets, null));
+                    streamLines(procRef.getErrorStream(), lastActivityNanos, stderrCapture, secrets, null));
 
             long timeoutMillis = timeout != null ? Math.max(1000L, timeout.toMillis()) : 300_000L;
             WaitOutcome outcome = waitForExit(process, timeoutMillis, stallTimeout, lastActivityNanos);
@@ -272,19 +290,19 @@ public class CliRunner {
             // Readers run alongside the process, so the pipe cannot fill and deadlock waitFor.
             // Bound the join so a descendant that inherited a pipe cannot hang the caller forever.
             // After an interrupt the second join returns its capture at once instead of waiting.
-            String rawOut = stripAnsi(awaitReader(stdoutReader, stdoutCapture, 15));
-            String rawErr = stripAnsi(awaitReader(stderrReader, stderrCapture, 15));
+            String safeOut = stripAnsi(awaitReader(stdoutReader, stdoutCapture, 15));
+            String safeErr = stripAnsi(awaitReader(stderrReader, stderrCapture, 15));
             boolean interrupted = Thread.currentThread().isInterrupted();
             if (!finished && interrupted) {
                 return cancelled(spec, phase, startNanos, "Interrupted");
             }
             if (outcome == WaitOutcome.STALLED) {
-                rawErr += "Subprocess stalled (no output for " + stallTimeout.toMillis() + " ms)\n";
+                safeErr += "Subprocess stalled (no output for " + stallTimeout.toMillis() + " ms)\n";
             }
             int exitCode = finished ? process.exitValue() : 124;
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
-            FailureClassifier.Classification cls = FailureClassifier.classify(exitCode, rawOut, rawErr, !finished);
+            FailureClassifier.Classification cls = FailureClassifier.classify(exitCode, safeOut, safeErr, !finished);
             // An interrupt during post-exit pipe drain cancels the run, except when the exited
             // process reported a cooldown-eligible provider error: that result is kept (with the
             // interrupt flag still set) so the caller can record the cooldown before stopping.
@@ -292,8 +310,14 @@ public class CliRunner {
                 return cancelled(spec, phase, startNanos, "Interrupted");
             }
             boolean modelUnavailable = cls.kind() == FailureKind.MODEL_UNAVAILABLE;
-            String publicOut = modelUnavailable ? "" : rawOut;
-            String publicErr = modelUnavailable ? modelUnavailableMessage(spec, options) : rawErr;
+            String publicOut = modelUnavailable ? "" : safeOut;
+            String publicErr = modelUnavailable ? CredentialRedaction.mask(modelUnavailableMessage(spec, options), secrets)
+                    : safeErr;
+            if (!secrets.isEmpty() && safeErr.contains(CredentialRedaction.MARKER)
+                    && !publicOut.contains(CredentialRedaction.MARKER)) {
+                // Strict verifiers consume stdout only. An echo on stderr also taints the reply.
+                publicOut += "\n" + CredentialRedaction.MARKER + "\n";
+            }
             return new ExecutionResult(
                     spec.id(),
                     spec.vendor(),
@@ -319,7 +343,8 @@ public class CliRunner {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             return new ExecutionResult(
                     spec.id(), spec.vendor(), phase, 126, "",
-                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(),
+                    CredentialRedaction.mask(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(),
+                            providerSecrets),
                     durationMs, FailureKind.UNAVAILABLE,
                     FailureKind.UNAVAILABLE.defaultCooldownSeconds(),
                     List.of()
@@ -412,6 +437,41 @@ public class CliRunner {
         return cmd;
     }
 
+    /**
+     * Recognizes one explicit model on the OpenCode run command. Unknown flags, duplicate model
+     * selections, or arguments after the prompt leave the credential unset.
+     */
+    private static boolean selectsOpenAiModel(List<String> cmd) {
+        int promptAt = cmd.indexOf(null);
+        if (promptAt >= 0 && (promptAt != cmd.size() - 1 || !"--".equals(cmd.get(promptAt - 1)))) {
+            return false;
+        }
+        int end = promptAt < 0 ? cmd.size() : promptAt;
+        int i = 1;
+        if (i < end && "--standalone".equals(cmd.get(i))) i++;
+        if (i >= end || !"run".equals(cmd.get(i++))) return false;
+        String model = null;
+        for (; i < end; i++) {
+            String arg = cmd.get(i);
+            if ("--".equals(arg) && i == end - 1) break;
+            if ("--archived".equals(arg)) continue;
+            int equals = arg.indexOf('=');
+            String flag = equals < 0 ? arg : arg.substring(0, equals);
+            boolean modelFlag = "-m".equals(flag) || "--model".equals(flag);
+            if (!modelFlag && !List.of("--agent", "--format", "--variant", "--title", "--dir").contains(flag)) {
+                return false;
+            }
+            if (equals < 0 && ++i >= end) return false;
+            String value = equals >= 0 ? arg.substring(equals + 1) : cmd.get(i);
+            if (value.isBlank() || value.startsWith("-")) return false;
+            if (modelFlag) {
+                if (model != null) return false;
+                model = value;
+            }
+        }
+        return model != null && OPENAI_MODEL.matcher(model).matches();
+    }
+
     private static String modelUnavailableMessage(AgentSpec spec, ModelOptions options) {
         String model = firstNonBlank(
                 options == null ? null : options.model(),
@@ -473,20 +533,21 @@ public class CliRunner {
     /**
      * {@code workerSpec} non-null applies worker-mode credential scrubbing for that agent;
      * {@code profileSpec} non-null applies its per-profile {@code env} after scrubbing.
-     * Only provider mode flags from the profile affect scrubbing. Neither path can
+     * Only provider mode flags from the profile affect generic worker scrubbing. Neither path can
      * re-introduce {@code DEEPSEEK_API_KEY}.
      */
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
                                    String home) {
         AgentSpec spec = profileSpec == null ? workerSpec : profileSpec;
-        prepareEnvironment(env, workerSpec, profileSpec, home, spec == null ? null : spec.defaultModel());
+        prepareEnvironment(env, workerSpec, profileSpec, home, CredentialScope.resolve(spec, null), false);
     }
 
     static void prepareEnvironment(Map<String, String> env, AgentSpec workerSpec, AgentSpec profileSpec,
-                                   String home, String model) {
+                                   String home, CredentialScope scope, boolean openAiSelected) {
         env.put("GIT_TERMINAL_PROMPT", "0");
         env.put("NO_COLOR", "1");
-        if (workerSpec == null) {
+        // The fixed provider scrub below supersedes the generic worker pass list for scoped CLIs.
+        if (workerSpec == null || scope != CredentialScope.UNSCOPED) {
             ChildEnvironment.scrub(env);
         } else {
             IsolationPolicy.scrubWorkerEnvironment(workerSpec, env,
@@ -525,11 +586,8 @@ public class CliRunner {
         // Unconditional: no pass-through rule, envScrub=OFF or profile entry keeps a reserved name.
         env.keySet().removeIf(ChildEnvironment::isReserved);
         AgentSpec spec = profileSpec == null ? workerSpec : profileSpec;
-        if (IsolationPolicy.hasScopedCredentials(spec)) {
-            List<String> allowed = BuiltInAgents.passEnvFor(spec.id());
-            if ("opencode".equals(spec.id()) && (model == null || !model.strip().startsWith("openai/"))) {
-                allowed = List.of();
-            }
+        if (scope != CredentialScope.UNSCOPED) {
+            List<String> allowed = scope == CredentialScope.OPENCODE && !openAiSelected ? List.of() : scope.keys();
             if (spec.passEnv() != null) {
                 allowed = allowed.stream().filter(name -> spec.passEnv().stream()
                         .anyMatch(rule -> ChildEnvironment.matches(rule, name))).toList();
@@ -614,13 +672,7 @@ public class CliRunner {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (!providerSecrets.isEmpty()) {
-                    String plain = stripAnsi(line);
-                    if (providerSecrets.stream().anyMatch(plain::contains)) {
-                        // Don't repair a potentially malformed verdict by removing just the secret.
-                        line = "[credential redacted]";
-                    }
-                }
+                if (!providerSecrets.isEmpty()) line = CredentialRedaction.mask(stripAnsi(line), providerSecrets);
                 capture.appendLine(line);
                 if (listener != null) {
                     listener.accept(line);

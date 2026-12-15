@@ -44,7 +44,7 @@ public class CliRunner {
     // Only options with known arity that preserve the local run and message semantics.
     // In particular, --attach and --command are not ordinary options for this invocation.
     private static final Set<String> OPENCODE_RUN_SWITCHES = Set.of("--archived", "--continue", "-c",
-            "--fork", "--thinking", "--share", "--print-logs");
+            "--fork", "--thinking", "--share", "--print-logs", "--standalone");
     private static final Set<String> OPENCODE_RUN_VALUES = Set.of("--agent", "--format", "--variant",
             "--title", "--dir", "--session", "-s", "--file", "-f", "--log-level");
     private static final String PROMPT_TOKEN = "{prompt}";
@@ -271,12 +271,16 @@ public class CliRunner {
                 pb.environment().putAll(extraBaseEnv);
             }
             prepareEnvironment(pb.environment(), worker ? spec : null, spec, home, scope, openAiSelected);
-            List<String> secrets = scope.keys().stream().map(pb.environment()::get)
+            String ackSecret = taskInbox == null ? null : taskInbox.ackSecret();
+            List<String> candidates = new ArrayList<>(scope.keys().stream().map(pb.environment()::get).toList());
+            // Every credential-shaped value that survived scrubbing, including profile-injected ones.
+            candidates.addAll(ChildEnvironment.secretValues(pb.environment()));
+            candidates.add(ackSecret);
+            List<String> secrets = candidates.stream()
                     .filter(value -> value != null && !value.isBlank())
                     .flatMap(value -> java.util.stream.Stream.of(value, stripAnsi(value)))
                     .filter(value -> !value.isBlank()).distinct().toList();
             providerSecrets = secrets;
-            String ackSecret = taskInbox == null ? null : taskInbox.ackSecret();
             if (ackSecret != null && !ackSecret.isBlank()) {
                 // Set last, after scrubbing and profile injection removed every reserved name.
                 pb.environment().put(ChildEnvironment.INBOX_ACK_SECRET, ackSecret);
@@ -490,6 +494,39 @@ public class CliRunner {
     private record OpenCodeModel(boolean passKey, String error) {}
 
     /**
+     * Static check of a saved OpenCode profile's argv, using the same parser as execution (default
+     * model, no override). Returns an error message, or null when usable or not an OpenCode agent.
+     */
+    static String openCodeConfigurationError(AgentSpec spec, Path binary) {
+        if (CredentialScope.resolve(spec, binary) != CredentialScope.OPENCODE) return null;
+        try {
+            ProviderArguments selection = ProviderArguments.forOptions(spec, ModelOptions.EMPTY);
+            for (List<String> raw : List.of(spec.readOnlyArgs(), spec.writeArgs())) {
+                // An unused template may be absent; a role override can still supply a run.
+                if (raw == null || raw.isEmpty()) continue;
+                List<String> template = ProviderArguments.forTemplate(spec, raw, ModelOptions.EMPTY);
+                List<String> cmd = buildCommand(Path.of(spec.executable() == null ? "opencode" : spec.executable()),
+                        template, expandExtraArgs(spec, System.getProperty("user.home")),
+                        selection.tokens(), List.of(), null);
+                int promptAt = cmd.indexOf(null);
+                if (promptAt >= 0 && !cmd.subList(1, promptAt).contains("--")) {
+                    cmd.add(promptAt, "--");
+                }
+                normalizeOpenCodeShortOptions(cmd);
+                // Model-specific outcomes (missing, invalid or duplicate selectors) depend on the
+                // default model or a role override, so even with an OpenAI selector only the
+                // structure no override can repair is checked: prompt position, run delimiting,
+                // option arity and unknown flags.
+                String error = openCodeModel(cmd, null, false).error();
+                if (error != null) return "Agent '" + spec.id() + "': " + error;
+            }
+        } catch (IllegalArgumentException e) {
+            return "Agent '" + spec.id() + "': " + e.getMessage();
+        }
+        return null;
+    }
+
+    /**
      * OpenCode's parser rejects attached short values (-fvalue, -mvalue, -svalue). Split them into
      * the separated form before validation so the child receives valid argv.
      */
@@ -513,7 +550,7 @@ public class CliRunner {
             }
             OpenCodeOption option = openCodeOption(arg);
             String flag = option.flag();
-            if (OPENCODE_RUN_SWITCHES.contains(flag) && option.isSwitch()) continue;
+            if (option.isRunSwitch()) continue;
             if ("--worktree".equals(flag) || "-w".equals(flag)) {
                 if (option.inline() == null && i + 1 < end && isUsableSeparatedValue(cmd.get(i + 1))) i++;
                 continue;
@@ -531,9 +568,17 @@ public class CliRunner {
 
     /** Validate the assembled argv with the literal prompt still represented by its null slot. */
     private static OpenCodeModel openCodeModel(List<String> cmd, String configuredModel) {
+        return openCodeModel(cmd, configuredModel, true);
+    }
+
+    /**
+     * With {@code detectOpenAi} false, an OpenAI selector is treated like any other model, so only
+     * structural checks that do not depend on the selected model apply.
+     */
+    private static OpenCodeModel openCodeModel(List<String> cmd, String configuredModel, boolean detectOpenAi) {
         int promptAt = cmd.indexOf(null);
         boolean configuredOpenAi = hasOpenAiPrefix(configuredModel);
-        boolean explicitOpenAi = configuredOpenAi || hasOpenAiSelector(cmd, promptAt);
+        boolean explicitOpenAi = configuredOpenAi || (detectOpenAi && hasOpenAiSelector(cmd, promptAt));
         boolean requireBoundary = promptAt >= 0;
         if (requireBoundary && promptAt != cmd.size() - 1) {
             boolean modelAfterPrompt = cmd.subList(promptAt + 1, cmd.size()).stream()
@@ -565,7 +610,7 @@ public class CliRunner {
             OpenCodeOption option = openCodeOption(arg);
             String flag = option.flag();
             String inline = option.inline();
-            if (OPENCODE_RUN_SWITCHES.contains(flag) && option.isSwitch()) {
+            if (option.isRunSwitch()) {
                 continue;
             }
             // An optional worktree name is consumed only when it is a plain value, never a flag,
@@ -634,6 +679,12 @@ public class CliRunner {
     private record OpenCodeOption(String flag, String inline) {
         boolean isSwitch() {
             return inline == null || "true".equals(inline) || "false".equals(inline);
+        }
+
+        /** A known run switch; --standalone is accepted only bare, matching the pre-run handling. */
+        boolean isRunSwitch() {
+            if (!OPENCODE_RUN_SWITCHES.contains(flag)) return false;
+            return "--standalone".equals(flag) ? inline == null : isSwitch();
         }
     }
 

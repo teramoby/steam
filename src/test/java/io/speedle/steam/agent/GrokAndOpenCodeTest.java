@@ -286,6 +286,19 @@ class GrokAndOpenCodeTest {
                 "{prompt}"), null, null, List.of()), null, "ambiguous OpenCode run arguments");
         assertConfigurationError(openCodeProfile(List.of("run", "--attach", "http://localhost:4096",
                 "-mopenai/example", "{prompt}"), null, null, List.of()), null, "ambiguous OpenCode run arguments");
+        // After run, --standalone is accepted only bare, like the pre-run handling; other booleans keep =false.
+        assertConfigurationError(openCodeProfile(defaults, "-m", "openai/example", List.of("--standalone=false")),
+                null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(defaults, null, null, List.of("--standalone=false")),
+                null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(List.of("run", "--standalone=false", "--archived", "{prompt}"),
+                null, null, List.of()), null, "ambiguous OpenCode run arguments");
+        assertConfigurationError(openCodeProfile(List.of("run", "--standalone=true", "-mopenai/example", "{prompt}"),
+                null, null, List.of()), null, "ambiguous OpenCode run arguments");
+        assertThat(CliRunner.openCodeConfigurationError(openCodeProfile(List.of("run", "--standalone=false",
+                "{prompt}"), null, null, List.of()), dir.resolve("opencode"))).contains("ambiguous OpenCode run arguments");
+        assertThat(CliRunner.openCodeConfigurationError(openCodeProfile(List.of("run", "--standalone",
+                "--archived=false", "{prompt}"), null, null, List.of()), dir.resolve("opencode"))).isNull();
         assertThat(dir.resolve("opencode.started")).doesNotExist();
     }
 
@@ -473,6 +486,187 @@ class GrokAndOpenCodeTest {
             assertThat(result.stdout()).isEqualTo("normal payload\n");
             assertThat(result.stderr()).isEqualTo("diagnostic for [credential redacted]\n");
         }
+    }
+
+    @Test
+    void openCodeAcceptsStandaloneAfterRunWithAndWithoutOpenAiCredentials() throws IOException {
+        install("opencode", """
+                if [ -n "$OPENAI_API_KEY" ]; then printf 'key present\\n'; else printf 'key absent\\n'; fi
+                printf '<%s>\\n' "$@"
+                """);
+        ExecutionResult plain = run(openCodeProfile(List.of("run", "--standalone", "--agent", "plan", "{prompt}"),
+                null, null, List.of()), TaskPhase.REVIEW, "p", null, HOST, null);
+        assertThat(plain.stdout().lines()).containsExactly("key absent", "<run>", "<--standalone>", "<--agent>",
+                "<plan>", "<-->", "<p>");
+        ExecutionResult openAi = run(openCodeProfile(List.of("run", "--standalone", "{prompt}"),
+                "-m", "openai/example", List.of()), TaskPhase.REVIEW, "p", null, HOST, null);
+        assertThat(openAi.stdout().lines()).containsExactly("key present", "<run>", "<-m>", "<openai/example>",
+                "<--standalone>", "<-->", "<p>");
+        ExecutionResult role = run(openCodeProfile(List.of("--standalone", "run", "--standalone", "{prompt}"),
+                "-m", null, List.of()), TaskPhase.REVIEW, "p", "openai/role", HOST, null);
+        assertThat(role.stdout().lines()).startsWith("key present");
+        // Still fail-closed: a value-taking neighbour or a trailing option after the prompt is rejected.
+        assertConfigurationError(openCodeProfile(List.of("run", "--standalone", "{prompt}", "--format=json"),
+                null, null, List.of()), null, "keep the OpenCode prompt last");
+    }
+
+    @Test
+    void healthCheckReportsUnsafeSavedOpenCodeArgvButNotModelOverridesOrWrappers() throws IOException {
+        install("opencode", "printf 'v1\\n'\n");
+        AgentSpec bad = openCodeProfile(List.of("run", "{prompt}", "--format=json"), null, null, List.of());
+        AgentSpec badModel = openCodeProfile(List.of("run", "--unknown", "{prompt}"), null, null, List.of());
+        AgentSpec good = openCodeProfile(List.of("--standalone", "run", "--standalone", "--agent", "plan", "{prompt}"),
+                "-m", "anthropic/x", List.of());
+        AgentSpec wrapperModel = openCodeProfile(List.of("run", "{prompt}"), "-m", "openai/example", List.of());
+        for (AgentSpec spec : List.of(bad, badModel)) {
+            var health = new AgentRegistry(new CooldownStore(dir.resolve("c1.json")), List.of(spec), List.of(dir))
+                    .inspectFast().getFirst();
+            assertThat(health.configurationError()).isNotNull();
+            assertThat(health.isHealthy(Instant.now().getEpochSecond())).isFalse();
+        }
+        AgentSpec unusedAbsent = new AgentSpec("opencode", "OpenCode", "custom-vendor", "opencode",
+                List.of(), List.of("run", "{prompt}"), List.of("--version"), "-m", "openai/example",
+                Map.of(), List.of(), true);
+        AgentSpec overridable = openCodeProfile(List.of("run", "-m", "openai/fixed", "{prompt}"),
+                "-m", "openai/example", List.of());
+        for (AgentSpec spec : List.of(good, wrapperModel, unusedAbsent, overridable)) {
+            var health = new AgentRegistry(new CooldownStore(dir.resolve("c2.json")), List.of(spec), List.of(dir))
+                    .inspectFast().getFirst();
+            assertThat(health.configurationError()).isNull();
+        }
+    }
+
+    @Test
+    void healthCheckReportsDefinitiveTemplateErrorsEvenWithAnOpenAiDefaultModel() throws IOException {
+        install("opencode", "printf 'v1\\n'\n");
+        AgentSpec promptInMiddle = openCodeProfile(List.of("run", "{prompt}", "--format=json"),
+                "-m", "openai/example", List.of());
+        AgentSpec unknownFlag = openCodeProfile(List.of("run", "--unknown", "{prompt}"),
+                "-m", "openai/example", List.of());
+        AgentSpec fixedSelector = openCodeProfile(List.of("run", "-m", "openai/fixed", "{prompt}", "--format=json"),
+                null, null, List.of());
+        for (AgentSpec spec : List.of(promptInMiddle, unknownFlag, fixedSelector)) {
+            var health = new AgentRegistry(new CooldownStore(dir.resolve("c3.json")), List.of(spec), List.of(dir))
+                    .inspectFast().getFirst();
+            assertThat(health.configurationError()).contains(spec.id());
+            assertThat(health.isHealthy(Instant.now().getEpochSecond())).isFalse();
+        }
+        assertThat(CliRunner.openCodeConfigurationError(promptInMiddle, dir.resolve("opencode")))
+                .contains("keep the OpenCode prompt last");
+        assertThat(CliRunner.openCodeConfigurationError(unknownFlag, dir.resolve("opencode")))
+                .contains("ambiguous OpenCode run arguments");
+
+        // Default-model outcomes a role override can address stay healthy.
+        AgentSpec bogusDefault = openCodeProfile(List.of("run", "-m", "anthropic/template", "{prompt}"),
+                null, "openai/bogus-default", List.of());
+        AgentSpec unusedEmpty = new AgentSpec("opencode", "OpenCode", "custom-vendor", "opencode",
+                List.of("run", "{prompt}"), List.of(), List.of("--version"), "-m", "openai/example",
+                Map.of(), List.of(), true);
+        for (AgentSpec spec : List.of(bogusDefault, unusedEmpty)) {
+            assertThat(CliRunner.openCodeConfigurationError(spec, dir.resolve("opencode"))).isNull();
+        }
+        AgentSpec overridable = openCodeProfile(List.of("run", "{prompt}"), "-m", "openai/example", List.of());
+        assertThat(CliRunner.openCodeConfigurationError(overridable, dir.resolve("opencode"))).isNull();
+        ExecutionResult role = run(overridable, TaskPhase.REVIEW, "p", "openai/role", HOST, null);
+        assertThat(role.isSuccess()).isTrue();
+    }
+
+    @Test
+    void onlySpecificTokenSettingSuffixesAreExemptFromSecretMasking() {
+        for (String setting : List.of("STEAM_MAX_TOKENS", "MAX_TOKENS", "OPENAI_MIN_TOKENS", "LLM_TOKEN_COUNT",
+                "PROFILE_TOKEN_LIMIT", "CACHE_TOKEN_ENABLED", "PROFILE_TOKENS_DISABLED", "TOKEN_BUDGET",
+                "GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG", "SAFE_SETTING_PATH", "AWS_REGION")) {
+            assertThat(io.speedle.steam.util.ChildEnvironment.isSecretValueName(setting)).as(setting).isFalse();
+        }
+        for (String secret : List.of("MAX_API_KEY", "MAX_SERVICE_TOKEN", "MAX_PASSWORD", "SERVICE_TOKENS",
+                "LIMIT_SECRET", "COUNT_ACCESS_KEY", "ENABLED_AUTH_TOKEN", "TOTAL_CREDENTIALS", "NUM_PASSWORD",
+                "MAX_TOKENS_SECRET", "PROFILE_API_KEY", "DB_PASSWORD", "GH_TOKEN")) {
+            assertThat(io.speedle.steam.util.ChildEnvironment.isSecretValueName(secret)).as(secret).isTrue();
+        }
+        Map<String, String> env = Map.of("MAX_API_KEY", "k", "MAX_SERVICE_TOKEN", "t1", "MAX_PASSWORD", "pw",
+                "SERVICE_TOKENS", "t2", "STEAM_MAX_TOKENS", "4096", "LLM_TOKEN_COUNT", "12");
+        assertThat(io.speedle.steam.util.ChildEnvironment.secretValues(env))
+                .containsExactlyInAnyOrder("k", "t1", "pw", "t2");
+    }
+
+    @Test
+    void numericThinkingAndOutputTokenSettingsAreNotMaskedInCliOutput() throws IOException {
+        for (String setting : List.of("MAX_THINKING_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "MODEL_INPUT_TOKENS",
+                "LLM_CONTEXT_TOKENS", "THINKING_TOKENS")) {
+            assertThat(io.speedle.steam.util.ChildEnvironment.isSecretValueName(setting)).as(setting).isFalse();
+        }
+        for (String secret : List.of("SERVICE_TOKENS", "THINKING_TOKENS_SECRET", "OUTPUT_TOKEN_SECRET",
+                "INPUT_API_KEY", "CONTEXT_PASSWORD")) {
+            assertThat(io.speedle.steam.util.ChildEnvironment.isSecretValueName(secret)).as(secret).isTrue();
+        }
+        install("custom-cli", "printf 'think=%s out=%s p=%s v=%s n=0 10\\n' \"$MAX_THINKING_TOKENS\" "
+                + "\"$CLAUDE_CODE_MAX_OUTPUT_TOKENS\" \"$DB_PASSWORD\" \"$SERVICE_TOKENS\"\n");
+        Map<String, String> env = Map.of("MAX_THINKING_TOKENS", "0", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "1000",
+                "DB_PASSWORD", "pw", "SERVICE_TOKENS", "s1");
+        AgentSpec spec = new AgentSpec("custom-cli", "Custom", "custom-vendor", "custom-cli",
+                List.of("{prompt}"), List.of("{prompt}"), List.of("--version"), null, null, Map.of(), List.of(),
+                true, null, null, null, null, AgentSpec.EnvScrub.OFF, Map.of(), List.of());
+        ExecutionResult result = run(spec, TaskPhase.PLAN, "p", null, env, null);
+        assertThat(result.stdout()).isEqualTo("think=0 out=1000 p=[credential redacted] "
+                + "v=[credential redacted] n=0 10\n");
+    }
+
+    @Test
+    void unscopedCliOutputMasksShortSecretsButNotNumericSettings() throws IOException {
+        install("custom-cli", "printf 'k=%s p=%s max=%s t=%s\\n' \"$PROFILE_API_KEY\" \"$DB_PASSWORD\" "
+                + "\"$STEAM_MAX_TOKENS\" \"$GOOGLE_APPLICATION_CREDENTIALS\"\n");
+        Map<String, String> env = Map.of("PROFILE_API_KEY", "k3y", "DB_PASSWORD", "pw",
+                "STEAM_MAX_TOKENS", "4096", "GOOGLE_APPLICATION_CREDENTIALS", "/opt/creds.json");
+        AgentSpec spec = new AgentSpec("custom-cli", "Custom", "custom-vendor", "custom-cli",
+                List.of("{prompt}"), List.of("{prompt}"), List.of("--version"), null, null, Map.of(), List.of(),
+                true, null, null, null, null, AgentSpec.EnvScrub.OFF, Map.of(), List.of());
+        ExecutionResult result = run(spec, TaskPhase.PLAN, "p", null, env, null);
+        assertThat(result.stdout()).isEqualTo(
+                "k=[credential redacted] p=[credential redacted] max=4096 t=/opt/creds.json\n");
+    }
+
+    @Test
+    void unscopedCliOutputMasksEveryCredentialShapedChildEnvironmentValueButNotOrdinarySettings() throws IOException {
+        install("custom-cli", """
+                printf 'out key=%s tok=%s region=%s path=%s creds=%s ack=%s\\n' "$ANTHROPIC_API_KEY" \\
+                    "$PROFILE_SERVICE_TOKEN" "$AWS_REGION" "$SAFE_SETTING_PATH" "$GOOGLE_APPLICATION_CREDENTIALS" \\
+                    "$STEAM_INBOX_ACK_SECRET"
+                printf 'ansi \\033[31m%s\\033[0m\\n' "$ANTHROPIC_API_KEY"
+                printf 'err key=%s model=%s\\n' "$ANTHROPIC_API_KEY" "$MODEL_NAME" >&2
+                """);
+        String key = "synthetic-anthropic-secret";
+        String token = "synthetic-profile-token";
+        String ack = "synthetic-ack-secret-value";
+        Map<String, String> env = Map.of("ANTHROPIC_API_KEY", key, "AWS_REGION", "us-east-1",
+                "SAFE_SETTING_PATH", "/opt/settings", "GOOGLE_APPLICATION_CREDENTIALS", "/opt/creds.json",
+                "MODEL_NAME", "claude-example-model");
+        AgentSpec spec = new AgentSpec("custom-cli", "Custom", "custom-vendor", "custom-cli",
+                List.of("{prompt}"), List.of("{prompt}"), List.of("--version"), null, null, Map.of(), List.of(),
+                true, null, null, null, null, AgentSpec.EnvScrub.OFF, Map.of("PROFILE_SERVICE_TOKEN", token),
+                List.of());
+        List<String> live = new ArrayList<>();
+        ExecutionResult plan = run(spec, TaskPhase.PLAN, "p", null, env, live);
+        assertThat(plan.isSuccess()).isTrue();
+        assertThat(plan.stdout()).isEqualTo("out key=[credential redacted] tok=[credential redacted] "
+                + "region=us-east-1 path=/opt/settings creds=/opt/creds.json ack=\nansi [credential redacted]\n");
+        assertThat(plan.stderr()).isEqualTo("err key=[credential redacted] model=claude-example-model\n");
+        assertThat(String.join("\n", live)).doesNotContain(key, token).contains("region=us-east-1");
+
+        ExecutionResult code = new CliRunner(registry(), env).executeConfigured(spec, TaskPhase.CODE, "p", dir,
+                true, ModelOptions.EMPTY, Duration.ofSeconds(5), null, null,
+                new CliRunner.InboxAccess(dir.resolve("inbox"), dir.resolve("ack"), ack));
+        assertThat(code.stdout()).contains("tok=[credential redacted]").contains("ack=[credential redacted]")
+                .doesNotContain(token, ack);
+
+        // A review that echoes a credential fails closed; ordinary settings alone do not.
+        ExecutionResult echoed = run(spec, TaskPhase.REVIEW, "p", null, env, null);
+        assertThat(echoed.failureKind()).isEqualTo(FailureKind.REVIEW_OUTPUT_REDACTED);
+        assertThat(echoed.stdout()).isEmpty();
+        assertThat(echoed.stderr()).doesNotContain(key, token);
+        install("custom-cli", "printf '%s\\n' \"$AWS_REGION\"\n");
+        ExecutionResult clean = run(spec, TaskPhase.REVIEW, "p", null, env, null);
+        assertThat(clean.isSuccess()).isTrue();
+        assertThat(clean.stdout()).isEqualTo("us-east-1\n");
     }
 
     private static void assertRedactedReview(ExecutionResult result) {

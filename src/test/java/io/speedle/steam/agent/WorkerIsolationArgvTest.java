@@ -347,6 +347,9 @@ class WorkerIsolationArgvTest {
     void ackCapabilityReachesOnlyTheOwningCodeWorkerThroughItsReservedEnvironment() throws Exception {
         Path binDir = Files.createDirectories(tempDir.resolve("ack-env-bin"));
         Path script = binDir.resolve("claude");
+        String secret = "0123456789abcdef";
+        // The fixture compares the received value in-process and prints only a non-sensitive marker;
+        // the raw echo below is expected to be masked by Steam's output redaction.
         Files.writeString(script, """
                 #!/bin/sh
                 for arg in "$@"; do
@@ -355,10 +358,15 @@ class WorkerIsolationArgvTest {
                 printf 'STDIN_BEGIN\\n'
                 cat
                 printf '\\nSTDIN_END\\n'
+                if [ "${STEAM_INBOX_ACK_SECRET-}" = '@EXPECTED_ACK@' ]; then
+                  printf 'ENV_ACK_MATCH:yes\\n'
+                else
+                  printf 'ENV_ACK_MATCH:no\\n'
+                fi
                 printf 'ENV_ACK:%s\\n' "${STEAM_INBOX_ACK_SECRET:-missing}"
                 printf 'ENV_OP:%s\\n' "${STEAM_INBOX_OPERATOR_TOKEN:-missing}"
                 printf 'ENV_SEED_MARKER:%s\\n' "${STEAM_ISOLATION_SEED_MARKER:-missing}"
-                """, StandardCharsets.UTF_8);
+                """.replace("@EXPECTED_ACK@", secret), StandardCharsets.UTF_8);
         assertThat(script.toFile().setExecutable(true, false)).isTrue();
         AgentRegistry ackRegistry = new AgentRegistry(new CooldownStore(tempDir.resolve("ack-env-cd.json")),
                 BuiltInAgents.defaults(), List.of(binDir));
@@ -368,7 +376,6 @@ class WorkerIsolationArgvTest {
                 "STEAM_INBOX_ACK_SECRET", "inherited-spoof-value",
                 "STEAM_PASS_ENV", "STEAM_INBOX_*,STEAM_ISOLATION_SEED_MARKER",
                 "STEAM_ISOLATION_SEED_MARKER", "seed-marker-visible"));
-        String secret = "0123456789abcdef";
         var inbox = new CliRunner.InboxAccess(tempDir.resolve("task.inbox.md"), tempDir.resolve("task.inbox-ack.md"),
                 secret);
         assertThat(inbox.toString()).doesNotContain(secret);
@@ -377,12 +384,16 @@ class WorkerIsolationArgvTest {
         ExecutionResult code = ackRunner.executeConfigured(claude, TaskPhase.CODE, "do the task", workDir, true,
                 ModelOptions.EMPTY, TIMEOUT, null, null, inbox);
         assertThat(code.isSuccess()).as("stderr=%s", code.stderr()).isTrue();
-        assertThat(code.stdout()).contains("ENV_ACK:" + secret, "ENV_OP:missing",
+        // The owning process received exactly the synthetic capability; its raw echo is masked.
+        assertThat(code.stdout()).contains("ENV_ACK_MATCH:yes",
+                        "ENV_ACK:" + io.speedle.steam.util.CredentialRedaction.MARKER, "ENV_OP:missing",
                         "ENV_SEED_MARKER:seed-marker-visible")
-                .doesNotContain("inherited-spoof-value", "synthetic-operator-value");
+                .doesNotContain(secret, "ENV_ACK_MATCH:no", "inherited-spoof-value", "synthetic-operator-value");
+        // Neither the raw value nor a redaction marker (which would mean it was there) appears in STDIN or argv.
         assertThat(stdinOf(code.stdout())).contains("STEAM_INBOX_ACK_SECRET", "task.inbox-ack.md")
-                .doesNotContain(secret);
-        assertThat(args(code.stdout())).noneMatch(arg -> arg.contains(secret));
+                .doesNotContain(secret, io.speedle.steam.util.CredentialRedaction.MARKER);
+        assertThat(args(code.stdout())).isNotEmpty().noneMatch(arg -> arg.contains(secret)
+                || arg.contains(io.speedle.steam.util.CredentialRedaction.MARKER));
 
         // envScrub=OFF and pass-through rules still cannot keep reserved names.
         AgentSpec scrubOff = new AgentSpec("claude", "C", "v", "claude", List.of(), List.of("-p"), null, null,
@@ -397,7 +408,8 @@ class WorkerIsolationArgvTest {
         for (TaskPhase phase : List.of(TaskPhase.DESIGN, TaskPhase.REVIEW, TaskPhase.PLAN, TaskPhase.EXPLORE)) {
             ExecutionResult other = ackRunner.executeConfigured(claude, phase, "x", workDir, false,
                     ModelOptions.EMPTY, TIMEOUT, null, null, inbox);
-            assertThat(other.stdout()).as(phase.name()).contains("ENV_ACK:missing", "ENV_OP:missing")
+            assertThat(other.stdout()).as(phase.name())
+                    .contains("ENV_ACK_MATCH:no", "ENV_ACK:missing", "ENV_OP:missing")
                     .doesNotContain(secret, "task.inbox-ack.md");
         }
         ExecutionResult noInbox = ackRunner.executeConfigured(claude, TaskPhase.CODE, "x", workDir, true,

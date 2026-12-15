@@ -153,7 +153,8 @@ public final class AgentRegistry {
         CooldownEntry cd = cooldownStore.activeFor(spec.id(), now).orElse(null);
         var scope = IsolationPolicy.CredentialScope.resolve(spec, binary);
         String configurationError = scope == IsolationPolicy.CredentialScope.MISMATCH
-                ? IsolationPolicy.CredentialScope.mismatchMessage(spec, binary) : null;
+                ? IsolationPolicy.CredentialScope.mismatchMessage(spec, binary)
+                : CliRunner.openCodeConfigurationError(spec, binary);
         String version = withVersion && binary != null && configurationError == null
                 ? probeVersion(binary, spec, Map.of()) : "";
         return new AgentHealth(spec, binary == null ? null : binary.toString(),

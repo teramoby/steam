@@ -315,7 +315,7 @@ public final class FailoverExecutor {
                 trail.add(spec.id() + ":" + fk.name().toLowerCase());
             }
             lastFailure = res.withFailoverTrail(trail);
-            if (!fk.isCooldownEligible()) {
+            if (!fk.isCooldownEligible() && fk != FailureKind.CONFIGURATION_ERROR) {
                 recordWorker(trackWorker, spec.id(), false);
             }
 
@@ -325,8 +325,9 @@ public final class FailoverExecutor {
                 break;
             }
 
-            boolean modelUnavailable = fk == FailureKind.MODEL_UNAVAILABLE;
-            String modelDetail = modelUnavailable && res.stderr() != null && !res.stderr().isBlank()
+            boolean localDiagnostic = fk == FailureKind.MODEL_UNAVAILABLE || fk == FailureKind.CONFIGURATION_ERROR
+                    || fk == FailureKind.REVIEW_OUTPUT_REDACTED;
+            String detail = localDiagnostic && !res.stderr().isBlank()
                     ? res.stderr().trim() : null;
             boolean modelScopedCooldown = chained && modelsExhausted
                     && (fk == FailureKind.RATE_LIMITED || fk == FailureKind.QUOTA_EXHAUSTED);
@@ -358,10 +359,10 @@ public final class FailoverExecutor {
                 }
             } else if (fk.isFailoverEligible() && hasNext) {
                 String nextId = ranked.get(i + 1).spec().id();
-                String summary = modelDetail != null ? modelDetail : "执行异常 (" + fk + ", exit=" + res.exitCode() + ")";
+                String summary = detail != null ? detail : "执行异常 (" + fk + ", exit=" + res.exitCode() + ")";
                 ui.warn(badge, summary + " → 自动切换至 [" + nextId + "] 接力执行");
             } else {
-                String summary = modelDetail != null ? modelDetail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
+                String summary = detail != null ? detail : "执行失败 (" + fk + ", exit=" + res.exitCode() + ")";
                 ui.error(badge, summary);
             }
         }

@@ -124,6 +124,66 @@ public final class ChildEnvironment {
         return DENIED_PATTERN.matcher(n).find();
     }
 
+    /** Names whose values are secrets although the name has no credential token (or is a path). */
+    private static final Set<String> SECRET_VALUE_NAMES = Set.of(
+            DEEPSEEK_API_KEY, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN", "ARK_API_KEY",
+            "PGPASSWORD", "MYSQL_PWD", "VAULT_TOKEN", "HF_TOKEN", "PYPI_TOKEN", "TWINE_PASSWORD",
+            "CARGO_REGISTRY_TOKEN");
+
+    private static final Pattern LOCATION_SUFFIX = Pattern.compile(
+            "(_|^)(FILE|PATH|DIR|SOCK|URL|URI|HOST|ENDPOINT)$");
+
+    /** Well-known credential <em>locations</em>: the value is a path, not a secret. */
+    private static final Set<String> LOCATION_NAMES = Set.of(
+            "GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG", "DOCKER_CONFIG", "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID", "GIT_ASKPASS", "SSH_ASKPASS");
+
+    /**
+     * Full name suffixes of numeric or boolean token settings (e.g. {@code *_MAX_TOKENS},
+     * {@code *_THINKING_TOKENS}, {@code *_OUTPUT_TOKENS}, {@code *_TOKEN_COUNT}, {@code *_TOKEN_ENABLED}).
+     * Only the token word is exempted, and only as the end of the name, so {@code MAX_API_KEY} or
+     * {@code SERVICE_TOKENS} stay secret.
+     */
+    private static final Pattern SETTING_SUFFIX = Pattern.compile(
+            "(^|_)((MAX|MIN|NUM|TOTAL|THINKING|OUTPUT|INPUT|CONTEXT)_TOKENS?"
+                    + "|TOKENS?_(MAX|MIN|COUNT|LIMITS?|BUDGET|TOTAL|NUM"
+                    + "|ENABLED?|DISABLED?))$");
+
+    /**
+     * Whether the variable's <em>value</em> is a credential that must not be echoed. Narrower than
+     * {@link #isCredential}: blanket denial prefixes such as {@code AWS_} (which also cover
+     * {@code AWS_REGION}) and location-like variables are excluded.
+     */
+    public static boolean isSecretValueName(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String n = name.toUpperCase(Locale.ROOT);
+        if (SECRET_VALUE_NAMES.contains(n)) {
+            return true;
+        }
+        if (LOCATION_NAMES.contains(n) || SETTING_SUFFIX.matcher(n).find()) {
+            return false;
+        }
+        return !LOCATION_SUFFIX.matcher(n).find() && DENIED_PATTERN.matcher(n).find();
+    }
+
+    /** Credential-shaped values of {@code env} that are safe to mask in diagnostics. */
+    public static List<String> secretValues(Map<String, String> env) {
+        List<String> out = new java.util.ArrayList<>();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            String value = e.getValue();
+            if (value != null && !value.isBlank() && isSecretValueName(e.getKey())) {
+                out.add(value);
+                if (!value.equals(value.strip())) {
+                    out.add(value.strip());
+                }
+            }
+        }
+        return out;
+    }
+
     private static boolean allowed(String name, List<String> pass) {
         if (isReserved(name)) {
             return false;

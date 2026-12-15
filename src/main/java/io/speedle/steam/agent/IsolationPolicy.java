@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.AgentSpec.EnvScrub;
 import io.speedle.steam.util.ChildEnvironment;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -226,8 +227,44 @@ public final class IsolationPolicy {
         io.speedle.steam.util.ChildEnvironment.scrubForWorker(env, workerPassEnv(spec, effectiveEnv));
     }
 
-    static boolean hasScopedCredentials(AgentSpec spec) {
-        return spec != null && ("grok".equals(spec.id()) || "opencode".equals(spec.id()));
+    enum CredentialScope {
+        UNSCOPED, GROK, OPENCODE, MISMATCH;
+
+        static String mismatchMessage(AgentSpec spec, Path binary) {
+            String name = executableBasename(binary == null ? spec.executable() : binary.toString());
+            return "Agent '" + spec.id() + "': built-in provider ID does not match the executable's provider ('"
+                    + name + "'). "
+                    + "Use the matching executable or give the profile a distinct ID.";
+        }
+
+        private static CredentialScope recognized(String name) {
+            return switch (name) {
+                case "grok" -> GROK;
+                case "opencode" -> OPENCODE;
+                default -> UNSCOPED;
+            };
+        }
+
+        static CredentialScope resolve(AgentSpec spec, Path binary) {
+            String id = AgentRegistry.canonicalId(spec == null || spec.id() == null
+                    ? "" : spec.id().trim().toLowerCase(Locale.ROOT));
+            String provider = BuiltInAgents.providerForExecutable(executableBasename(binary == null
+                    ? (spec == null ? null : spec.executable()) : binary.toString()));
+            CredentialScope idScope = recognized(id);
+            CredentialScope executableScope = recognized(provider);
+            if (idScope == UNSCOPED && executableScope == UNSCOPED) return UNSCOPED;
+            if (!provider.isEmpty() && !provider.equals(id) && BuiltInAgents.isBuiltInId(id)) return MISMATCH;
+            // A scoped built-in ID retains its boundary for unknown wrappers; custom IDs follow the executable.
+            return idScope == UNSCOPED ? executableScope : idScope;
+        }
+
+        List<String> keys() {
+            return switch (this) {
+                case GROK -> BuiltInAgents.passEnvFor("grok");
+                case OPENCODE -> BuiltInAgents.passEnvFor("opencode");
+                default -> List.of();
+            };
+        }
     }
 
     /** Fixed provider scope, enforced after profile env injection and independent of worker opt-outs. */

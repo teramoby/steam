@@ -460,9 +460,43 @@ public final class OrchestratorEngine {
 
     public ExecutionResult ask(String question, List<String> history, OrchestrationOptions opts) {
         String prompt = buildExplorePrompt(question, history);
-        return failover.executeWithFailover(
+        return failover.executeInteractive(
                 coordinatorCriteria(TaskPhase.EXPLORE, question, opts),
-                prompt, workspace, false, opts.stepTimeout(), opts.coordinatorOptions());
+                prompt, workspace, opts.stepTimeout(), interactiveBudget(opts.stepTimeout()),
+                opts.coordinatorOptions());
+    }
+
+    /** Upper clamp (one year) so a huge configured value cannot overflow nanosecond arithmetic. */
+    private static final long MAX_INTERACTIVE_BUDGET_SECONDS = 365L * 24 * 3600;
+
+    /**
+     * Approximate end-to-end budget of one read-only interactive turn: twice the per-attempt timeout, or
+     * STEAM_INTERACTIVE_BUDGET_SECONDS (clamped to one year). It is not a hard wall-clock bound.
+     */
+    static Duration interactiveBudget(Duration stepTimeout) {
+        return interactiveBudget(stepTimeout, System.getenv("STEAM_INTERACTIVE_BUDGET_SECONDS"));
+    }
+
+    /** Same as {@link #interactiveBudget(Duration)} with the raw override supplied by the caller (testable). */
+    static Duration interactiveBudget(Duration stepTimeout, String raw) {
+        if (raw != null && !raw.isBlank()) {
+            try {
+                long secs = Long.parseLong(raw.trim());
+                if (secs > 0) {
+                    return Duration.ofSeconds(Math.min(secs, MAX_INTERACTIVE_BUDGET_SECONDS));
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to the default
+            }
+        }
+        if (stepTimeout == null) {
+            return null;
+        }
+        // Saturate before doubling so a huge timeout cannot overflow Duration arithmetic.
+        if (stepTimeout.getSeconds() >= MAX_INTERACTIVE_BUDGET_SECONDS / 2) {
+            return Duration.ofSeconds(MAX_INTERACTIVE_BUDGET_SECONDS);
+        }
+        return stepTimeout.multipliedBy(2);
     }
 
     public TaskPlan plan(String goal, List<String> history, OrchestrationOptions opts) {

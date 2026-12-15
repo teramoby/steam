@@ -36,6 +36,65 @@ class FailureClassifierTest {
         assertThat(cls.cooldownSeconds()).isEqualTo(45L);
     }
 
+    @Test
+    void saturatesExtremeAndOverflowingRelativeResetWindows() {
+        var oversized = FailureClassifier.classify(
+                1, "", "HTTP 429 retry in 99999999999999999999999999999s", false);
+        assertThat(oversized.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(oversized.cooldownSeconds()).isEqualTo(14400L);
+
+        var wrappedHours = FailureClassifier.classify(
+                1, "", "HTTP 429 retry in 5124095576030432h", false);
+        assertThat(wrappedHours.kind()).isEqualTo(FailureKind.QUOTA_EXHAUSTED);
+        assertThat(wrappedHours.cooldownSeconds()).isEqualTo(14400L);
+
+        for (String hint : List.of(
+                "retry in 99999999999999999999999999999h",
+                "retry in 99999999999999999999999999999m",
+                "retry in 99999999999999999999999999999s",
+                "retry in 2562047788015216h",
+                "retry in 5124095576030432h",
+                "retry in 307445734561825861m",
+                "retry in 1m 9223372036854775807s",
+                "retry in 2562047788015215h 30m 10s")) {
+            assertThat(FailureClassifier.parseResetSeconds(hint)).as(hint).isEqualTo(14400L);
+        }
+    }
+
+    @Test
+    void preservesLeadingZeroNormalAndZeroRelativeResetSemantics() {
+        assertThat(FailureClassifier.parseResetSeconds("retry in 00000000000000000000000000000045s"))
+                .isEqualTo(45L);
+        assertThat(FailureClassifier.parseResetSeconds("retry in 00000000000000000000000000000005s"))
+                .isEqualTo(15L);
+        assertThat(FailureClassifier.parseResetSeconds(
+                "Resets in 000000000000000000000001h000000000000000000000036m000000000000000000000025s"))
+                .isEqualTo(5785L);
+        assertThat(FailureClassifier.parseResetSeconds("retry in 00000000000000000000000000000004h"))
+                .isEqualTo(14400L);
+
+        var leadingZeroNormal = FailureClassifier.classify(
+                1, "", "HTTP 429 Too Many Requests. Retry after 000000000000000000000000045s", false);
+        assertThat(leadingZeroNormal.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(leadingZeroNormal.cooldownSeconds()).isEqualTo(45L);
+
+        for (String zeroHint : List.of(
+                "retry in 0s",
+                "retry in 0h0m0s",
+                "retry in 000000000000000000000000000000s",
+                "retry in 000000000000000000000000000000h000000000000000000000000000000m000000000000000000000000000000s")) {
+            assertThat(FailureClassifier.parseResetSeconds(zeroHint)).as(zeroHint).isZero();
+        }
+
+        assertThat(FailureClassifier.parseResetSeconds(
+                "retry in 000000000000000000000000000000s, retry in 45s")).isEqualTo(45L);
+
+        var zeroCls = FailureClassifier.classify(
+                1, "", "HTTP 429 retry in 000000000000000000000000000000s", false);
+        assertThat(zeroCls.kind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(zeroCls.cooldownSeconds()).isEqualTo(FailureKind.RATE_LIMITED.defaultCooldownSeconds());
+    }
+
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2040-01-15T03:00:00Z"), ZoneOffset.UTC);
 
     @Test

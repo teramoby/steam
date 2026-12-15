@@ -258,14 +258,32 @@ public final class FailureClassifier {
                 continue;
             }
             long total = 0L;
-            if (h != null) total += Long.parseLong(h) * 3600L;
-            if (min != null) total += Long.parseLong(min) * 60L;
-            if (sec != null) total += Long.parseLong(sec);
+            total = addCappedSeconds(total, h, 3600L);
+            total = addCappedSeconds(total, min, 60L);
+            total = addCappedSeconds(total, sec, 1L);
             if (total > 0L) {
                 return Math.clamp(total, MIN_RESET_SECONDS, MAX_RESET_SECONDS);
             }
         }
         return 0L;
+    }
+
+    private static long addCappedSeconds(long currentTotal, String digits, long unitSeconds) {
+        if (digits == null || currentTotal >= MAX_RESET_SECONDS) {
+            return Math.min(currentTotal, MAX_RESET_SECONDS);
+        }
+        long maxUnits = (MAX_RESET_SECONDS - currentTotal) / unitSeconds;
+        long maxBeforeLast = maxUnits / 10L;
+        long maxLastDigit = maxUnits % 10L;
+        long value = 0L;
+        for (int i = 0; i < digits.length(); i++) {
+            int digit = digits.charAt(i) - '0';
+            if (value > maxBeforeLast || (value == maxBeforeLast && digit > maxLastDigit)) {
+                return MAX_RESET_SECONDS;
+            }
+            value = value * 10L + digit;
+        }
+        return currentTotal + value * unitSeconds;
     }
 
     private static String summarize(String text, String fallback) {

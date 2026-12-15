@@ -8,6 +8,7 @@ import io.speedle.steam.agent.CooldownStore;
 import io.speedle.steam.model.AgentSpec;
 import io.speedle.steam.model.ExecutionResult;
 import io.speedle.steam.model.FailureKind;
+import io.speedle.steam.model.ModelOptions;
 import io.speedle.steam.model.TaskPhase;
 import io.speedle.steam.util.ConsoleUi;
 import java.io.ByteArrayOutputStream;
@@ -106,6 +107,79 @@ class FailoverInteractiveBudgetTest {
         assertThat(res.agentId()).isEqualTo("b");
     }
 
+    @Test
+    void backoffConsumingBudgetReturnsGenuineFailureWithoutFurtherLaunch() throws Exception {
+        String flaky = """
+                #!/bin/sh
+                /bin/cat >/dev/null
+                echo x >> "%s/a.calls"
+                echo 'read: ECONNRESET' >&2
+                exit 1
+                """.formatted(dir);
+        FailoverExecutor ex = executor(flaky, okScript(), true, 60_000L);
+
+        long t0 = System.nanoTime();
+        ExecutionResult res = ask(ex, Duration.ofSeconds(10), Duration.ofSeconds(3));
+
+        assertThat(res.isSuccess()).isFalse();
+        assertThat(res.failureKind()).isEqualTo(FailureKind.EXECUTION_ERROR);
+        assertThat(res.agentId()).isEqualTo("a");
+        assertThat(res.stderr()).contains("ECONNRESET");
+        assertThat(res.failoverTrail()).contains("a:retry1").doesNotContain("b:ok");
+        assertThat(calls("a")).hasSize(1);
+        assertThat(calls("b")).isEmpty();
+        assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofSeconds(15));
+    }
+
+    @Test
+    void modelChainQuotaConsumingBudgetReturnsGenuine429WithoutFabricatedTimeout() throws Exception {
+        List<String> launched = java.util.Collections.synchronizedList(new ArrayList<>());
+        CooldownStore cooldowns = new CooldownStore(dir.resolve("cooldowns.json"));
+        List<AgentSpec> specs = List.of(
+                spec("a", "vendor-a", write(dir.resolve("a-cli"), okScript()), 100),
+                spec("b", "vendor-b", write(dir.resolve("b-cli"), okScript()), 40));
+        AgentRegistry registry = new AgentRegistry(cooldowns, specs, List.of(dir));
+        // Slow stub that ignores the clamped timeout: the 429 arrives only after the budget is spent.
+        CliRunner slow429 = new CliRunner(registry) {
+            @Override
+            public ExecutionResult executeConfigured(
+                    AgentSpec spec, TaskPhase phase, String prompt, Path workingDirectory, boolean allowWrite,
+                    ModelOptions options, Duration timeout, Duration stallTimeout,
+                    java.util.function.Consumer<String> liveLineListener
+            ) {
+                launched.add(spec.id() + "/" + options.model());
+                try {
+                    Thread.sleep(1_500L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return new ExecutionResult(spec.id(), spec.vendor(), phase, 1, "",
+                        "HTTP 429 Too Many Requests: rate limit for " + options.model(), 1_500L,
+                        FailureKind.RATE_LIMITED, 60L, List.of());
+            }
+        };
+        FailoverExecutor ex = new FailoverExecutor(
+                new StrengthRouter(registry, null), slow429, cooldowns,
+                new ConsoleUi(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                        false, false, false),
+                null, 2, 0L);
+
+        ExecutionResult res = ex.executeInteractive(
+                new StrengthRouter.RoutingCriteria(TaskPhase.EXPLORE, "", Set.of(), null, null, null),
+                "question", dir, Duration.ofSeconds(10), Duration.ofSeconds(1),
+                Map.of("a", new ModelOptions("m1", null, List.of("m2"))));
+
+        assertThat(launched).containsExactly("a/m1");
+        assertThat(res.isSuccess()).isFalse();
+        assertThat(res.failureKind()).isEqualTo(FailureKind.RATE_LIMITED);
+        assertThat(res.agentId()).isEqualTo("a");
+        assertThat(res.stderr()).contains("429").contains("m1");
+        assertThat(res.failoverTrail()).containsExactly("a/m1:rate_limited", "a:budget_exhausted");
+        long now = java.time.Instant.now().getEpochSecond();
+        assertThat(cooldowns.activeModelCooldown("a", "m1", now)).isPresent();
+        assertThat(cooldowns.activeModelCooldown("a", "m2", now)).isEmpty();
+    }
+
     private ExecutionResult ask(FailoverExecutor ex, Duration attempt, Duration budget) {
         return ex.executeInteractive(
                 new StrengthRouter.RoutingCriteria(TaskPhase.EXPLORE, "", Set.of(), null, null, null),
@@ -127,6 +201,11 @@ class FailoverInteractiveBudgetTest {
     }
 
     private FailoverExecutor executor(String scriptA, String scriptB, boolean includeB) throws Exception {
+        return executor(scriptA, scriptB, includeB, 0L);
+    }
+
+    private FailoverExecutor executor(String scriptA, String scriptB, boolean includeB, long backoffMillis)
+            throws Exception {
         List<AgentSpec> specs = new ArrayList<>();
         specs.add(spec("a", "vendor-a", write(dir.resolve("a-cli"), scriptA), 100));
         if (includeB) {
@@ -140,7 +219,7 @@ class FailoverInteractiveBudgetTest {
                 cooldowns,
                 new ConsoleUi(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
                         false, false, false),
-                null, 2, 0L);
+                null, 2, backoffMillis);
     }
 
     private static AgentSpec spec(String id, String vendor, Path bin, int strength) {

@@ -161,12 +161,14 @@ public final class FailoverExecutor {
     }
 
     /**
-     * Read-only interactive form (REPL {@code /ask}, {@code steam ask}). {@code totalBudget} bounds the
+     * Read-only interactive form, used by every read-only EXPLORE ask: REPL {@code /ask}, {@code steam ask},
+     * and pure questions auto-routed by {@code steam} / {@code steam run}. {@code totalBudget} bounds the
      * whole call: each subprocess attempt and retry backoff is clamped to the remaining budget, and a
      * timed-out CLI is not restarted in place, so the next eligible candidate runs instead. Fast
-     * transport retries are unchanged. Once the budget is spent the last failure is returned promptly.
+     * transport retries are unchanged. Once the budget is spent the last genuine failure is returned
+     * promptly (also when a retry backoff consumed the remainder), without launching another CLI.
      * This is not a hard wall-clock guarantee: {@link CliRunner} enforces a 1 second minimum per
-     * attempt and may wait a few seconds for a killed process to exit.
+     * attempt and may wait a few seconds for a killed process to exit and drain its output.
      */
     public ExecutionResult executeInteractive(
             StrengthRouter.RoutingCriteria criteria, String prompt, Path workingDir, Duration timeout,
@@ -193,7 +195,7 @@ public final class FailoverExecutor {
         }
 
         boolean exhausted() {
-            return remainingNanos() <= 0L;
+            return remainingNanos() < 1_000_000L; // below the 1 ms clamp floor: nothing useful can still run
         }
     }
 
@@ -247,6 +249,7 @@ public final class FailoverExecutor {
             ModelSkips skips = new ModelSkips();
             CooldownEntry lastRecorded = null;
             CooldownEntry agentSkip = null;
+            boolean budgetExpired = false;
 
             for (int m = 0; m < chain.size(); m++) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -268,6 +271,11 @@ public final class FailoverExecutor {
                 Attempt attempt = runWithRetries(spec, criteria, prompt, workingDir, allowWrite, model, chained,
                         chained ? configured.forModel(model) : configured.withoutFallbacks(),
                         timeout, stallTimeout, badge, attemptLabel, trail, limits, inbox, budget);
+                if (attempt.budgetExpired()) {
+                    // Nothing was launched: the budget ran out before this model could start.
+                    budgetExpired = true;
+                    break;
+                }
                 if (attempt.agentCooldown() != null) {
                     // Another task cooled the whole CLI while this one was queued: skip it without recording.
                     agentSkip = attempt.agentCooldown();
@@ -309,6 +317,21 @@ public final class FailoverExecutor {
                     ui.warn(badge, "模型 " + (model == null ? "(default)" : model) + " 触发 " + fk
                             + "（模型级冷却约 " + mins + "m）→ 同一 CLI 切换到下一个模型");
                 }
+            }
+
+            if (budgetExpired) {
+                // Prefer the genuine failure of an earlier model of this CLI, then that of an earlier
+                // candidate (both already recorded their cooldowns); only synthesize a timeout if
+                // nothing ran at all.
+                trail.add(spec.id() + ":budget_exhausted");
+                ui.error(badge, "交互式时间预算已用尽，停止尝试其余候选");
+                ExecutionResult chosen = res != null ? res : lastFailure;
+                if (chosen == null) {
+                    chosen = new ExecutionResult(spec.id(), spec.vendor(), criteria.phase(), -1, "",
+                            "Interactive time budget exhausted before '" + spec.id() + "' could run", 0L,
+                            FailureKind.TIMEOUT, 0L, trail);
+                }
+                return chosen.withFailoverTrail(trail);
             }
 
             if (agentSkip != null) {
@@ -433,18 +456,24 @@ public final class FailoverExecutor {
      * cooldown it published, or the active agent/model cooldown that made it skip the launch.
      */
     private record Attempt(
-            ExecutionResult result, CooldownEntry recorded, CooldownEntry agentCooldown, CooldownEntry modelCooldown
+            ExecutionResult result, CooldownEntry recorded, CooldownEntry agentCooldown, CooldownEntry modelCooldown,
+            boolean budgetExpired
     ) {
         static Attempt ran(ExecutionResult result, CooldownEntry recorded) {
-            return new Attempt(result, recorded, null, null);
+            return new Attempt(result, recorded, null, null, false);
         }
 
         static Attempt skippedAgent(CooldownEntry entry) {
-            return new Attempt(null, null, entry, null);
+            return new Attempt(null, null, entry, null, false);
         }
 
         static Attempt skippedModel(CooldownEntry entry) {
-            return new Attempt(null, null, null, entry);
+            return new Attempt(null, null, null, entry, false);
+        }
+
+        /** The interactive budget ran out before anything launched; the caller picks the result. */
+        static Attempt expired() {
+            return new Attempt(null, null, null, null, true);
         }
     }
 
@@ -486,6 +515,8 @@ public final class FailoverExecutor {
     ) {
         int retries = 0;
         String effectivePrompt = prompt;
+        // Genuine transient failure of the previous try; not yet recorded because a retry was planned.
+        ExecutionResult lastReal = null;
         while (true) {
             if (Thread.currentThread().isInterrupted()) {
                 return Attempt.ran(cancelledResult(spec, criteria.phase(), "execution interrupted", List.of()), null);
@@ -504,6 +535,11 @@ public final class FailoverExecutor {
                 }
             }
             try {
+                if (lastReal != null && budget != null && budget.exhausted()) {
+                    // The retry backoff (or slot wait) consumed the remaining budget: keep the genuine
+                    // failure and publish its cooldown under the slot instead of launching again.
+                    return Attempt.ran(lastReal, recordCooldown(spec.id(), model, chained, lastReal));
+                }
                 // Re-check under the slot: a task that held it may have cooled this CLI or model meanwhile.
                 long now = Instant.now().getEpochSecond();
                 Optional<CooldownEntry> agentCooldown = cooldownStore.activeFor(spec.id(), now);
@@ -514,12 +550,14 @@ public final class FailoverExecutor {
                 if (modelCooldown.isPresent()) {
                     return Attempt.skippedModel(modelCooldown.get());
                 }
-                // The handle exists only while the CLI process runs, so queued or finished work never animates.
                 if (budget != null && budget.exhausted()) {
-                    return Attempt.ran(new ExecutionResult(spec.id(), spec.vendor(), criteria.phase(), -1, "",
-                            "Interactive time budget exhausted before '" + spec.id() + "' could run", 0L,
-                            FailureKind.TIMEOUT, 0L, List.of()), null);
+                    // Never fabricate a timeout here: return the genuine failure of the previous try,
+                    // or let the caller choose an earlier model's or candidate's real result.
+                    return lastReal != null
+                            ? Attempt.ran(lastReal, recordCooldown(spec.id(), model, chained, lastReal))
+                            : Attempt.expired();
                 }
+                // The handle exists only while the CLI process runs, so queued or finished work never animates.
                 try (ConsoleUi.ProgressHandle progress = ui.startProgress(badge, attemptLabel)) {
                     res = runner.executeConfigured(
                             spec,
@@ -553,6 +591,7 @@ public final class FailoverExecutor {
             if (!retry) {
                 return Attempt.ran(res, recorded);
             }
+            lastReal = res;
             retries++;
             trail.add(spec.id() + ":retry" + retries);
             ui.warn(badge, "临时错误 (" + res.failureKind() + ")，同一 CLI 重试 " + retries + "/" + maxTransientRetries);

@@ -474,7 +474,11 @@ public final class OrchestratorEngine {
      * STEAM_INTERACTIVE_BUDGET_SECONDS (clamped to one year). It is not a hard wall-clock bound.
      */
     static Duration interactiveBudget(Duration stepTimeout) {
-        String raw = System.getenv("STEAM_INTERACTIVE_BUDGET_SECONDS");
+        return interactiveBudget(stepTimeout, System.getenv("STEAM_INTERACTIVE_BUDGET_SECONDS"));
+    }
+
+    /** Same as {@link #interactiveBudget(Duration)} with the raw override supplied by the caller (testable). */
+    static Duration interactiveBudget(Duration stepTimeout, String raw) {
         if (raw != null && !raw.isBlank()) {
             try {
                 long secs = Long.parseLong(raw.trim());
@@ -485,7 +489,14 @@ public final class OrchestratorEngine {
                 // fall through to the default
             }
         }
-        return stepTimeout == null ? null : stepTimeout.multipliedBy(2);
+        if (stepTimeout == null) {
+            return null;
+        }
+        // Saturate before doubling so a huge timeout cannot overflow Duration arithmetic.
+        if (stepTimeout.getSeconds() >= MAX_INTERACTIVE_BUDGET_SECONDS / 2) {
+            return Duration.ofSeconds(MAX_INTERACTIVE_BUDGET_SECONDS);
+        }
+        return stepTimeout.multipliedBy(2);
     }
 
     public TaskPlan plan(String goal, List<String> history, OrchestrationOptions opts) {
